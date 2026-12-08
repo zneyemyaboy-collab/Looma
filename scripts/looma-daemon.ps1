@@ -14,6 +14,8 @@ $LogFile = Join-Path $LogDir 'daemon.log'
 $OutLog = Join-Path $LogDir 'server-stdout.log'
 $ErrLog = Join-Path $LogDir 'server-stderr.log'
 
+. (Join-Path $ScriptDir 'resolve-node.ps1')
+
 function Write-DaemonLog {
   param([string]$Message)
   $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -31,41 +33,13 @@ function Write-DaemonLog {
 function Test-LoomaHealth {
   param([int]$TargetPort)
   try {
+    $conn = Get-NetTCPConnection -LocalPort $TargetPort -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $conn) { return $false }
     $res = Invoke-RestMethod -Uri "http://127.0.0.1:$TargetPort/health?lite=1" -TimeoutSec 2
     return [bool]($res -and $res.ok)
   } catch {
     return $false
   }
-}
-
-function Resolve-NodeExe {
-  $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
-  $candidate = if ($nodeCmd) { $nodeCmd.Source } else { '' }
-  if ($candidate) {
-    try {
-      $item = Get-Item $candidate -ErrorAction SilentlyContinue
-      if ($item.LinkType -and $item.Target) {
-        $target = if ($item.Target -is [Array]) { $item.Target[0] } else { $item.Target }
-        if (Test-Path $target) { $candidate = $target }
-      }
-    } catch {}
-  }
-  if (-not $candidate -or ($candidate -match 'fnm_multishells')) {
-    $fnmNode = Get-ChildItem (Join-Path $env:APPDATA 'fnm\node-versions') -Directory -ErrorAction SilentlyContinue |
-      Sort-Object Name -Descending |
-      ForEach-Object { Join-Path $_.FullName 'installation\node.exe' } |
-      Where-Object { Test-Path $_ } |
-      Select-Object -First 1
-    if ($fnmNode) { return $fnmNode }
-  }
-  if ($candidate -and (Test-Path $candidate)) { return $candidate }
-  foreach ($fallback in @(
-    'C:\Program Files\nodejs\node.exe',
-    "$env:LOCALAPPDATA\Programs\nodejs\node.exe"
-  )) {
-    if (Test-Path $fallback) { return $fallback }
-  }
-  return $null
 }
 
 # 单实例互斥锁：防止重复拉起守护进程
@@ -81,7 +55,7 @@ Write-DaemonLog "=== Looma 后台守护进程已启动 (PID=$PID, Port=$Port, La
 $backoffSec = 2
 try {
   while ($true) {
-    # 若已有外部手动启动的健康实例（如 start-remote.ps1），则静默守候并在其退出后自动接管
+    # 若已有外部手动启动的健康实例（如 start-remote.bat），则静默守候并在其退出后自动接管
     if (Test-LoomaHealth -TargetPort $Port) {
       Write-DaemonLog "检测到端口 $Port 已有健康服务运行，守护进程进入静默监控模式（掉线后自动接管）。"
       while (Test-LoomaHealth -TargetPort $Port) {
@@ -90,11 +64,24 @@ try {
       Write-DaemonLog "原端口 $Port 服务已停止或失联，守护进程开始接管拉起..."
     }
 
-    $nodeExe = Resolve-NodeExe
-    if (-not $nodeExe) {
-      Write-DaemonLog "ERROR: 未找到 node.exe，15 秒后重试..."
+    $nodeInfo = Get-PreferredLoomaNode -MinMajor 22 -PreferMinor 15
+    if (-not $nodeInfo -or -not $nodeInfo.Exe) {
+      $bestMsg = if ($nodeInfo.BestFoundVersion) { "当前最高仅找到 v$($nodeInfo.BestFoundVersion)" } else { "未找到任何 node.exe" }
+      Write-DaemonLog "ERROR: Looma 需要 Node.js >= 22.15（$bestMsg），15 秒后重试..."
       Start-Sleep -Seconds 15
       continue
+    }
+
+    $nodeExe = $nodeInfo.Exe
+    Add-LoomaNodeToPath -NodeDir $nodeInfo.Dir -ToolsDir $ToolsDir
+
+    # 若依赖缺失，自动补齐 npm install
+    if (-not (Test-Path (Join-Path $PcDir 'node_modules'))) {
+      $npmCmd = Join-Path $nodeInfo.Dir 'npm.cmd'
+      if (Test-Path $npmCmd) {
+        Write-DaemonLog "检测到缺少 pc-server/node_modules，正在使用 $npmCmd install 安装依赖..."
+        & $npmCmd --prefix $PcDir install 2>&1 | Out-Null
+      }
     }
 
     # 每次拉起前重新发现引擎二进制路径（兼容 Codex / Antigravity 更新升级）
@@ -126,7 +113,7 @@ try {
     }
 
     $startedAt = Get-Date
-    Write-DaemonLog "正在拉起 Looma 服务: $nodeExe src/server.mjs (AutoTunnel=$($env:AGENT_CONTROL_AUTO_TUNNEL))"
+    Write-DaemonLog "正在拉起 Looma 服务: $nodeExe (v$($nodeInfo.Version)) src/server.mjs (AutoTunnel=$($env:AGENT_CONTROL_AUTO_TUNNEL))"
     try {
       $proc = Start-Process -FilePath $nodeExe `
         -ArgumentList 'src/server.mjs' `

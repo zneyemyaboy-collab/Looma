@@ -75,7 +75,7 @@
     winget install Cloudflare.cloudflared
     ```
     或者下载官方 `cloudflared-windows-amd64.exe` 改名为 `cloudflared.exe` 放进 `Looma\tools\` 文件夹。
-  - 如果暂时没装 `cloudflared`，程序也会尝试自动使用免安装隧道兜底；如只在家里同一 Wi-Fi 下使用，可加 `-LanOnly`（Windows：`.\start-remote.ps1 -LanOnly`；macOS/Linux：`./start-remote.sh --lan-only`）。
+  - 如果暂时没装 `cloudflared`，程序也会尝试自动使用免安装隧道兜底；如只在家里同一 Wi-Fi 下使用，可加 `-LanOnly`（Windows：`.\start-remote.bat -LanOnly`；macOS/Linux：`./start-remote.sh --lan-only`）。
 
 ---
 
@@ -91,23 +91,26 @@
 ## 进阶：开启 Windows 后台防掉线守护（强烈推荐）
 
 直接双击 `start-remote.bat` 时，如果不小心把终端窗口关了，或者重启了 Antigravity，手机就会暂时断连。  
-如果你希望 **开机登录后自动在后台静默运行、关掉终端窗口不影响、Antigravity 重启也不掉线、隧道断流自动指数退避重连**，只需在 `Looma` 目录下打开 PowerShell（文件夹空白处按 `Shift + 右键 -> 在终端中打开`）运行一次安装脚本：
+如果你希望 **开机登录后自动在后台静默运行、关掉终端窗口不影响、Antigravity 重启也不掉线、隧道断流自动指数退避重连**：
+
+- **最简方法（无需命令行）**：直接双击文件夹里的 **`install-daemon.bat`**，即可注册独立后台守护任务 **`LoomaRemoteDaemon`** 并自动弹出配对二维码。
+- **命令行常用控制**（直接在文件夹打开终端运行，已内置绕过 Windows 脚本签名限制）：
 
 ```powershell
 # 注册开机自启 & 8 秒掉线自愈守护任务（LoomaRemoteDaemon，无需管理员弹窗）
-.\scripts\install-daemon.ps1
+.\install-daemon.bat
 
 # 如果你之前已经通过 start-remote.bat 启动着旧窗口，执行这句无缝接管并立即生效：
-.\scripts\install-daemon.ps1 -Restart
+.\install-daemon.bat -Restart
 
-# 随时查看后台守护状态 / 监听端口 / 公网隧道当前地址 / 日志位置：
-.\scripts\install-daemon.ps1 -Status
+# 随时查看后台守护状态 / Node 版本 / 监听端口 / 公网隧道当前地址 / 日志位置：
+.\install-daemon.bat -Status
 
 # 不想要后台守护时随时卸载：
-.\scripts\install-daemon.ps1 -Uninstall
+.\install-daemon.bat -Uninstall
 ```
 
-> 也可直接通过主启动器管理：`.\start-remote.ps1 -InstallDaemon` / `.\start-remote.ps1 -DaemonStatus`。  
+> 也可直接通过主启动器管理：`.\start-remote.bat -InstallDaemon` / `.\start-remote.bat -RestartDaemon` / `.\start-remote.bat -DaemonStatus`。  
 > 日志默认保存在：`%LOCALAPPDATA%\Looma\logs`（可排查断线或隧道重连记录）。
 
 ---
@@ -130,7 +133,7 @@
 - **方式 C（本地有 Android Studio / JDK 17 + SDK 35 的开发者）**：
   ```powershell
   # Windows（连上 USB 调试会自动 adb 安装并拉起）
-  .\android-app\build-and-install.ps1
+  powershell -ExecutionPolicy Bypass -File .\android-app\build-and-install.ps1
 
   # 支持 ADB 一键推送配对链接（免扫码直接连上）：
   adb shell am start -n com.looma.remote/.MainActivity --es pairUrl "http://<局域网IP>:43310/connect/<TOKEN>"
@@ -155,7 +158,7 @@
    - 勾选 **`Automatically generate signature`**，按提示登录你的华为账号完成一次自动签名（确保手机正通过 USB 连着电脑）。
 4. 在仓库根目录运行一键打包安装脚本（或直接在 DevEco Studio 点右上角绿色 **▶ Run**）：
    ```powershell
-   .\harmony-app\build-and-install.ps1
+   powershell -ExecutionPolicy Bypass -File .\harmony-app\build-and-install.ps1
    ```
    完成后会在 `dist/Looma-harmony7-signed.hap` 导出已签名包并自动安装到你的鸿蒙手机。
 
@@ -174,9 +177,10 @@
 | 现象 | 原因与解决方法 |
 | :--- | :--- |
 | 双击 `start-remote.bat` 一闪而过 / 提示 `'node' 不是内部或外部命令` | 未安装 **Node.js ≥ 22.15**（或刚装完没生效）。请从 [nodejs.org](https://nodejs.org/) 下载安装 **v24 LTS** 后，重启终端或再次双击。 |
-| 手机扫 **[线路 1] 局域网二维码** 一直转圈打不开 | 1. 确认手机和电脑连着**同一个家用路由器 Wi-Fi**（手机不要连 5G 流量或访客 Wi-Fi；公司/校园网通常开启了「AP 隔离」禁止设备互访，此时请改扫 **线路 2 公网隧道**）；<br>2. **Windows 防火墙拦截了 `43310` 端口**：在 `Looma` 文件夹按 `Shift + 右键 -> 在终端中打开`，运行 `.\start-remote.ps1 -OpenFirewall` 点击确认放行即可。 |
+| 手机扫 **[线路 1] 局域网二维码** 一直转圈打不开 | 1. 确认手机和电脑连着**同一个家用路由器 Wi-Fi**（手机不要连 5G 流量或访客 Wi-Fi；公司/校园网通常开启了「AP 隔离」禁止设备互访，此时请改扫 **线路 2 公网隧道**）；<br>2. **Windows 防火墙拦截了 `43310` 端口**：在 `Looma` 文件夹按 `Shift + 右键 -> 在终端中打开`，运行 `.\start-remote.bat -OpenFirewall` 点击确认放行即可。 |
 | 手机进去了，但任务列表是空的 | 请确认电脑上已经安装 **Antigravity** / **Codex** / **DeepSeek Harness** 中至少一个，并且在该软件里发起过至少 1 次对话；若仍未显示，点手机右上角刷新按钮或切换顶部筛选标签。 |
-| 电脑重启后，昨天手机里存的公网 `trycloudflare.com` 链接打不开了 | 免费版 Cloudflare 临时隧道每次重启进程会随机分配新的公网域名；在家优先使用 **线路 1（局域网固定 IP，重启不失效）**，或者重新在终端/面板扫一次新的线路 2 二维码，也可开启 `install-daemon.ps1` 保持后台长期不断线。 |
+| 电脑重启后，昨天手机里存的公网 `trycloudflare.com` 链接打不开了 | 免费版 Cloudflare 临时隧道每次重启进程会随机分配新的公网域名；在家优先使用 **线路 1（局域网固定 IP，重启不失效）**，或者重新在终端/面板扫一次新的线路 2 二维码，也可双击 `install-daemon.bat` 保持后台长期不断线。 |
+| PowerShell 提示「未对文件进行数字签名，无法在此系统上运行该脚本」 | 这是 Windows 默认脚本安全拦截。优先用 `.bat` 入口（如 `.\start-remote.bat`、`.\install-daemon.bat`），或在命令前加上 `powershell -ExecutionPolicy Bypass -File` 即可。 |
 | 终端里的二维码太大/换行变形扫不出来 | 把终端窗口拉宽/最大化，或直接在电脑自动弹出的浏览器页面 `http://127.0.0.1:43310` 右上角点 **「远程」**，用高清大图二维码来扫。 |
 | 鸿蒙安装提示失败 / 未签名 | 确认手机已通过数据线连接电脑并授权 USB 调试，且在 DevEco Studio 的 `Signing Configs` 里用**当前这台真机**勾过 `Automatically generate signature`。 |
 
@@ -219,10 +223,12 @@ Looma/
 ├── harmony-app/                # HarmonyOS 7.0 (Stage / ArkTS) 原生客户端
 ├── scripts/
 │   ├── print-pairing.mjs       # 终端局域网 + 公网双二维码打印脚本
+│   ├── resolve-node.ps1        # 自动探测电脑最高版本 Node.js (>=22.15)
 │   ├── install-daemon.ps1      # Windows 后台独立守护注册/查看/卸载工具
 │   └── looma-daemon.ps1        # Windows 后台看门狗（断线 8 秒自愈 & 隧道自动重连）
 ├── docs/                       # 安卓 AI 一键部署提示词、GitHub Actions CI 模板与展示素材
 ├── start-remote.bat            # Windows 双击一键启动
+├── install-daemon.bat          # Windows 双击一键注册后台防掉线守护
 ├── start-remote.ps1            # Windows PowerShell 启动器（-OpenFirewall / -LanOnly / -InstallDaemon）
 └── start-remote.sh             # macOS / Linux 启动器（支持 --lan-only）
 ```
