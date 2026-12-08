@@ -93,6 +93,7 @@ class MainActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var profiles: MutableList<ConnectionProfile> = mutableListOf()
     private var activeProfile: ConnectionProfile? = null
+    private var triedAutoReauthProfileId: String = ""
     private var isDarkTheme: Boolean = false
     private var lastBackAt: Long = 0L
     private var lastTopSafeTapAt: Long = 0L
@@ -340,6 +341,25 @@ class MainActivity : AppCompatActivity() {
                 super.onReceivedHttpError(view, request, errorResponse)
                 if (request?.isForMainFrame == true) {
                     val status = errorResponse?.statusCode ?: 0
+                    val reqUrl = request.url?.toString().orEmpty()
+                    if (status == 401 || status == 403) {
+                        val profile = activeProfile
+                        if (
+                            profile != null
+                            && profile.connectUrl.contains("/connect/")
+                            && !reqUrl.contains("/connect/")
+                            && triedAutoReauthProfileId != profile.id
+                        ) {
+                            triedAutoReauthProfileId = profile.id
+                            loadIntoWeb(profile.connectUrl)
+                            return
+                        }
+                        offlineMsgView.text = formatHttpErrorMessage(status)
+                        offlineOverlay.visibility = View.VISIBLE
+                        splashPageReady = true
+                        tryDismissSplash()
+                        return
+                    }
                     if (status >= 500) {
                         offlineMsgView.text = formatHttpErrorMessage(status)
                         offlineOverlay.visibility = View.VISIBLE
@@ -522,6 +542,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun formatHttpErrorMessage(status: Int): String {
         return when (status) {
+            401, 403 -> "连接鉴权已失效或缺少配对令牌 (HTTP $status)\n请重新扫码配对或切换线路"
             530 -> "公网隧道已离线 (Cloudflare 1033 / HTTP 530)\n请切换备用线路或重新扫码"
             502, 503, 504 -> "电脑端服务暂时不可达 (HTTP $status)\n请稍后重试或切换线路"
             else -> "服务端响应异常 (HTTP $status)\n请重试连接或重新扫码"
@@ -723,6 +744,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun connectToProfile(profile: ConnectionProfile, forcePairUrl: Boolean) {
         activeProfile = profile
+        triedAutoReauthProfileId = ""
         store.setActiveProfileId(profile.id)
         welcomeOverlay.visibility = View.GONE
         offlineOverlay.visibility = View.GONE

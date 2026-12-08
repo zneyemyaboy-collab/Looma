@@ -160,6 +160,7 @@ struct Index {
   private pendingDownloadName: string = '';
   private webAttached: boolean = false;
   private pendingLoadUrl: string = '';
+  private triedAutoReauthProfileId: string = '';
   private lastBackPressAt: number = 0;
   private lastTopSafeTapAt: number = 0;
   private splashMinDone: boolean = false;
@@ -746,7 +747,10 @@ struct Index {
         }
       }
       this.activeProfile = chosen;
-      this.pendingLoadUrl = chosen.origin + '/m';
+      this.triedAutoReauthProfileId = '';
+      this.pendingLoadUrl = chosen.pairUrl.indexOf('/connect/') >= 0
+        ? chosen.pairUrl
+        : (chosen.origin + '/m');
       this.initialWebUrl = 'about:blank';
       this.currentPageUrl = this.pendingLoadUrl;
     }
@@ -812,8 +816,10 @@ struct Index {
   }
 
   private connectToProfile(profile: ConnectionProfile, usePairUrl: boolean): void {
-    const targetUrl = usePairUrl ? profile.pairUrl : (profile.origin + '/m');
+    const hasConnectToken = profile.pairUrl.indexOf('/connect/') >= 0;
+    const targetUrl = (usePairUrl || hasConnectToken) ? profile.pairUrl : (profile.origin + '/m');
     this.activeProfile = profile;
+    this.triedAutoReauthProfileId = '';
     this.loadErrorMessage = '';
     this.showManagerSheet = false;
     this.currentPageUrl = targetUrl;
@@ -987,6 +993,9 @@ struct Index {
   }
 
   private formatHttpErrorMessage(statusCode: number): string {
+    if (statusCode === 401 || statusCode === 403) {
+      return `连接鉴权已失效或缺少配对令牌 (HTTP ${statusCode})，请重新扫码配对或切换线路`;
+    }
     if (statusCode === 530) {
       return '公网隧道已离线 (Cloudflare 1033 / HTTP 530)，请切换备用线路或重新扫码';
     }
@@ -1137,6 +1146,23 @@ struct Index {
                   const statusCode = event.response.getResponseCode();
                   const reqUrl = event.request.getRequestUrl();
                   hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onHttpErrorReceive status=%{public}d url=%{public}s', statusCode, reqUrl);
+                  if (statusCode === 401 || statusCode === 403) {
+                    if (
+                      this.activeProfile !== null
+                      && this.activeProfile.pairUrl.indexOf('/connect/') >= 0
+                      && reqUrl.indexOf('/connect/') < 0
+                      && this.triedAutoReauthProfileId !== this.activeProfile.id
+                    ) {
+                      this.triedAutoReauthProfileId = this.activeProfile.id;
+                      this.loadIntoWeb(this.activeProfile.pairUrl);
+                      return;
+                    }
+                    this.isLoading = false;
+                    this.loadErrorMessage = this.formatHttpErrorMessage(statusCode);
+                    this.splashPageReady = true;
+                    this.tryDismissSplash();
+                    return;
+                  }
                   if (statusCode >= 500) {
                     this.isLoading = false;
                     this.loadErrorMessage = this.formatHttpErrorMessage(statusCode);

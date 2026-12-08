@@ -410,56 +410,122 @@ export class TunnelAuthGateway {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Agent Control · 需要扫码配对</title>
+  <title>Looma · 需要扫码配对</title>
   <style>
     :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
     body {
       margin: 0;
       min-height: 100dvh;
       display: grid;
       place-items: center;
-      padding: 24px;
-      box-sizing: border-box;
-      background: #0b0f14;
-      color: #e8eef7;
-      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", sans-serif;
+      padding: 22px;
+      background: #141413;
+      color: #eceae4;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "HarmonyOS Sans SC", "SF Pro Text", sans-serif;
     }
     .card {
       width: 100%;
       max-width: 420px;
-      background: #121821;
-      border: 1px solid #283244;
-      border-radius: 16px;
-      padding: 24px;
-      box-sizing: border-box;
+      background: #1d1c1a;
+      border: 1px solid #2e2c28;
+      border-radius: 18px;
+      padding: 24px 22px;
       text-align: center;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.36);
     }
     .badge {
       display: inline-block;
       margin-bottom: 12px;
-      padding: 3px 10px;
+      padding: 4px 11px;
       border-radius: 999px;
       font-size: 12px;
-      color: #82b2ff;
-      background: rgba(76, 141, 255, 0.14);
-      border: 1px solid rgba(76, 141, 255, 0.35);
+      color: #e89c7f;
+      background: rgba(217, 119, 87, 0.14);
+      border: 1px solid rgba(217, 119, 87, 0.36);
     }
     h1 {
       margin: 0 0 10px;
-      font-size: 18px;
+      font-size: 19px;
+      font-weight: 600;
       line-height: 1.4;
+      color: #f5f3ee;
     }
     p {
       margin: 0 0 10px;
-      font-size: 14px;
-      color: #93a1b5;
+      font-size: 13.5px;
+      color: #a19d94;
       line-height: 1.6;
     }
-    p:last-child {
-      margin-bottom: 0;
+    strong { color: #eceae4; }
+    .actions {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 18px;
     }
-    strong {
-      color: #e8eef7;
+    .btn {
+      width: 100%;
+      min-height: 44px;
+      border: 1px solid #35322d;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 14.5px;
+      font-weight: 500;
+      color: #eceae4;
+      background: #272522;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .btn-primary {
+      border-color: transparent;
+      background: #d97757;
+      color: #ffffff;
+    }
+    .btn:active { opacity: 0.86; }
+    .divider {
+      margin: 16px 0 12px;
+      font-size: 12px;
+      color: #78736a;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .divider::before, .divider::after {
+      content: "";
+      flex: 1;
+      height: 1px;
+      background: #2d2b27;
+    }
+    .pair-form {
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      text-align: left;
+    }
+    .pair-input {
+      width: 100%;
+      min-height: 42px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      border: 1px solid #34312c;
+      background: #141413;
+      color: #eceae4;
+      font-size: 13px;
+      outline: none;
+    }
+    .pair-input:focus { border-color: #d97757; }
+    .form-err {
+      display: none;
+      margin: 0;
+      font-size: 12px;
+      color: #f0807d;
+      line-height: 1.5;
+    }
+    .hint {
+      margin-top: 14px;
+      font-size: 12px;
+      color: #7c776e;
     }
   </style>
 </head>
@@ -468,8 +534,89 @@ export class TunnelAuthGateway {
     <span class="badge">Agent Control · 本地鉴权网关</span>
     <h1>访问受保护，请先扫码配对</h1>
     <p>${message}</p>
-    <p>请在本机打开控制台，点击左侧 <strong>「手机远程」</strong>，用手机相机或微信扫描当前二维码完成一次性登录。</p>
+    <p>若你在微信里已打开过，桌面 App / 桌面快捷方式因 <strong>Cookie 相互独立</strong>，需要在本页面内重新扫码或粘贴一次完整配对链接。</p>
+
+    <div id="nativeActions" class="actions" style="display:none">
+      <button type="button" id="btnScan" class="btn btn-primary">扫码配对电脑</button>
+      <button type="button" id="btnLines" class="btn">切换 / 管理连接线路</button>
+    </div>
+
+    <div class="divider">或粘贴电脑端配对链接</div>
+    <form id="pairForm" class="pair-form" novalidate>
+      <input id="pairInput" class="pair-input" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴含 /connect/ 的完整配对链接或配对令牌" />
+      <p id="pairErr" class="form-err"></p>
+      <button type="submit" id="btnSubmit" class="btn btn-primary">验证并进入 Looma</button>
+      <button type="button" id="btnReload" class="btn">已配对？刷新重试</button>
+    </form>
+
+    <p class="hint">请在本机运行 <strong>start-remote.bat</strong> 或打开控制台左侧 <strong>「手机远程」</strong> 获取二维码。</p>
   </main>
+  <script>
+    (function () {
+      var bridge = window.HarmonyBridge || window.LoomaBridge || null;
+      var nativeBox = document.getElementById("nativeActions");
+      var submitBtn = document.getElementById("btnSubmit");
+      if (bridge && typeof bridge.openScanner === "function") {
+        nativeBox.style.display = "flex";
+        submitBtn.className = "btn";
+        document.getElementById("btnScan").addEventListener("click", function () {
+          try { bridge.openScanner(); } catch (e) {}
+        });
+        document.getElementById("btnLines").addEventListener("click", function () {
+          try {
+            if (typeof bridge.openLineManager === "function") bridge.openLineManager();
+            else bridge.openScanner();
+          } catch (e) {}
+        });
+      }
+      document.getElementById("btnReload").addEventListener("click", function () {
+        if (bridge && typeof bridge.reloadPage === "function") {
+          try { bridge.reloadPage(); return; } catch (e) {}
+        }
+        window.location.replace("/m");
+      });
+      var form = document.getElementById("pairForm");
+      var input = document.getElementById("pairInput");
+      var errEl = document.getElementById("pairErr");
+      function showErr(msg) {
+        errEl.textContent = msg;
+        errEl.style.display = "block";
+      }
+      form.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        errEl.style.display = "none";
+        var raw = String(input.value || "").trim();
+        if (!raw) {
+          showErr("请先粘贴电脑端生成的完整配对链接（包含 /connect/）或配对令牌。");
+          return;
+        }
+        if (/^https?:\\/\\//i.test(raw)) {
+          try {
+            var u = new URL(raw);
+            if (u.protocol !== "http:" && u.protocol !== "https:") {
+              showErr("仅支持 http:// 或 https:// 配对链接。");
+              return;
+            }
+            if (u.pathname.indexOf("/connect/") < 0) {
+              showErr("该链接不含 /connect/ 配对令牌（微信打开后会自动去掉令牌）。请复制电脑端二维码下方的完整配对链接。");
+              return;
+            }
+            if (!u.searchParams.has("view")) u.searchParams.set("view", "mobile");
+            window.location.href = u.toString();
+            return;
+          } catch (e) {
+            showErr("链接格式无效，请检查是否复制完整。");
+            return;
+          }
+        }
+        if (/^[A-Za-z0-9_-]{12,128}$/.test(raw)) {
+          window.location.href = window.location.origin + "/connect/" + encodeURIComponent(raw) + "?view=mobile";
+          return;
+        }
+        showErr("未识别到有效的配对链接或令牌，请复制电脑端完整的 /connect/ 链接。");
+      });
+    })();
+  </script>
 </body>
 </html>`;
   }
