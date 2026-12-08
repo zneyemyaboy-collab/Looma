@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#FAF9F5" media="(prefers-color-scheme: light)" />
+  <meta name="theme-color" content="#141413" media="(prefers-color-scheme: dark)" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Looma</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
+  <link rel="manifest" href="/mobile-manifest.webmanifest" />
+  <script>
+    (function () {
+      try {
+        var skinRaw = localStorage.getItem("ar-skin-v1");
+        var skin = skinRaw ? JSON.parse(skinRaw) : null;
+        var saved = (skin && skin.mode) || localStorage.getItem("ar-theme");
+        var mode = saved === "light" || saved === "dark" ? saved : "system";
+        var light = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+        var resolved = mode === "system" ? (light ? "light" : "dark") : mode;
+        document.documentElement.dataset.theme = resolved;
+        document.documentElement.style.colorScheme = resolved;
+      } catch {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m19" />
+  <link rel="stylesheet" href="/mobile.css?v=20261208m19" />
+</head>
+<body>
+  <div id="app" class="app">
+    <!-- 页面 1：极简任务清单 -->
+    <section id="homeView" class="view is-active" aria-label="任务列表">
+      <header class="top-header">
+        <div class="header-left">
+          <span id="connDot" class="conn-dot" title="连接状态"></span>
+          <h1 class="header-title">任务</h1>
+        </div>
+        <div class="header-right">
+          <button type="button" id="quotaBtn" class="icon-btn quota-icon-btn" aria-label="额度与余额" title="额度与余额">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4-4"/><path d="M16 17h5M18.5 14.5v5"/></svg>
+            <span id="quotaAlertDot" class="quota-alert-dot" hidden></span>
+          </button>
+          <button type="button" id="themeBtn" class="icon-btn" aria-label="外观与皮肤" title="外观与皮肤">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="13.5" cy="6.5" r=".8" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".8" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".8" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".8" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.93 0 1.5-.75 1.5-1.5 0-.39-.15-.74-.39-1.01-.23-.26-.38-.61-.38-.99 0-.83.67-1.5 1.5-1.5H16c3.31 0 6-2.69 6-6 0-4.96-4.49-9-10-9Z"/></svg>
+          </button>
+          <button type="button" id="connectBtn" class="icon-btn" aria-label="扫码与连接线路" title="扫码/线路">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="12" x2="17" y2="12"/></svg>
+          </button>
+        </div>
+      </header>
+
+      <nav class="filter-bar" role="tablist" aria-label="引擎筛选">
+        <button type="button" class="filter-pill is-active" data-filter="all" role="tab" aria-selected="true">全部</button>
+        <button type="button" class="filter-pill" data-filter="codex" role="tab" aria-selected="false"><span class="brand-icon is-codex" aria-hidden="true"></span><span>Codex</span></button>
+        <button type="button" class="filter-pill" data-filter="antigravity" role="tab" aria-selected="false"><span class="brand-icon is-antigravity" aria-hidden="true"></span><span>Antigravity</span></button>
+        <button type="button" class="filter-pill" data-filter="deepseek" role="tab" aria-selected="false"><span class="brand-icon is-deepseek" aria-hidden="true"></span><span>DeepSeek</span></button>
+      </nav>
+
+      <main id="threadListScroll" class="list-scroll">
+        <div id="threadListRoot" class="thread-groups">
+          <div class="mobius-loader-wrap">
+            <canvas class="mobius-dot-canvas" aria-hidden="true"></canvas>
+            <span class="mobius-loader-text">正在同步任务…</span>
+          </div>
+        </div>
+      </main>
+
+      <button type="button" id="newTaskFab" class="fab-new" aria-label="新建任务" title="新建任务">
+        <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+      </button>
+    </section>
+
+    <!-- 页面 2：纯粹任务跟进对话流 -->
+    <section id="chatView" class="view" aria-label="任务对话" hidden>
+      <header class="chat-header">
+        <button type="button" id="backBtn" class="icon-btn back-btn" aria-label="返回任务列表">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <div class="chat-title-wrap">
+          <div id="chatTitle" class="chat-title">任务详情</div>
+          <div id="chatMeta" class="chat-meta"></div>
+        </div>
+        <div id="chatStateBadge" class="chat-state-badge" hidden></div>
+      </header>
+
+      <main id="chatScroll" class="chat-scroll">
+        <div id="chatStream" class="chat-stream"></div>
+        <div id="liveTurnBox" class="live-turn-box" hidden></div>
+      </main>
+
+      <div id="approvalDock" class="approval-dock" hidden></div>
+      <div id="lockConflictDock" class="approval-dock" hidden></div>
+      <div id="queuedStrip" class="queued-strip" hidden></div>
+
+      <footer class="composer-wrap">
+        <div class="composer-controls" id="chatControlsRow">
+          <button type="button" id="chatModelChip" class="ctrl-chip" data-pick-mode="chat-model">
+            <span class="brand-icon is-xs" id="chatModelBrandIcon" aria-hidden="true"></span>
+            <span class="ctrl-chip-text" id="chatModelLabel">默认模型</span>
+            <span class="ctrl-chip-caret">▾</span>
+          </button>
+          <button type="button" id="chatEffortChip" class="ctrl-chip" data-pick-mode="chat-effort" hidden>
+            <span class="ctrl-chip-text" id="chatEffortLabel">思考</span>
+            <span class="ctrl-chip-caret">▾</span>
+          </button>
+          <button type="button" id="chatPermChip" class="ctrl-chip" data-pick-mode="chat-perm">
+            <span class="ctrl-chip-text" id="chatPermLabel">工作区</span>
+            <span class="ctrl-chip-caret">▾</span>
+          </button>
+        </div>
+        <div class="composer-box">
+          <textarea id="promptInput" class="composer-input" rows="1" placeholder="继续补充指令…" enterkeyhint="send"></textarea>
+          <div class="composer-actions">
+            <button type="button" id="stopBtn" class="action-btn is-stop" aria-label="停止运行" title="停止" hidden>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2.5"/></svg>
+            </button>
+            <button type="button" id="sendBtn" class="action-btn is-send" aria-label="发送" title="发送" disabled>
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+            </button>
+          </div>
+        </div>
+      </footer>
+    </section>
+
+    <!-- 极简新建任务弹层 -->
+    <div id="newSheetBackdrop" class="sheet-backdrop" hidden>
+      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="新建任务">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2>新建任务</h2>
+          <button type="button" id="closeNewSheetBtn" class="text-btn">取消</button>
+        </div>
+
+        <div class="sheet-field">
+          <label class="field-label">智能体</label>
+          <div id="newProviderSeg" class="seg-group seg-3">
+            <button type="button" class="seg-btn is-active" data-provider="codex"><span class="brand-icon is-codex" aria-hidden="true"></span><span>Codex</span></button>
+            <button type="button" class="seg-btn" data-provider="antigravity"><span class="brand-icon is-antigravity" aria-hidden="true"></span><span>Antigravity</span></button>
+            <button type="button" class="seg-btn" data-provider="deepseek"><span class="brand-icon is-deepseek" aria-hidden="true"></span><span>DeepSeek</span></button>
+          </div>
+        </div>
+
+        <div class="sheet-field">
+          <label class="field-label">模型 · 思考强度 · 权限</label>
+          <div class="composer-controls is-sheet">
+            <button type="button" id="newModelChip" class="ctrl-chip" data-pick-mode="new-model">
+              <span class="ctrl-chip-text" id="newModelLabel">默认模型</span>
+              <span class="ctrl-chip-caret">▾</span>
+            </button>
+            <button type="button" id="newEffortChip" class="ctrl-chip" data-pick-mode="new-effort" hidden>
+              <span class="ctrl-chip-text" id="newEffortLabel">思考</span>
+              <span class="ctrl-chip-caret">▾</span>
+            </button>
+            <button type="button" id="newPermChip" class="ctrl-chip" data-pick-mode="new-perm">
+              <span class="ctrl-chip-text" id="newPermLabel">工作区</span>
+              <span class="ctrl-chip-caret">▾</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="sheet-field">
+          <div class="field-label-row">
+            <label class="field-label">工作区</label>
+            <button type="button" id="toggleCreateWsBtn" class="inline-accent-btn">+ 新建工作区</button>
+          </div>
+          <div id="createWsBox" class="create-ws-box" hidden>
+            <div id="wsBaseChips" class="dir-chips"></div>
+            <div class="create-ws-row">
+              <input type="text" id="newWsNameInput" class="sheet-input" placeholder="输入新项目文件夹名，如 my-app" autocomplete="off" />
+              <button type="button" id="confirmCreateWsBtn" class="mini-accent-btn">创建</button>
+            </div>
+          </div>
+          <div id="recentDirChips" class="dir-chips"></div>
+          <input type="text" id="newCwdInput" class="sheet-input" placeholder="选择或输入电脑工作区路径（留空用默认目录）" autocomplete="off" />
+        </div>
+
+        <div class="sheet-field">
+          <label class="field-label">任务指令</label>
+          <textarea id="newPromptInput" class="sheet-textarea" rows="3" placeholder="直接描述你要让它完成的任务…"></textarea>
+        </div>
+
+        <button type="button" id="submitNewTaskBtn" class="primary-full-btn">开始任务</button>
+      </div>
+    </div>
+
+    <!-- 通用精简单选底抽屉（模型 / 思考强度 / 权限） -->
+    <div id="pickerSheetBackdrop" class="sheet-backdrop is-elevated" hidden>
+      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="选择配置">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2 id="pickerSheetTitle" class="sheet-title-row">选择</h2>
+          <button type="button" id="closePickerSheetBtn" class="text-btn">关闭</button>
+        </div>
+        <div id="pickerSheetSub" class="picker-sub" hidden></div>
+        <div id="pickerOptionsList" class="picker-options"></div>
+      </div>
+    </div>
+
+    <!-- 模型额度与重置时间底抽屉 -->
+    <div id="quotaSheetBackdrop" class="sheet-backdrop" hidden>
+      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="模型额度与重置时间">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2>额度与余额</h2>
+          <button type="button" id="closeQuotaSheetBtn" class="text-btn">关闭</button>
+        </div>
+        <div id="quotaCardsRoot" class="quota-cards"></div>
+        <button type="button" id="refreshQuotaBtn" class="secondary-full-btn">刷新最新额度</button>
+      </div>
+    </div>
+
+    <!-- 外观与皮肤定制抽屉 -->
+    <div id="skinSheetBackdrop" class="sheet-backdrop" hidden>
+      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="外观与皮肤">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2>外观与皮肤</h2>
+          <button type="button" id="closeSkinSheetBtn" class="text-btn">完成</button>
+        </div>
+
+        <div class="sheet-field">
+          <label class="field-label">明暗模式</label>
+          <div id="skinModeSeg" class="seg-group seg-3">
+            <button type="button" class="seg-btn" data-skin-mode="system">跟随系统</button>
+            <button type="button" class="seg-btn" data-skin-mode="light">浅色</button>
+            <button type="button" class="seg-btn" data-skin-mode="dark">深色</button>
+          </div>
+        </div>
+
+        <div class="sheet-field">
+          <label class="field-label">强调色（按钮 · 选中态 · 链接）</label>
+          <div id="skinAccentGrid" class="swatch-grid"></div>
+        </div>
+
+        <div class="sheet-field">
+          <label class="field-label">界面画布色调（背景 · 任务卡片）</label>
+          <div id="skinSurfaceRow" class="dir-chips"></div>
+        </div>
+
+        <div class="sheet-field">
+          <label class="field-label">顶栏与筛选区色调</label>
+          <div id="skinHeaderRow" class="dir-chips"></div>
+        </div>
+
+        <div class="sheet-field">
+          <label class="field-label">用户消息气泡配色</label>
+          <div id="skinBubbleRow" class="dir-chips"></div>
+        </div>
+
+        <div class="sheet-field">
+          <div class="field-label-row">
+            <label class="field-label">会话背景</label>
+            <label class="inline-accent-btn" for="skinBgFileInput" style="cursor:pointer">+ 从相册选图</label>
+            <input type="file" id="skinBgFileInput" accept="image/*" hidden />
+          </div>
+          <div id="skinChatBgRow" class="dir-chips"></div>
+          <div id="skinCustomBgCtrl" class="skin-bg-ctrl" hidden>
+            <div class="field-label-row">
+              <span class="field-label">背景文字遮罩强度</span>
+              <button type="button" id="clearSkinBgBtn" class="inline-accent-btn">移除背景图</button>
+            </div>
+            <input type="range" id="skinBgMaskRange" class="skin-range" min="35" max="92" step="1" value="72" />
+          </div>
+        </div>
+
+        <button type="button" id="resetSkinBtn" class="secondary-full-btn">恢复默认外观</button>
+      </div>
+    </div>
+
+    <!-- 极简连接/刷新弹窗 -->
+    <div id="connSheetBackdrop" class="sheet-backdrop" hidden>
+      <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="连接状态">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2>连接</h2>
+          <button type="button" id="closeConnSheetBtn" class="text-btn">关闭</button>
+        </div>
+        <p id="connSheetInfo" class="sheet-desc"></p>
+        <div class="sheet-stack">
+          <button type="button" id="nativeScanBtn" class="primary-full-btn" hidden>扫码配对新线路</button>
+          <button type="button" id="nativeLinesBtn" class="secondary-full-btn" hidden>切换已存线路（局域网 / 公网）</button>
+          <button type="button" id="refreshAllBtn" class="secondary-full-btn">立即同步最新状态</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 全屏图片灯箱 -->
+    <div id="mediaLightbox" class="lightbox" hidden>
+      <div class="lightbox-top">
+        <span id="lightboxTitle" class="lightbox-title"></span>
+        <div class="lightbox-actions">
+          <button type="button" id="lightboxDownloadBtn" class="lightbox-btn is-accent">下载</button>
+          <button type="button" id="lightboxCloseBtn" class="lightbox-btn">关闭</button>
+        </div>
+      </div>
+      <div class="lightbox-stage" id="lightboxStage">
+        <img id="lightboxImg" class="lightbox-img" alt="预览图片" />
+      </div>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+  </div>
+  <script type="module" src="/mobile.js?v=20261208m19"></script>
+</body>
+</html>

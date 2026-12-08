@@ -1,0 +1,635 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>Looma · 3D 点阵动效实时展厅</title>
+  <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m16" />
+  <style>
+    :root {
+      --bg: #f8f5ef;
+      --bg-end: #f0e9de;
+      --card: #fffefb;
+      --border: #e6dfd2;
+      --text: #1f1e1c;
+      --muted: #7c766c;
+      --accent: #d97757;
+      --pill-bg: #f3ede3;
+      --shadow: 0 8px 24px rgba(102, 72, 50, 0.06);
+    }
+    html[data-theme="dark"] {
+      --bg: #141413;
+      --bg-end: #191816;
+      --card: #1d1c1a;
+      --border: #2c2a26;
+      --text: #eceae4;
+      --muted: #989288;
+      --pill-bg: #262421;
+      --shadow: 0 10px 28px rgba(0, 0, 0, 0.34);
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Google Sans Flex", "Google Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: linear-gradient(165deg, var(--bg) 0%, var(--bg-end) 100%);
+      padding: max(18px, env(safe-area-inset-top)) 16px max(28px, env(safe-area-inset-bottom));
+    }
+    .wrap { max-width: 980px; margin: 0 auto; }
+    .top {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .title-box h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .title-box p {
+      margin: 4px 0 0;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+    }
+    .btn.is-active {
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .swatches {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+    }
+    .swatch {
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      border: 2px solid transparent;
+      cursor: pointer;
+      padding: 0;
+    }
+    .swatch.is-active {
+      transform: scale(1.15);
+      box-shadow: 0 0 0 2px var(--card), 0 0 0 3.5px var(--text);
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 14px;
+    }
+    @media (max-width: 720px) {
+      .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 11px; }
+    }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 22px;
+      padding: 12px 12px 14px;
+      box-shadow: var(--shadow);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      cursor: pointer;
+      transition: transform 0.16s ease, border-color 0.16s ease;
+    }
+    .card:active { transform: scale(0.975); }
+    .card:hover { border-color: var(--accent); }
+    .card-head {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 2px;
+    }
+    .badge {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      color: var(--muted);
+    }
+    .badge.is-cur { color: var(--accent); }
+    .tag {
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .stage {
+      width: 124px;
+      height: 124px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .stage canvas { display: block; width: 124px; height: 124px; }
+    .mini-row {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      margin: 34px 0;
+      border-radius: 14px;
+      background: var(--pill-bg);
+      font-size: 12.5px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    .mini-row canvas { display: block; width: 22px; height: 22px; flex-shrink: 0; }
+    body.is-mini .stage { display: none; }
+    body.is-mini .mini-row { display: inline-flex; }
+    .card-title {
+      font-size: 14.5px;
+      font-weight: 600;
+      margin-top: 2px;
+      text-align: center;
+    }
+    .card-sub {
+      font-size: 11px;
+      color: var(--muted);
+      margin-top: 2px;
+      text-align: center;
+    }
+    .modal {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      background: rgba(20, 19, 17, 0.56);
+      backdrop-filter: blur(12px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal[hidden] { display: none; }
+    .modal-card {
+      width: min(360px, 100%);
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 28px;
+      padding: 20px 20px 24px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28);
+    }
+    .modal-top {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .modal-stage canvas { width: 240px; height: 240px; display: block; }
+    .modal-mini {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: var(--pill-bg);
+      font-size: 13px;
+      color: var(--muted);
+      margin-top: 6px;
+    }
+    .modal-mini canvas { width: 22px; height: 22px; display: block; }
+    .modal-desc {
+      margin: 10px 0 0;
+      font-size: 12.5px;
+      line-height: 1.55;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <div class="title-box">
+        <h1>Looma · 3D 点阵动效展厅</h1>
+        <p>60fps 实时渲染 · 点击任意卡片可放大对比大画布与 22px 迷你气泡</p>
+      </div>
+      <div class="controls">
+        <a class="btn" href="/m">← 返回任务</a>
+        <button type="button" id="sizeToggle" class="btn">切换 22px 迷你模式</button>
+        <button type="button" id="themeToggle" class="btn">深/浅色</button>
+        <div class="swatches" id="swatches" aria-label="主题色"></div>
+      </div>
+    </header>
+    <main class="grid" id="grid"></main>
+  </div>
+
+  <div class="modal" id="modal" hidden>
+    <div class="modal-card">
+      <div class="modal-top">
+        <span class="badge is-cur" id="modalBadge">01</span>
+        <button type="button" class="btn" id="modalClose">关闭</button>
+      </div>
+      <div class="modal-stage"><canvas id="modalCanvas"></canvas></div>
+      <div class="card-title" id="modalTitle" style="font-size:18px"></div>
+      <div class="card-sub" id="modalSub"></div>
+      <div class="modal-mini">
+        <canvas id="modalMiniCanvas"></canvas>
+        <span>Antigravity 正在处理…</span>
+      </div>
+      <p class="modal-desc" id="modalDesc"></p>
+    </div>
+  </div>
+
+  <script>
+    const ITEMS = [
+      { id: "cube", num: "01", title: "点魔方（现款）", sub: "RUBIK CUBE · 27 DOTS", tag: "全场景", desc: "3×3×3 共 27 颗圆点逐层 90° 扭转并伴随 3D 翻滚，大小和透明度随景深平滑变化。" },
+      { id: "tesseract", num: "02", title: "四维超立方体", sub: "4D TESSERACT · 16 DOTS", tag: "启动 / 22px", desc: "16 颗顶点在 4D XW 平面持续旋转投影，内层立方体源源不断翻涌成外层。" },
+      { id: "astrolabe", num: "03", title: "三环浑天仪", sub: "ASTROLABE · 3 RINGS", tag: "启动 / 22px", desc: "三道正交 3D 点阵星轨交叉进动，呼应 Codex · Antigravity · DeepSeek 三引擎协同。" },
+      { id: "hyperboloid", num: "04", title: "双曲面沙漏", sub: "HYPERBOLOID · TWIST", tag: "加载 / 22px", desc: "上下点阵环正反拧转 130° 收束为单叶双曲面细腰，再优雅回弹舒展。" },
+      { id: "mobius", num: "05", title: "莫比乌斯粒子带", sub: "MÖBIUS DOT RIBBON", tag: "会话加载", desc: "三股交错圆点沿 3D ∞ 扭转轨道首尾循环，交叉处按景深自动前后穿插。" },
+      { id: "torus", num: "06", title: "3D 环面涡旋", sub: "TORUS FLUX · VORTEX", tag: "会话加载", desc: "甜甜圈环面一边公转、一边沿管壁向内翻转吞吐，空间纵深与催眠感最强。" },
+      { id: "fibonacci", num: "07", title: "斐波那契脉冲球", sub: "FIBONACCI SPHERE", tag: "加载 / 启动", desc: "44 颗黄金角球面点阵缓慢自转，一道暖光脉冲波沿纬度周期性扫过。" },
+      { id: "wave", num: "08", title: "5×5 重力涟漪", sub: "WAVE MATRIX · 25 DOTS", tag: "全场景", desc: "斜俯视悬浮点阵由中心荡开正弦水波，波峰放大提亮、波谷微缩淡出。" },
+      { id: "morph", num: "09", title: "多面体粒子蜕变", sub: "MORPH · CUBE↔SPHERE", tag: "启动 / 思考", desc: "27 颗圆点在点魔方 → 球体 → 环面 → 正八面体之间丝滑磁吸重组。" },
+    ];
+
+    const COLORS = ["#D97757", "#2563EB", "#2E8B57", "#7C3AED", "#D9822B"];
+    let accentHex = "#D97757";
+    let accentRgb = { r: 217, g: 119, b: 87 };
+    let activeModalIdx = -1;
+
+    function hexToRgb(hex) {
+      const m = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+      return m ? { r: parseInt(m[1], 16), g: parseInt(m[2], 16), b: parseInt(m[3], 16) } : { r: 217, g: 119, b: 87 };
+    }
+
+    const GA = Math.PI * (3 - Math.sqrt(5));
+    const CUBE_27 = [];
+    for (let y = -1; y <= 1; y++) for (let x = -1; x <= 1; x++) for (let z = -1; z <= 1; z++) CUBE_27.push([x * 0.72, y * 0.72, z * 0.72]);
+    const SPHERE_27 = Array.from({ length: 27 }, (_, i) => {
+      const yn = 1 - ((i + 0.5) / 27) * 2;
+      const rr = Math.sqrt(Math.max(0, 1 - yn * yn));
+      const th = GA * i;
+      return [Math.cos(th) * rr * 1.12, yn * 1.12, Math.sin(th) * rr * 1.12];
+    });
+    const TORUS_27 = [];
+    for (let i = 0; i < 9; i++) {
+      const u = (i / 9) * Math.PI * 2;
+      for (let j = 0; j < 3; j++) {
+        const v = (j / 3 + i * 0.11) * Math.PI * 2;
+        TORUS_27.push([(0.88 + 0.36 * Math.cos(v)) * Math.cos(u), 0.36 * Math.sin(v) * 1.15, (0.88 + 0.36 * Math.cos(v)) * Math.sin(u)]);
+      }
+    }
+    const OCTA_27 = SPHERE_27.map(([x, y, z]) => {
+      const s = 1.32 / (Math.abs(x) + Math.abs(y) + Math.abs(z) + 1e-6);
+      return [x * s, y * s, z * s];
+    });
+    const TESS_V = [];
+    for (const a of [-1, 1]) for (const b of [-1, 1]) for (const c of [-1, 1]) for (const d of [-1, 1]) TESS_V.push([a, b, c, d]);
+    const TESS_E = [];
+    for (let i = 0; i < 16; i++) for (let j = i + 1; j < 16; j++) {
+      let diff = 0;
+      for (let k = 0; k < 4; k++) if (TESS_V[i][k] !== TESS_V[j][k]) diff++;
+      if (diff === 1) TESS_E.push([i, j]);
+    }
+
+    function easeInOutCubic(t) {
+      t = Math.max(0, Math.min(1, t));
+      return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+    }
+
+    function rotYXZ(x, y, z, ay, ax, az = 0) {
+      const cy = Math.cos(ay), sy = Math.sin(ay);
+      const cx = Math.cos(ax), sx = Math.sin(ax);
+      const x1 = x * cy + z * sy;
+      const z1 = -x * sy + z * cy;
+      const y2 = y * cx - z1 * sx;
+      const z2 = y * sx + z1 * cx;
+      if (az) {
+        const cz = Math.cos(az), sz = Math.sin(az);
+        return [x1 * cz - y2 * sz, x1 * sz + y2 * cz, z2];
+      }
+      return [x1, y2, z2];
+    }
+
+    function drawLoader(canvas, id, nowMs, cssSize) {
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      const px = Math.round(cssSize * dpr);
+      if (canvas.width !== px || canvas.height !== px) {
+        canvas.width = px;
+        canvas.height = px;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.clearRect(0, 0, px, px);
+
+      const isMini = cssSize <= 32;
+      const cx = px * 0.5, cy = px * 0.5;
+      const sc = px * (isMini ? 0.31 : 0.30);
+      const rScale = px / 180;
+      const miniMul = isMini ? 1.55 : 1.0;
+
+      const phase = ((nowMs % 6000) / 6000);
+      const tau = Math.PI * 2;
+      const ang = phase * tau;
+      const dots = [];
+      const lines = [];
+      const proj = (x, y, z, d = 4.6) => {
+        const p = d / Math.max(1, d - z);
+        return [cx + x * sc * p, cy + y * sc * p, z];
+      };
+
+      if (id === "cube") {
+        const moves = [[1,1,1],[0,1,-1],[2,1,1],[1,-1,-1],[0,-1,1],[2,-1,-1]];
+        const mf = phase * 6, mi = Math.floor(mf) % 6, lt = mf - Math.floor(mf);
+        const [am, lay, dr] = moves[mi];
+        const sa = easeInOutCubic(Math.min(1, lt / 0.72)) * Math.PI * 0.5 * dr;
+        const cs = Math.cos(sa), sn = Math.sin(sa);
+        const ay = ang, ax = 0.52 + Math.sin(ang) * 0.22, az = Math.cos(ang) * 0.12;
+        for (let ix = -1; ix <= 1; ix++) for (let iy = -1; iy <= 1; iy++) for (let iz = -1; iz <= 1; iz++) {
+          let x = ix * 0.68, y = iy * 0.68, z = iz * 0.68;
+          if (am === 0 && ix === lay) { const ny = y*cs - z*sn; z = y*sn + z*cs; y = ny; }
+          else if (am === 1 && iy === lay) { const nx = x*cs + z*sn; z = -x*sn + z*cs; x = nx; }
+          else if (am === 2 && iz === lay) { const nx = x*cs - y*sn; y = x*sn + y*cs; x = nx; }
+          const [rx, ry, rz] = rotYXZ(x, y, z, ay, ax, az);
+          const [sx, sy, zz] = proj(rx, ry, rz, 4.4);
+          const dp = Math.max(0, Math.min(1, (zz + 1.25) / 2.5));
+          dots.push([zz, sx, sy, (4.3 + dp * 5.0) * rScale * miniMul, 0.24 + dp * 0.76, dp]);
+        }
+      } else if (id === "tesseract") {
+        const cxw = Math.cos(ang), sxw = Math.sin(ang);
+        const pts = [];
+        for (const [vx, vy, vz, vw] of TESS_V) {
+          const nx = vx * cxw - vw * sxw, nw = vx * sxw + vw * cxw;
+          const ny = vy * Math.cos(0.45) - vz * Math.sin(0.45);
+          const nz = vy * Math.sin(0.45) + vz * Math.cos(0.45);
+          const wp = 2.0 / (3.35 - nw);
+          const [rx, ry, rz] = rotYXZ(nx * wp * 0.72, ny * wp * 0.72, nz * wp * 0.72, ang + 0.55, 0.44 + Math.sin(ang) * 0.16);
+          const [sx, sy, zz] = proj(rx, ry, rz, 5.4);
+          const dp = Math.max(0, Math.min(1, (zz + 1.45) / 2.9));
+          const wn = (nw + 1.42) / 2.84;
+          pts.push([sx, sy, zz, dp]);
+          dots.push([zz, sx, sy, (3.9 + dp * 4.6 + wn * 1.2) * rScale * miniMul, 0.28 + dp * 0.72, dp]);
+        }
+        for (const [i, j] of TESS_E) {
+          const a = pts[i], b = pts[j], ad = 0.5 * (a[3] + b[3]);
+          lines.push([a[0], a[1], b[0], b[1], (isMini ? 0.7 : 1.35) * dpr, 0.14 + ad * 0.28]);
+        }
+      } else if (id === "astrolabe") {
+        const specs = [
+          [1.16, isMini ? 10 : 16, ang, 0.55 + Math.sin(ang) * 0.25, 0.15],
+          [0.86, isMini ? 8 : 12, -ang * 2, 1.18, ang],
+          [0.56, isMini ? 6 : 9, ang * 2, 0.25, -ang],
+        ];
+        for (const [rad, n, ryA, rxA, rzA] of specs) {
+          const rp = [];
+          for (let k = 0; k < n; k++) {
+            const th = (k / n) * tau;
+            const [rx, ry, rz] = rotYXZ(Math.cos(th) * rad, 0, Math.sin(th) * rad, ryA, rxA, rzA);
+            const [sx, sy, zz] = proj(rx, ry, rz, 4.8);
+            const dp = Math.max(0, Math.min(1, (zz + 1.25) / 2.5));
+            rp.push([sx, sy, dp]);
+            dots.push([zz, sx, sy, (3.0 + dp * 4.2) * rScale * miniMul, 0.24 + dp * 0.76, dp]);
+          }
+          if (!isMini) {
+            for (let k = 0; k < n; k++) {
+              const a = rp[k], b = rp[(k + 1) % n];
+              lines.push([a[0], a[1], b[0], b[1], 0.9 * dpr, 0.08 + 0.15 * 0.5 * (a[2] + b[2])]);
+            }
+          }
+        }
+        dots.push([0, cx, cy, (4.8 + Math.sin(ang * 2) * 0.9) * rScale * miniMul, 0.95, 0.85]);
+      } else if (id === "hyperboloid") {
+        const tw = Math.sin(ang * 2) * Math.PI * 0.72;
+        const nc = isMini ? 7 : 10, nr = isMini ? 4 : 5;
+        const ends = [];
+        for (let ri = 0; ri < nr; ri++) {
+          const v = (ri / (nr - 1)) * 2 - 1, tl = (v + 1) * 0.5;
+          for (let ci = 0; ci < nc; ci++) {
+            const ba = (ci / nc) * tau + ang;
+            const at = ba - tw * 0.5, ab = ba + tw * 0.5;
+            const x = (Math.cos(at) * (1 - tl) + Math.cos(ab) * tl) * 0.9;
+            const z = (Math.sin(at) * (1 - tl) + Math.sin(ab) * tl) * 0.9;
+            const [rx, ry, rz] = rotYXZ(x, v * 1.02, z, 0.3, 0.34);
+            const [sx, sy, zz] = proj(rx, ry, rz, 4.8);
+            const dp = Math.max(0, Math.min(1, (zz + 1.1) / 2.2));
+            if (ri === 0) ends[ci] = [sx, sy, dp];
+            else if (ri === nr - 1 && !isMini) lines.push([ends[ci][0], ends[ci][1], sx, sy, 0.9 * dpr, 0.09 + 0.14 * dp]);
+            const wb = (1 - Math.abs(v)) * Math.abs(Math.sin(ang * 2)) * 1.5;
+            dots.push([zz, sx, sy, (2.7 + dp * 3.8 + wb) * rScale * miniMul, 0.24 + dp * 0.76, dp]);
+          }
+        }
+      } else if (id === "mobius") {
+        const nu = isMini ? 18 : 34;
+        const strands = isMini ? [-0.24, 0.24] : [-0.26, 0, 0.26];
+        for (const st of strands) {
+          for (let i = 0; i < nu; i++) {
+            const u = (i / nu) * tau + ang;
+            const dn = 1 + Math.sin(u) ** 2;
+            const bx = (1.42 * Math.cos(u)) / dn;
+            const by = (1.12 * Math.sin(u) * Math.cos(u)) / dn;
+            const bz = 0.36 * Math.sin(u);
+            const tw = u * 0.5 + ang;
+            const [rx, ry, rz] = rotYXZ(bx, by + st * Math.cos(tw), bz + st * Math.sin(tw) * 1.15, Math.sin(ang) * 0.28, 0.32 + Math.cos(ang) * 0.14);
+            const [sx, sy, zz] = proj(rx, ry, rz, 4.6);
+            const dp = Math.max(0, Math.min(1, (zz + 0.75) / 1.5));
+            const pulse = Math.exp(-((Math.sin(u - ang * 2) - 1) ** 2) * 3.5);
+            dots.push([zz, sx, sy, ((st === 0 ? 2.2 : 2.9) + dp * 3.2 + pulse * 1.4) * rScale * miniMul, (0.20 + dp * 0.78) * (st === 0 ? 0.68 : 1), dp]);
+          }
+        }
+      } else if (id === "torus") {
+        const nm = isMini ? 10 : 14, nn = isMini ? 5 : 7;
+        for (let i = 0; i < nm; i++) {
+          const u = (i / nm) * tau + ang;
+          for (let j = 0; j < nn; j++) {
+            const v = (j / nn) * tau + ang * 2;
+            const x = (0.86 + 0.40 * Math.cos(v)) * Math.cos(u);
+            const z = (0.86 + 0.40 * Math.cos(v)) * Math.sin(u);
+            const y = 0.40 * Math.sin(v);
+            const [rx, ry, rz] = rotYXZ(x, y, z, 0.3, 0.68 + Math.sin(ang) * 0.16);
+            const [sx, sy, zz] = proj(rx, ry, rz, 4.6);
+            const dp = Math.max(0, Math.min(1, (zz + 1.25) / 2.5));
+            dots.push([zz, sx, sy, (2.0 + dp * 3.7 + Math.max(0, Math.sin(v)) * 0.9) * rScale * miniMul, 0.18 + dp * 0.82, dp]);
+          }
+        }
+      } else if (id === "fibonacci") {
+        const np = isMini ? 24 : 44;
+        const wy = Math.cos(ang * 2) * 1.22;
+        for (let i = 0; i < np; i++) {
+          const yn = 1 - ((i + 0.5) / np) * 2;
+          const rr = Math.sqrt(Math.max(0, 1 - yn * yn));
+          const th = GA * i + ang;
+          const pulse = Math.exp(-((yn - wy) ** 2) * 5.2);
+          const rs = 1.06 + pulse * 0.16;
+          const [rx, ry, rz] = rotYXZ(Math.cos(th) * rr * rs, yn * rs, Math.sin(th) * rr * rs, 0, 0.36);
+          const [sx, sy, zz] = proj(rx, ry, rz, 4.6);
+          const dp = Math.max(0, Math.min(1, (zz + 1.2) / 2.4));
+          dots.push([zz, sx, sy, (2.5 + dp * 3.8 + pulse * 2.4) * rScale * miniMul, Math.min(1, 0.18 + dp * 0.78 + pulse * 0.14), dp]);
+        }
+      } else if (id === "wave") {
+        const half = isMini ? 1 : 2;
+        const step = isMini ? 0.78 : 0.48;
+        for (let ix = -half; ix <= half; ix++) for (let iz = -half; iz <= half; iz++) {
+          const dist = Math.hypot(ix, iz);
+          const wv = Math.sin(dist * 1.75 - ang * 3);
+          const [rx, ry, rz] = rotYXZ(ix * step, -wv * 0.35, iz * step, 0.68 + Math.sin(ang) * 0.22, 0.62);
+          const [sx, sy, zz] = proj(rx, ry, rz, 4.8);
+          const dp = Math.max(0, Math.min(1, (zz + 1.35) / 2.7));
+          const cr = (wv + 1) * 0.5;
+          dots.push([zz, sx, sy, (3.0 + dp * 3.2 + cr * 3.3) * rScale * miniMul, Math.min(1, 0.22 + dp * 0.50 + cr * 0.36), dp]);
+        }
+      } else if (id === "morph") {
+        const tgts = [CUBE_27, SPHERE_27, TORUS_27, OCTA_27];
+        const sf = phase * 4, si = Math.floor(sf) % 4, st = sf - Math.floor(sf);
+        const mt = st < 0.32 ? 0 : easeInOutCubic((st - 0.32) / 0.68);
+        const src = tgts[si], dst = tgts[(si + 1) % 4];
+        const en = Math.sin(mt * Math.PI);
+        const cs = Math.cos(en * 0.45), sn = Math.sin(en * 0.45);
+        for (let i = 0; i < 27; i++) {
+          let x = src[i][0] * (1 - mt) + dst[i][0] * mt;
+          let y = src[i][1] * (1 - mt) + dst[i][1] * mt;
+          let z = src[i][2] * (1 - mt) + dst[i][2] * mt;
+          const nx = x * cs - z * sn; z = x * sn + z * cs; x = nx;
+          const [rx, ry, rz] = rotYXZ(x, y, z, ang + 0.5, 0.46 + Math.sin(ang) * 0.20);
+          const [sx, sy, zz] = proj(rx, ry, rz, 4.6);
+          const dp = Math.max(0, Math.min(1, (zz + 1.35) / 2.7));
+          dots.push([zz, sx, sy, (3.9 + dp * 4.6 + en * 0.8) * rScale * miniMul, 0.24 + dp * 0.76, dp]);
+        }
+      }
+
+      const { r, g, b } = accentRgb;
+      if (lines.length) {
+        ctx.lineCap = "round";
+        for (const [x0, y0, x1, y1, lw, al] of lines) {
+          ctx.beginPath();
+          ctx.moveTo(x0, y0);
+          ctx.lineTo(x1, y1);
+          ctx.lineWidth = lw;
+          ctx.strokeStyle = `rgba(${r},${g},${b},${al.toFixed(3)})`;
+          ctx.stroke();
+        }
+      }
+
+      dots.sort((a, b) => a[0] - b[0]);
+      for (const [, sx, sy, rad, al, dp] of dots) {
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(0.7, rad), 0, tau);
+        if (!isMini && rad > 3.5) {
+          const gr = ctx.createRadialGradient(sx - rad * 0.3, sy - rad * 0.32, rad * 0.08, sx, sy, rad);
+          gr.addColorStop(0, `rgba(${Math.min(255, r + 32)},${Math.min(255, g + 34)},${Math.min(255, b + 24)},${al.toFixed(3)})`);
+          gr.addColorStop(0.75, `rgba(${r},${g},${b},${al.toFixed(3)})`);
+          gr.addColorStop(1, `rgba(${Math.max(0, r - 18)},${Math.max(0, g - 16)},${Math.max(0, b - 12)},${al.toFixed(3)})`);
+          ctx.fillStyle = gr;
+        } else {
+          ctx.fillStyle = `rgba(${r},${g},${b},${al.toFixed(3)})`;
+        }
+        ctx.fill();
+      }
+    }
+
+    // Build grid
+    const grid = document.getElementById("grid");
+    const cards = ITEMS.map((it, idx) => {
+      const el = document.createElement("article");
+      el.className = "card";
+      el.innerHTML = `
+        <div class="card-head">
+          <span class="badge ${idx === 0 ? "is-cur" : ""}">${it.num}</span>
+          <span class="tag">${it.tag}</span>
+        </div>
+        <div class="stage"><canvas data-big></canvas></div>
+        <div class="mini-row"><canvas data-mini></canvas><span>正在处理…</span></div>
+        <div class="card-title">${it.title}</div>
+        <div class="card-sub">${it.sub}</div>
+      `;
+      el.addEventListener("click", () => openModal(idx));
+      grid.appendChild(el);
+      return { id: it.id, big: el.querySelector("[data-big]"), mini: el.querySelector("[data-mini]") };
+    });
+
+    // Swatches
+    const swBox = document.getElementById("swatches");
+    COLORS.forEach((hex, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "swatch" + (i === 0 ? " is-active" : "");
+      b.style.background = hex;
+      b.title = hex;
+      b.addEventListener("click", () => {
+        accentHex = hex;
+        accentRgb = hexToRgb(hex);
+        document.documentElement.style.setProperty("--accent", hex);
+        swBox.querySelectorAll(".swatch").forEach((x) => x.classList.remove("is-active"));
+        b.classList.add("is-active");
+      });
+      swBox.appendChild(b);
+    });
+
+    const sizeBtn = document.getElementById("sizeToggle");
+    sizeBtn.addEventListener("click", () => {
+      const mini = document.body.classList.toggle("is-mini");
+      sizeBtn.classList.toggle("is-active", mini);
+      sizeBtn.textContent = mini ? "切换大画布模式" : "切换 22px 迷你模式";
+    });
+
+    const themeBtn = document.getElementById("themeToggle");
+    themeBtn.addEventListener("click", () => {
+      const dark = document.documentElement.dataset.theme === "dark";
+      document.documentElement.dataset.theme = dark ? "light" : "dark";
+    });
+
+    const modal = document.getElementById("modal");
+    const modalCanvas = document.getElementById("modalCanvas");
+    const modalMiniCanvas = document.getElementById("modalMiniCanvas");
+    function openModal(idx) {
+      activeModalIdx = idx;
+      const it = ITEMS[idx];
+      document.getElementById("modalBadge").textContent = `${it.num} · ${it.tag}`;
+      document.getElementById("modalTitle").textContent = it.title;
+      document.getElementById("modalSub").textContent = it.sub;
+      document.getElementById("modalDesc").textContent = it.desc;
+      modal.hidden = false;
+    }
+    document.getElementById("modalClose").addEventListener("click", () => { modal.hidden = true; activeModalIdx = -1; });
+    modal.addEventListener("click", (e) => { if (e.target === modal) { modal.hidden = true; activeModalIdx = -1; } });
+
+    function loop(now) {
+      const miniMode = document.body.classList.contains("is-mini");
+      for (const c of cards) {
+        if (miniMode) drawLoader(c.mini, c.id, now, 22);
+        else drawLoader(c.big, c.id, now, 124);
+      }
+      if (activeModalIdx >= 0) {
+        const id = ITEMS[activeModalIdx].id;
+        drawLoader(modalCanvas, id, now, 240);
+        drawLoader(modalMiniCanvas, id, now, 22);
+      }
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>

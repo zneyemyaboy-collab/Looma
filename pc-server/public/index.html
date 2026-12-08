@@ -1,0 +1,1207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="ac-ui-version" content="20261207a" />
+  <title>RemoDeck · 多智能体远程控制台</title>
+  <link rel="icon" href="./favicon.ico" sizes="any" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon-192.png" />
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <script>
+    (function () {
+      try {
+        var saved = localStorage.getItem("ac-theme-mode");
+        var mode = saved === "light" || saved === "dark" || saved === "system" ? saved : "system";
+        var prefersLight = window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches;
+        var resolved = mode === "system" ? (prefersLight ? "light" : "dark") : mode;
+        document.documentElement.dataset.theme = resolved;
+        document.documentElement.dataset.themeMode = mode;
+        document.documentElement.style.colorScheme = resolved;
+      } catch {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./app.css?v=20261207a" />
+  <link rel="stylesheet" href="./project-workspace.css?v=20261207a" />
+  <link rel="stylesheet" href="./tycoon-assistant.css?v=20261204a" />
+  <link rel="stylesheet" href="./sprite-assistant.css?v=20261204a" />
+  <link rel="stylesheet" href="./vendor/xterm.css?v=20261204a" />
+  <link rel="stylesheet" href="./terminal-drawer.css?v=20261204a" />
+  <link rel="stylesheet" href="./iq-bench.css?v=20261204a" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <div id="sidebarBackdrop" class="sidebar-backdrop" hidden></div>
+
+    <aside id="sidebar" class="sidebar" aria-label="会话列表">
+      <div class="sidebar-header">
+        <div class="brand-row">
+          <button
+            type="button"
+            id="themeToggleBtn"
+            class="brand-title brand-theme-toggle"
+            title="主题：跟随系统（点击切换日间 / 深色模式，右键恢复跟随系统）"
+            aria-label="切换日间与深色模式"
+          >
+            <span class="brand-dot" id="sseStatusDot" title="实时连接状态"></span>
+            <strong>RemoDeck</strong>
+            <span id="themeToggleIcon" class="brand-theme-icon" data-icon="monitor" data-icon-size="12" aria-hidden="true"></span>
+          </button>
+          <div class="brand-row-meta">
+            <button
+              type="button"
+              id="sidebarAutomationsBtn"
+              class="brand-plan-btn"
+              title="Agent 定时计划与自动化任务"
+              aria-label="查看不同 Agent 定时计划"
+            >
+              <span class="btn-icon-glyph" data-icon="clock" data-icon-size="12" aria-hidden="true"></span>
+            </button>
+            <span class="host-pill" id="hostBadge">本机</span>
+          </div>
+        </div>
+        <div class="sidebar-actions">
+          <button type="button" id="newThreadBtn" class="btn-primary btn-sm sidebar-new-btn">+ 新建会话</button>
+          <button type="button" id="sidebarTasksBtn" class="btn-secondary btn-xs sidebar-view-btn" title="树状任务：查看父子任务、规划锚点与多会话联动">
+            <span class="btn-icon-glyph" data-icon="layers" data-icon-size="11" aria-hidden="true"></span>
+            <span>任务</span>
+            <span id="tasksCountBadge" class="menu-update-badge" hidden>0</span>
+          </button>
+          <button type="button" id="boardToggleBtn" class="btn-secondary btn-xs sidebar-view-btn" title="项目面板：查看所有项目会话" aria-pressed="true">
+            <span id="boardToggleIcon" class="btn-icon-glyph" data-icon="board" data-icon-size="11" aria-hidden="true"></span>
+            <span id="boardToggleLabel">面板</span>
+            <span id="boardAttentionDot" class="btn-attention-dot" hidden aria-hidden="true"></span>
+          </button>
+          <button type="button" id="remoteModalBtn" class="btn-secondary btn-xs remote-launch-btn" title="打开手机远程控制">
+            <span id="remoteActiveDot" class="remote-btn-dot" hidden aria-hidden="true"></span>
+            <span>远程</span>
+          </button>
+        </div>
+        <div id="localAppsStrip" class="local-apps-strip" aria-label="本机扩展工作台" hidden></div>
+      </div>
+
+      <div class="sidebar-filter-row">
+        <div id="providerTabs" class="provider-tabs" role="tablist" aria-label="按智能体筛选" title="右键或长按可设置显示哪些智能体">
+          <button type="button" class="provider-tab is-active" data-provider="all">全部</button>
+          <button type="button" class="provider-tab" data-provider="codex">Codex</button>
+          <button type="button" class="provider-tab" data-provider="claude">Claude</button>
+          <button type="button" class="provider-tab" data-provider="antigravity" title="Antigravity">Agy</button>
+          <button type="button" class="provider-tab" data-provider="grok">Grok</button>
+          <button type="button" class="provider-tab" data-provider="qoder">Qoder</button>
+          <button type="button" class="provider-tab" data-provider="zcode">ZCode</button>
+        </div>
+        <div id="providerTabsSettings" class="provider-tabs-settings" hidden>
+          <div id="providerTabsSettingsMenu" class="provider-tabs-settings-menu"></div>
+        </div>
+        <button type="button" id="sidebarBatchSelectBtn" class="batch-mode-toggle-btn" title="批量选择项目或会话（支持拖选、Shift 连选或长按进入）">多选</button>
+      </div>
+
+      <div class="sidebar-search-row">
+        <input type="search" id="sidebarSearchInput" class="sidebar-search-input" placeholder="搜索标题、对话内容或项目…" autocomplete="off" />
+        <button type="button" id="sidebarSearchClearBtn" class="sidebar-search-clear" title="清除搜索" hidden>×</button>
+      </div>
+      <div id="sidebarFollowUpBar" class="sidebar-followup-bar" hidden>
+        <button type="button" id="sidebarFollowUpFilterBtn" class="sidebar-followup-filter-btn" aria-pressed="false" title="点击仅看或恢复全部待跟进会话">
+          <span class="btn-icon-glyph" data-icon="flag" data-icon-size="12" aria-hidden="true"></span>
+          <span class="sidebar-followup-label">待跟进</span>
+          <span id="sidebarFollowUpCount" class="sidebar-followup-count">0</span>
+        </button>
+      </div>
+
+      <div id="agentQuotaStrip" class="agent-quota-strip" aria-label="智能体可用额度" hidden></div>
+
+      <div id="cliMaintenanceBanner" class="cli-maintenance-banner" hidden></div>
+      <div id="threadWarnings" class="thread-warnings" hidden></div>
+      <div id="threadList" class="thread-list"></div>
+      <div id="sidebarBatchBar" class="batch-action-bar is-sidebar" hidden></div>
+      <div id="sidebarFooterBar" class="sidebar-footer-bar">
+        <button type="button" id="sidebarUpdateBtn" class="sidebar-update-btn" title="查看版本状态与一键更新">
+          <span id="sidebarUpdateDot" class="update-indicator-dot" aria-hidden="true"></span>
+          <span class="btn-icon-glyph" data-icon="refresh" data-icon-size="12" aria-hidden="true"></span>
+          <span id="sidebarUpdateVersion" class="sidebar-update-version">v0.1.0</span>
+          <span id="sidebarUpdateBadge" class="sidebar-update-badge" hidden>有更新</span>
+        </button>
+        <span id="sidebarAutoUpdateTag" class="sidebar-auto-tag" hidden title="已开启闲时自动更新">自动更新</span>
+      </div>
+    </aside>
+
+    <div
+      id="sidebarResizer"
+      class="sidebar-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖拽调整目录栏宽度"
+      title="左右拖拽调整目录栏宽度（双击恢复默认）"
+      tabindex="0"
+    ></div>
+
+    <main id="mainArea" class="main-area">
+      <header id="topbar" class="topbar">
+        <div class="topbar-left">
+          <button type="button" id="menuBtn" class="icon-btn mobile-only topbar-menu-btn" aria-label="打开会话菜单">
+            <span class="btn-icon-glyph" data-icon="menu" data-icon-size="16" aria-hidden="true"></span>
+            <span id="topbarConnDot" class="topbar-conn-dot is-connecting" aria-hidden="true"></span>
+          </button>
+          <div class="active-head">
+            <div class="active-title-row">
+              <span id="activeProviderBadge" class="provider-badge" hidden></span>
+              <span id="activeProfileBadge" class="profile-badge" hidden></span>
+              <button type="button" id="activeProjectCrumb" class="active-project-crumb" hidden aria-hidden="true" title="打开项目总控面板"></button>
+              <h1 id="activeTitle" class="active-title">选择一个会话或新建任务</h1>
+              <button type="button" id="activeFollowUpBadge" class="followup-pill" hidden aria-expanded="false" title="点击查看或编辑待跟进备注">
+                <span class="btn-icon-glyph" data-icon="flag" data-icon-size="11" aria-hidden="true"></span>
+                <span id="activeFollowUpText" class="followup-pill-text">待跟进</span>
+              </button>
+              <button type="button" id="activeGoalBadge" class="goal-pill" hidden title="点击切换 Goal 自动推进"><span class="btn-icon-glyph" data-icon="target" data-icon-size="11" aria-hidden="true"></span><span>1/20</span></button>
+            </div>
+            <div class="active-subrow">
+              <code id="activeCwd" class="active-cwd"></code>
+              <button
+                type="button"
+                id="newThreadCwdBtn"
+                class="new-thread-cwd-btn"
+                hidden
+                aria-haspopup="dialog"
+                aria-expanded="false"
+                aria-controls="newThreadCwdPopover"
+                title="点击选择或切换新会话的工作目录"
+              >
+                <span class="new-thread-cwd-icon" data-icon="folder" data-icon-size="12" aria-hidden="true"></span>
+                <span id="newThreadCwdText" class="new-thread-cwd-text"></span>
+                <span class="new-thread-cwd-caret" data-icon="chevron-down" data-icon-size="11" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <div id="topbarTelemetrySlot" class="topbar-telemetry-slot" hidden></div>
+          <button type="button" id="networkModeBadge" class="network-mode-badge" hidden disabled title="当前网络链路模式">
+            <span class="network-mode-dot" aria-hidden="true"></span>
+            <span id="networkModeBadgeLabel" class="network-mode-label"></span>
+          </button>
+          <button type="button" id="telemetryTopbarBtn" class="btn-secondary btn-sm topbar-icon-action telemetry-topbar-btn mobile-only" hidden aria-hidden="true" aria-expanded="false" title="查看智能体运行状态与额度">
+            <span id="telemetryTopbarDot" class="telemetry-summary-dot" aria-hidden="true"></span>
+            <span id="telemetryTopbarText">额度</span>
+          </button>
+          <button type="button" id="chatTtsToggleBtn" class="btn-secondary btn-sm topbar-icon-action chat-tts-toggle-btn" hidden aria-pressed="false" aria-label="朗读播报" title="朗读播报：点击开启后自动播报回复结尾总结">
+            <span id="chatTtsToggleIcon" class="btn-icon-glyph" data-icon="speaker-off" data-icon-size="14" aria-hidden="true"></span>
+            <span id="chatTtsToggleLabel" class="chat-tts-label">朗读</span>
+          </button>
+          <button type="button" id="terminalToggleBtn" class="btn-secondary btn-sm topbar-icon-action" aria-label="内置终端" title="打开/收起内置交互终端 (Ctrl+`)">
+            <span class="btn-icon-glyph" data-icon="terminal" data-icon-size="15" aria-hidden="true"></span>
+            <span id="terminalCountBadge" class="terminal-count-badge" hidden>0</span>
+          </button>
+          <button type="button" id="voiceModeBtn" class="btn-secondary btn-sm voice-launch-btn topbar-icon-action" title="打开小精灵 AI 助手（全屏对话 / 语音电话）">
+            <span class="btn-icon-glyph" data-icon="mic" data-icon-size="14" aria-hidden="true"></span>
+            <span class="btn-label-desktop">小精灵</span>
+            <span id="voiceLiveCallBadge" class="voice-live-call-badge" hidden></span>
+          </button>
+          <button type="button" id="interruptBtn" class="btn-danger btn-sm topbar-icon-action" hidden title="中断当前执行">
+            <span class="btn-icon-glyph" data-icon="stop" data-icon-size="13" aria-hidden="true"></span>
+            <span class="btn-label-desktop">中断</span>
+          </button>
+          <div class="topbar-more-wrap">
+            <button type="button" id="topbarMoreBtn" class="btn-secondary btn-sm topbar-icon-action" aria-expanded="false" aria-label="更多操作" title="更多操作">
+              <span class="btn-icon-glyph" data-icon="more" data-icon-size="14" aria-hidden="true"></span>
+              <span id="topbarMoreDot" class="btn-state-dot" hidden aria-hidden="true"></span>
+            </button>
+            <div id="topbarMoreMenu" class="topbar-more-menu">
+              <div id="topbarMoreProjectCard" class="topbar-more-project-card" hidden>
+                <div class="topbar-more-project-actions">
+                  <button type="button" id="topbarPinProjectBtn" class="btn-secondary btn-xs"><span class="btn-icon-glyph" data-icon="star" data-icon-size="12" aria-hidden="true"></span><span>关注项目</span></button>
+                  <button type="button" id="topbarNewInProjectBtn" class="btn-secondary btn-xs"><span class="btn-icon-glyph" data-icon="plus" data-icon-size="12" aria-hidden="true"></span><span>同目录新任务</span></button>
+                </div>
+                <code id="topbarMoreCwd" class="topbar-more-cwd"></code>
+              </div>
+              <button type="button" id="goalToggleBtn" class="btn-secondary btn-sm" hidden>开启 Goal</button>
+              <button type="button" id="pinTicketBtn" class="btn-secondary btn-sm" hidden title="把这个会话钉成任务：记录目标和验收标准，支持父子任务与多会话协作">钉成任务</button>
+              <button type="button" id="toggleThreadImagesBtn" class="btn-secondary btn-sm" hidden>加载本会话预览图</button>
+              <button type="button" id="refreshThreadBtn" class="btn-secondary btn-sm" title="刷新当前视图">刷新</button>
+              <button type="button" id="topbarMoreSubmenuToggleBtn" class="btn-secondary btn-sm topbar-more-submenu-toggle" aria-expanded="false" aria-controls="topbarMoreSubmenu">
+                <span>更多工具与设置</span>
+                <span class="btn-icon-glyph topbar-more-submenu-caret" data-icon="chevron-down" data-icon-size="12" aria-hidden="true"></span>
+              </button>
+              <div id="topbarMoreSubmenu" class="topbar-more-submenu" hidden>
+                <button type="button" id="newSiblingThreadBtn" class="btn-secondary btn-sm" hidden title="保持当前会话继续运行，新开一个共享同任务的并行会话">+ 关联新会话</button>
+                <button type="button" id="newChildTaskThreadBtn" class="btn-secondary btn-sm" hidden title="在当前任务下拆分一个子任务并打开新会话">+ 拆分并开子任务</button>
+                <button type="button" id="linkExistingTaskBtn" class="btn-secondary btn-sm" hidden title="将当前会话挂入已有任务节点">加入已有任务</button>
+                <button type="button" id="renameThreadBtn" class="btn-secondary btn-sm" hidden>重命名</button>
+                <button type="button" id="archiveThreadBtn" class="btn-secondary btn-sm" hidden>归档</button>
+                <button type="button" id="openIqBenchMenuBtn" class="btn-secondary btn-sm" title="用经典 SVG 动画题横评各 Agent 与模型智商">SVG 测智实验室</button>
+                <button type="button" id="openUsageModalBtn" class="btn-secondary btn-sm" title="查看本机操作埋点统计，或一键让 Agent 分析使用习惯与界面精简建议">使用习惯分析</button>
+                <button type="button" id="switchNetworkLinkBtn" class="btn-secondary btn-sm" hidden title="在局域网直连与公网中继间切换">切到局域网直连</button>
+                <button type="button" id="openEngineConnectBtn" class="btn-secondary btn-sm" title="一键安装 CLI 或应用内登录 Codex / Claude / Antigravity">连接 AI 引擎</button>
+                <button type="button" id="openUpdateModalBtn" class="btn-secondary btn-sm topbar-update-menu-btn" title="检查版本更新与设置自动更新">
+                  <span>版本与更新</span>
+                  <span id="topbarMenuUpdateBadge" class="menu-update-badge" hidden>新</span>
+                </button>
+                <label class="locale-select-row" for="localeSelect">
+                  <span>语言 / Language</span>
+                  <select id="localeSelect" class="locale-select" aria-label="Language">
+                    <option value="en">English</option>
+                    <option value="zh-CN">简体中文</option>
+                    <option value="zh-TW">繁體中文</option>
+                    <option value="ja">日本語</option>
+                    <option value="ko">한국어</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <div id="followUpPopover" class="followup-popover" hidden role="dialog" aria-label="待跟进备注">
+        <div class="followup-popover-head">
+          <span class="followup-popover-title">
+            <span class="btn-icon-glyph" data-icon="flag" data-icon-size="13" aria-hidden="true"></span>
+            <span>待后续跟进</span>
+          </span>
+          <button type="button" id="followUpPopoverCloseBtn" class="icon-btn" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="13" aria-hidden="true"></span></button>
+        </div>
+        <form id="followUpNoteForm" class="followup-popover-form">
+          <input id="followUpNoteInput" type="text" class="followup-note-input" maxlength="80" placeholder="写一句在等什么或下一步要跟进什么…" autocomplete="off" />
+          <div class="followup-popover-actions">
+            <button type="button" id="followUpAutoSummarizeBtn" class="btn-secondary btn-xs" title="重新轻量化总结当前会话在等什么">重新总结</button>
+            <button type="button" id="followUpResolveBtn" class="btn-secondary btn-xs">已处理好</button>
+            <button type="submit" id="followUpSaveBtn" class="btn-primary btn-xs">保存</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="telemetryBackdrop" class="telemetry-backdrop" hidden aria-hidden="true"></div>
+      <div id="agentTelemetryBar" class="agent-telemetry-bar" aria-label="智能体实时运行与额度监控"></div>
+      <div id="projectTaskStrip" class="project-task-strip" hidden></div>
+
+      <div id="liveBanner" class="live-banner" hidden>
+        <span class="pulse-dot"></span>
+        <span id="livePhaseText" class="live-phase">执行中</span>
+        <span id="liveDetailText" class="live-detail"></span>
+      </div>
+      <div id="codexCompatBanner" class="codex-compat-banner" hidden></div>
+
+      <section id="messagesViewport" class="messages-viewport">
+        <div id="loadOlderWrap" class="load-older-wrap" hidden>
+          <button type="button" id="loadOlderBtn" class="btn-secondary btn-sm">加载更早对话</button>
+        </div>
+
+        <div id="projectBoard" class="project-board" hidden></div>
+
+        <div id="turnList" class="turn-list"></div>
+        <div id="streamingTurn" class="turn-block streaming-turn" hidden></div>
+      </section>
+
+      <div id="boardBatchBar" class="batch-action-bar is-board" hidden></div>
+      <div id="pendingRequestsDock" class="pending-requests-dock" hidden></div>
+      <div id="queuedTurnsBar" class="queued-turns-bar" hidden></div>
+
+      <section id="terminalDrawer" class="terminal-drawer" aria-label="内置交互终端" hidden>
+        <div class="terminal-resize-handle" data-terminal-resize title="上下拖拽调整终端高度"></div>
+        <div class="terminal-drawer-bar">
+          <div class="terminal-bar-left">
+            <div id="terminalTabs" class="terminal-tabs" role="tablist"></div>
+            <div id="terminalPresetWrap" class="terminal-preset-wrap">
+              <button type="button" id="terminalNewBtn" class="btn-secondary btn-xs" title="在当前目录新建终端">+</button>
+              <button type="button" id="terminalPresetBtn" class="btn-secondary btn-xs" title="一键启动已安装的 CLI 工具" aria-expanded="false">▾</button>
+              <div id="terminalPresetMenu" class="terminal-preset-menu" hidden></div>
+            </div>
+          </div>
+          <div class="terminal-bar-actions">
+            <button type="button" id="terminalInsertBtn" class="btn-secondary btn-xs" title="把终端最近输出插入输入框发给 AI">引用发给 AI</button>
+            <button type="button" id="terminalClearBtn" class="btn-secondary btn-xs">清屏</button>
+            <button type="button" id="terminalMaxBtn" class="btn-secondary btn-xs">最大化</button>
+            <button type="button" id="terminalCloseBtn" class="btn-secondary btn-xs">收起</button>
+          </div>
+        </div>
+        <div class="terminal-stage-wrap">
+          <div id="terminalStage" class="terminal-stage"></div>
+          <div id="terminalEmptyState" class="terminal-empty-state" hidden>
+            <span>点击左侧「+」或选择一个已安装的 CLI 即可在当前项目目录启动终端</span>
+          </div>
+        </div>
+        <div id="terminalQuickKeys" class="terminal-quick-keys" aria-label="快捷按键">
+          <button type="button" class="terminal-quick-key" data-term-seq="ctrlc">Ctrl+C</button>
+          <button type="button" class="terminal-quick-key" data-term-seq="tab">Tab</button>
+          <button type="button" class="terminal-quick-key" data-term-seq="esc">Esc</button>
+          <button type="button" class="terminal-quick-key" data-term-seq="up">↑</button>
+          <button type="button" class="terminal-quick-key" data-term-seq="down">↓</button>
+          <button type="button" class="terminal-quick-key" data-term-seq="enter">Enter</button>
+        </div>
+      </section>
+
+      <footer id="composerArea" class="composer-area" hidden>
+        <div id="slashCommandMenu" class="slash-command-menu" role="listbox" hidden></div>
+        <div id="composerStatus" class="composer-status" role="status" aria-live="polite" hidden></div>
+        <div id="composerArchivedBanner" class="composer-archived-banner" hidden></div>
+        <div id="composerEditBanner" class="composer-edit-banner" hidden></div>
+        <div id="composerImages" class="composer-images" hidden></div>
+        <div class="composer-box">
+          <div class="composer-input-row">
+            <textarea
+              id="promptInput"
+              class="prompt-input"
+              rows="1"
+              placeholder="输入指令…"
+            ></textarea>
+          </div>
+          <div class="composer-toolbar">
+            <div class="composer-quick-left">
+              <input type="file" id="imageFileInput" multiple hidden />
+              <button type="button" id="imageUploadBtn" class="btn-secondary btn-xs composer-icon-btn" title="添加附件">
+                <span class="btn-icon-glyph" data-icon="paperclip" data-icon-size="14" aria-hidden="true"></span>
+                <span class="btn-label-desktop">附件</span>
+                <span id="imageCountBadge" class="img-count-badge" hidden></span>
+              </button>
+              <button type="button" id="composerSlashBtn" class="btn-secondary btn-xs composer-icon-btn composer-slash-btn" title="插入常用指令 (/)" aria-expanded="false">
+                <span class="composer-slash-glyph" aria-hidden="true">/</span>
+                <span class="btn-label-desktop">指令</span>
+              </button>
+              <button type="button" id="composerConfigBtn" class="composer-config-chip tone-turbo mobile-only" aria-expanded="false" title="模型、权限与高级参数设置">
+                <span id="cfgChipPermIcon" class="cfg-chip-perm" data-icon="bolt" data-icon-size="12" aria-hidden="true"></span>
+                <span id="cfgChipProfileText" class="cfg-chip-profile" hidden></span>
+                <span id="cfgChipModelText" class="cfg-chip-model">Carbon</span>
+                <span id="cfgChipEffortText" class="cfg-chip-effort" hidden></span>
+                <span id="cfgChipGoalDot" class="cfg-chip-goal" hidden data-icon="target" data-icon-size="11" aria-label="已开启 Goal"></span>
+                <span class="cfg-chip-caret" data-icon="chevron-down" data-icon-size="11" aria-hidden="true"></span>
+              </button>
+              <div id="composerConfigPopover" class="composer-config-popover">
+                <div class="composer-config-head mobile-only">
+                  <span>对话参数与实例健康</span>
+                  <button type="button" id="composerConfigCloseBtn" class="icon-btn" aria-label="收起参数面板"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+                </div>
+                <div class="composer-controls">
+                  <div class="cfg-field">
+                    <span class="cfg-field-label mobile-only">智能体</span>
+                    <select id="composerProviderSelect" class="ctrl-select" aria-label="智能体" title="选择智能体"></select>
+                  </div>
+                  <div class="cfg-field cfg-field-profile" id="composerProfileField">
+                    <span class="cfg-field-label mobile-only">实例配置</span>
+                    <select id="composerProfileSelect" class="ctrl-select" aria-label="实例" title="选择实例配置"></select>
+                    <div id="composerProfilePills" class="profile-pills-strip"></div>
+                  </div>
+                  <div class="cfg-field">
+                    <span class="cfg-field-label mobile-only">模型</span>
+                    <select id="modelSelect" class="ctrl-select ctrl-model" aria-label="模型" title="选择大模型"></select>
+                  </div>
+                  <div class="cfg-field">
+                    <span class="cfg-field-label mobile-only">思考强度</span>
+                    <select id="effortSelect" class="ctrl-select ctrl-effort" aria-label="推理强度" title="选择推理思考强度" hidden></select>
+                  </div>
+                  <div class="cfg-field">
+                    <span class="cfg-field-label mobile-only">权限模式</span>
+                    <select id="permissionSelect" class="ctrl-select ctrl-permission is-turbo" aria-label="权限模式" title="选择工具与命令执行权限">
+                      <option value="turbo" selected>Turbo（自动批准）</option>
+                      <option value="workspace">工作区读写</option>
+                      <option value="full">自动安全命令 (Auto)</option>
+                      <option value="safe">只读 / 询问</option>
+                      <option value="plan">仅规划 (Plan)</option>
+                    </select>
+                  </div>
+                  <div class="cfg-field cfg-field-goal">
+                    <span class="cfg-field-label mobile-only">目标自动推进</span>
+                    <button type="button" id="composerGoalBtn" class="btn-toggle btn-xs" aria-pressed="false" title="开启后将在未出现完成标记时自动推进">/goal</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="composer-submit-group">
+              <select id="runningSubmitMode" class="ctrl-select ctrl-submit-mode" hidden aria-label="运行中发送方式">
+                <option value="queue">排队</option>
+                <option value="steer">插话</option>
+              </select>
+              <button type="button" id="composerVoiceBtn" class="btn-secondary btn-xs composer-icon-btn composer-voice-btn" title="语音输入（手机端切换按住说话模式）" aria-pressed="false">
+                <span id="composerVoiceIcon" class="btn-icon-glyph" data-icon="mic" data-icon-size="15" aria-hidden="true"></span>
+                <span id="composerVoiceLabel" class="btn-label-desktop">语音</span>
+              </button>
+              <button type="button" id="sendBtn" class="btn-primary">发送</button>
+            </div>
+          </div>
+          <div id="composerHoldBar" class="composer-hold-bar" hidden>
+            <button type="button" id="composerHoldAttachBtn" class="btn-secondary composer-hold-side-btn" title="添加附件" aria-label="添加附件">
+              <span class="btn-icon-glyph" data-icon="paperclip" data-icon-size="16" aria-hidden="true"></span>
+              <span id="holdImageCountBadge" class="img-count-badge" hidden></span>
+            </button>
+            <button type="button" id="composerHoldTalkBtn" class="composer-hold-talk-btn" aria-label="按住说话，松开发送">
+              <span id="composerHoldTalkWave" class="composer-hold-wave" hidden aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+              <span id="composerHoldTalkIcon" class="btn-icon-glyph" data-icon="mic" data-icon-size="16" aria-hidden="true"></span>
+              <span id="composerHoldTalkLabel" class="composer-hold-talk-label">按住 说话</span>
+            </button>
+            <button type="button" id="composerHoldKeyboardBtn" class="btn-secondary composer-hold-side-btn" title="切换回键盘输入" aria-label="切换回键盘输入">
+              <span class="btn-icon-glyph" data-icon="keyboard" data-icon-size="17" aria-hidden="true"></span>
+            </button>
+          </div>
+        </div>
+      </footer>
+      <div id="spriteFullscreenMount" class="sprite-fullscreen-mount" hidden></div>
+    </main>
+  </div>
+
+  <dialog id="newThreadModal" class="modal-dialog">
+    <form id="newThreadForm" method="dialog" class="modal-card">
+      <div class="modal-head">
+        <h3 id="newModalTitle">新建远程会话</h3>
+        <button type="button" class="icon-btn" data-close-modal="newThreadModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div class="modal-body">
+        <div class="field field-provider-picker">
+          <span>智能体</span>
+          <div id="newProviderPills" class="provider-pills-grid" role="radiogroup" aria-label="选择智能体"></div>
+          <select id="newProviderSelect" hidden aria-hidden="true"></select>
+        </div>
+        <div class="field field-profile-picker">
+          <div class="field-label-row">
+            <span>实例配置</span>
+            <div class="field-label-actions">
+              <button type="button" id="newModalAddProfileBtn" class="btn-probe-inline" title="创建或管理独立多开实例"><span class="btn-icon-glyph" data-icon="plus" data-icon-size="11" aria-hidden="true"></span><span>多开实例</span></button>
+              <button type="button" id="newModalProbeProfilesBtn" class="btn-probe-inline" title="手动测通当前智能体的全部实例"><span class="btn-icon-glyph" data-icon="bolt" data-icon-size="11" aria-hidden="true"></span><span>测通</span></button>
+            </div>
+          </div>
+          <select id="newProfileSelect"></select>
+          <div id="newProfilePills" class="profile-pills-strip"></div>
+        </div>
+        <label class="field">
+          <span>模型</span>
+          <select id="newModelSelect"></select>
+        </label>
+        <label class="field">
+          <span>工作目录（CWD）</span>
+          <input id="newCwdInput" type="text" list="recentCwdsList" placeholder="/path/to/project" />
+          <datalist id="recentCwdsList"></datalist>
+        </label>
+        <label class="field">
+          <span>权限模式</span>
+          <select id="newPermissionSelect">
+            <option value="turbo" selected>Turbo（自动批准全权限）</option>
+            <option value="workspace">工作区读写（命令询问）</option>
+            <option value="full">自动安全命令 (Auto)</option>
+            <option value="safe">只读 / 每次询问</option>
+            <option value="plan">仅规划 (Plan)</option>
+          </select>
+        </label>
+        <label class="field-checkbox">
+          <input id="newGoalCheckbox" type="checkbox" />
+          <span>启用 /goal 自动推进模式</span>
+        </label>
+        <label class="field">
+          <span>首条任务指令（可选）</span>
+          <textarea id="newPromptInput" rows="3" placeholder="输入你想让智能体立即开始的任务…"></textarea>
+        </label>
+        <div id="newThreadError" class="composer-status is-error" role="alert" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn-secondary" data-close-modal="newThreadModal">取消</button>
+        <button type="submit" id="createThreadSubmitBtn" class="btn-primary">创建会话</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="continueThreadModal" class="modal-dialog">
+    <form id="continueThreadForm" method="dialog" class="modal-card">
+      <div class="modal-head">
+        <h3>换 Agent 继续</h3>
+        <button type="button" class="icon-btn" data-close-modal="continueThreadModal" aria-label="关闭"><span data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div class="modal-body">
+        <p id="continueThreadSource"></p>
+        <p>携带近期对话上下文和原项目目录，原会话保持不动。创建后输入指令继续。</p>
+        <div class="field"><span>Agent · 账号实例</span><select id="continueAgentSelect" aria-label="Agent · 账号实例" required></select></div>
+        <div class="field"><span>模型</span><select id="continueModelSelect" aria-label="模型"></select></div>
+        <div class="field"><span>思考强度</span><select id="continueEffortSelect" aria-label="思考强度"></select></div>
+        <div id="continueThreadError" class="composer-status is-error" role="alert" hidden></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn-secondary" data-close-modal="continueThreadModal">取消</button>
+        <button type="submit" id="continueThreadSubmitBtn" class="btn-primary">新建接续会话</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="remoteModal" class="modal-dialog">
+    <div class="modal-card remote-modal-card">
+      <div class="modal-head">
+        <h3>手机远程配对与隧道</h3>
+        <button type="button" class="icon-btn" data-close-modal="remoteModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div class="modal-body">
+        <section id="remoteLocalAppsSection" class="tunnel-card local-apps-remote-card" aria-label="已接入工作台" hidden>
+          <div class="tunnel-card-head">
+            <strong class="tunnel-card-title"><span class="btn-icon-glyph" data-icon="film" data-icon-size="13" aria-hidden="true"></span> 已接入本机工作台（经当前安全通道直达）</strong>
+          </div>
+          <p class="tunnel-card-desc">无需额外暴露端口或二次扫码，直接复用当前 Sealos 中继或临时隧道登录态在手机上操作本机工具。</p>
+          <div id="remoteLocalAppsList" class="remote-local-apps-list"></div>
+        </section>
+        <section class="tunnel-card" aria-label="一键免费隧道">
+          <div class="tunnel-card-head">
+            <strong class="tunnel-card-title"><span class="btn-icon-glyph" data-icon="bolt" data-icon-size="13" aria-hidden="true"></span> 一键免费隧道（免注册 · 临时扫码）</strong>
+            <span id="tunnelStateText" class="tunnel-state-pill">未开启</span>
+          </div>
+          <p class="tunnel-card-desc">复用本机 cloudflared 建立临时加密通道，内置本地鉴权网关，手机扫码即连、关闭即焚。</p>
+          <p id="tunnelReadonlyNotice" class="tunnel-readonly-note" hidden>当前为手机远程会话视图；隧道启停与重置二维码仅限在本机控制台操作。</p>
+          <div id="tunnelManageWrap" class="tunnel-manage-wrap">
+            <div class="tunnel-actions-row">
+              <button type="button" id="startTunnelBtn" class="btn-primary"><span class="btn-icon-glyph" data-icon="bolt" data-icon-size="13" aria-hidden="true"></span><span>一键开启并生成二维码</span></button>
+              <button type="button" id="rotateTunnelBtn" class="btn-secondary btn-sm" hidden><span class="btn-icon-glyph" data-icon="refresh" data-icon-size="13" aria-hidden="true"></span><span>重置二维码</span></button>
+              <button type="button" id="stopTunnelBtn" class="btn-danger btn-sm" hidden><span class="btn-icon-glyph" data-icon="stop" data-icon-size="12" aria-hidden="true"></span><span>关闭隧道</span></button>
+            </div>
+            <div id="tunnelMissingBox" class="tunnel-install-box" hidden>
+              <span>未检测到 <code>cloudflared</code>，请先在本机终端安装：</span>
+              <div class="tunnel-install-cmd">
+                <code id="tunnelInstallCmdCode">brew install cloudflared</code>
+                <button type="button" id="copyBrewCmdBtn" class="btn-secondary btn-xs">复制命令</button>
+              </div>
+            </div>
+            <div id="tunnelErrorText" class="composer-status is-error" role="alert" hidden></div>
+            <div id="tunnelQrWrap" class="remote-qr-wrap" hidden>
+              <img id="tunnelQrImg" alt="临时隧道手机扫码二维码" />
+              <div class="remote-link-row">
+                <input id="tunnelPairUrlInput" type="text" readonly />
+                <button type="button" id="copyTunnelUrlBtn" class="btn-secondary btn-sm">复制</button>
+              </div>
+              <p class="remote-hint">手机相机或微信扫码一次即自动写入安全会话；点击「关闭隧道」或「重置二维码」后旧会话立即失效。</p>
+            </div>
+          </div>
+        </section>
+
+        <details id="fixedTunnelSection" class="relay-advanced-details">
+          <summary class="relay-advanced-summary"><span class="btn-icon-glyph" data-icon="external-link" data-icon-size="13" aria-hidden="true"></span> 固定链接隧道（Tailscale Funnel / Cloudflare Named Tunnel）</summary>
+          <div class="relay-advanced-body">
+            <div class="fixed-tunnel-block">
+              <div class="tunnel-card-head">
+                <strong class="tunnel-card-title">Tailscale Funnel（0 元免域名 · 永久 *.ts.net）</strong>
+                <span id="tsFunnelStateText" class="tunnel-state-pill">检测中</span>
+              </div>
+              <p class="tunnel-card-desc">免费个人版即可获得永久固定 HTTPS 域名（手机免装 App 直连），通过本机鉴权网关保护访问。</p>
+              <div id="tsManageWrap" class="tunnel-manage-wrap">
+                <div class="tunnel-actions-row">
+                  <button type="button" id="startTsFunnelBtn" class="btn-secondary btn-sm">一键开启 Tailscale Funnel</button>
+                  <button type="button" id="stopTsFunnelBtn" class="btn-danger btn-sm" hidden>关闭 Funnel</button>
+                </div>
+                <div id="tsMissingBox" class="tunnel-install-box" hidden>
+                  <span>未检测到 <code>tailscale</code>，请先安装并登录账号：</span>
+                  <div class="tunnel-install-cmd">
+                    <code id="tsInstallCmdCode">brew install --cask tailscale</code>
+                    <button type="button" id="copyTsCmdBtn" class="btn-secondary btn-xs">复制命令</button>
+                  </div>
+                </div>
+                <div id="tsErrorText" class="composer-status is-error" role="alert" hidden></div>
+                <ol class="tunnel-guide-list">
+                  <li>安装并登录 Tailscale，在后台 DNS 设置开启 <strong>MagicDNS</strong> 与 <strong>HTTPS Certificates</strong>，并在 ACL 启用 Funnel。</li>
+                  <li>点击上方「一键开启 Tailscale Funnel」（或终端执行 <code>tailscale funnel --bg 43310</code>），会自动识别并生成扫码配对链接。</li>
+                </ol>
+              </div>
+            </div>
+
+            <div class="fixed-tunnel-block">
+              <div class="tunnel-card-head">
+                <strong class="tunnel-card-title">Cloudflare Named Tunnel（0 元隧道 · 自备域名）</strong>
+              </div>
+              <p class="tunnel-card-desc">隧道本身完全免费且不限时长；适合已有 Cloudflare 托管域名的用户作为系统服务 24 小时常驻。</p>
+              <ol class="tunnel-guide-list">
+                <li>登录 Cloudflare Zero Trust → <strong>Networks → Tunnels</strong> 创建隧道，Public Hostname 指向 <code>http://127.0.0.1:43310</code>。</li>
+                <li>本机终端运行 <code>cloudflared service install &lt;你的Token&gt;</code>，再在下方填入你的固定域名生成配对码。</li>
+              </ol>
+            </div>
+
+            <form id="fixedPairForm" class="remote-form fixed-pair-form">
+              <label class="field">
+                <span>固定公网地址（Tailscale / Named Tunnel / 自定义反代）</span>
+                <input id="fixedPublicUrlInput" type="url" placeholder="https://your-host.ts.net 或 https://agent.example.com" />
+              </label>
+              <div class="remote-form-actions">
+                <button type="submit" id="saveFixedPairBtn" class="btn-primary btn-sm">生成固定链接配对二维码</button>
+                <button type="button" id="rotateFixedPairBtn" class="btn-secondary btn-sm" hidden>重置二维码</button>
+                <button type="button" id="clearFixedPairBtn" class="btn-secondary btn-sm" hidden>清除</button>
+              </div>
+            </form>
+            <div id="fixedQrWrap" class="remote-qr-wrap" hidden>
+              <img id="fixedQrImg" alt="固定链接隧道扫码二维码" />
+              <div class="remote-link-row">
+                <input id="fixedPairUrlInput" type="text" readonly />
+                <button type="button" id="copyFixedUrlBtn" class="btn-secondary btn-sm">复制</button>
+              </div>
+              <p class="remote-hint">此固定域名同样受本地鉴权网关保护：首次扫码后可收藏到手机桌面，重置二维码会立即踢掉旧手机。</p>
+            </div>
+          </div>
+        </details>
+
+        <details id="relayAdvancedSection" class="relay-advanced-details">
+          <summary class="relay-advanced-summary"><span class="btn-icon-glyph" data-icon="radio" data-icon-size="13" aria-hidden="true"></span> 自托管固定中继（Sealos 约 ¥5~15/月 · Docker 一键容器）</summary>
+          <div class="relay-advanced-body">
+            <div class="remote-status-box">
+              <span>当前状态：</span>
+              <strong id="remoteStateText">未配对</strong>
+            </div>
+            <p id="remoteReadonlyNotice" class="tunnel-readonly-note" hidden>中继配对与撤销凭证仅限在本机控制台操作。</p>
+            <div id="remoteQrWrap" class="remote-qr-wrap" hidden>
+              <img id="remoteQrImg" alt="手机扫码配对二维码" />
+              <div class="remote-link-row">
+                <input id="remotePairUrlInput" type="text" readonly />
+                <button type="button" id="copyPairUrlBtn" class="btn-secondary btn-sm">复制</button>
+              </div>
+              <p class="remote-hint">手机扫码一次即完成配对；切到后台或断网后，主机上线会自动恢复连接。</p>
+            </div>
+            <form id="remotePairForm" class="remote-form">
+              <label class="field">
+                <span>中继服务地址</span>
+                <input id="relayUrlInput" type="url" placeholder="https://relay.example.com" required />
+              </label>
+              <label class="field">
+                <span>邀请码</span>
+                <input id="inviteCodeInput" type="text" placeholder="输入一次性的中继邀请码" required />
+              </label>
+              <label class="field">
+                <span>主机备注名称</span>
+                <input id="hostLabelInput" type="text" placeholder="我的工作主机" />
+              </label>
+              <div class="remote-form-actions">
+                <button type="submit" id="remotePairSubmitBtn" class="btn-primary">配对并连接中继</button>
+                <button type="button" id="unpairBtn" class="btn-danger" hidden>断开并撤销凭证</button>
+              </div>
+            </form>
+          </div>
+        </details>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="imagePreviewModal" class="modal-dialog image-preview-modal" aria-label="图片大图预览">
+    <div class="image-preview-card">
+      <div class="image-preview-head">
+        <div class="image-preview-title-wrap">
+          <span id="imagePreviewCaption" class="image-preview-caption">图片预览</span>
+          <span id="imagePreviewMeta" class="image-preview-meta" hidden></span>
+        </div>
+        <div class="image-preview-actions">
+          <button type="button" id="imagePreviewZoomOutBtn" class="btn-secondary btn-xs" title="缩小" hidden>-</button>
+          <button type="button" id="imagePreviewZoomBtn" class="btn-secondary btn-xs" title="重置缩放" hidden>100%</button>
+          <button type="button" id="imagePreviewZoomInBtn" class="btn-secondary btn-xs" title="放大" hidden>+</button>
+          <button type="button" id="imagePreviewLoadRawBtn" class="btn-secondary btn-xs" hidden>加载原图</button>
+          <a id="imagePreviewOpenRaw" class="btn-secondary btn-xs" href="#" target="_blank" rel="noopener noreferrer" hidden>原图新窗</a>
+          <button type="button" id="imagePreviewRevealBtn" class="btn-secondary btn-xs" title="在访达中显示" hidden>在访达中打开</button>
+          <button type="button" class="icon-btn" data-close-modal="imagePreviewModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+        </div>
+      </div>
+      <div id="imagePreviewStage" class="image-preview-stage">
+        <img id="imagePreviewImg" src="" alt="图片预览" />
+        <div id="imagePreviewSvgHost" class="image-preview-svg-host" hidden></div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="filePreviewModal" class="modal-dialog file-preview-modal" aria-label="文件预览">
+    <div class="file-preview-card">
+      <div class="file-preview-head">
+        <div class="file-preview-title-wrap">
+          <div id="filePreviewName" class="file-preview-name">文件预览</div>
+          <div id="filePreviewPath" class="file-preview-path"></div>
+        </div>
+        <div class="file-preview-actions">
+          <span id="filePreviewMeta" class="file-preview-meta" hidden></span>
+          <button type="button" id="filePreviewToggleRawBtn" class="btn-secondary btn-xs" hidden>源码</button>
+          <button type="button" id="filePreviewCopyBtn" class="btn-secondary btn-xs" hidden>复制</button>
+          <a id="filePreviewDownloadBtn" class="btn-secondary btn-xs" href="#" target="_blank" rel="noopener noreferrer" hidden>下载</a>
+          <button type="button" id="filePreviewRevealBtn" class="btn-secondary btn-xs" title="在访达中显示" hidden>在访达中打开</button>
+          <button type="button" class="icon-btn" data-close-modal="filePreviewModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+        </div>
+      </div>
+      <div id="filePreviewBody" class="file-preview-body"></div>
+    </div>
+  </dialog>
+
+  <dialog id="updateModal" class="modal-dialog" aria-label="版本与自动更新">
+    <div class="modal-card update-modal-card">
+      <div class="modal-head">
+        <h3>版本与自动更新</h3>
+        <button type="button" class="icon-btn" data-close-modal="updateModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div class="modal-body update-modal-body">
+        <section class="update-hero-wrap">
+          <div class="update-hero-grid">
+            <div class="update-hero-tile is-server">
+              <div class="update-hero-tile-head">
+                <span class="update-tile-label"><span class="btn-icon-glyph" data-icon="refresh" data-icon-size="12" aria-hidden="true"></span> 服务端</span>
+                <span id="updateStatePill" class="tunnel-state-pill">待检查</span>
+              </div>
+              <div id="updateCurrentInfo" class="update-meta-box">正在读取版本信息…</div>
+              <div id="updateRemoteInfo" class="update-meta-box update-remote-banner" hidden></div>
+            </div>
+            <div id="updateDesktopInfo" class="update-hero-tile is-desktop update-meta-box update-desktop-box" hidden></div>
+          </div>
+          <div id="updateActionStatus" class="composer-status" role="status" aria-live="polite" hidden></div>
+          <div id="updateDirtyWarning" class="update-dirty-box" hidden></div>
+        </section>
+
+        <div class="update-tabs" role="tablist" aria-label="更新详情维度">
+          <button type="button" role="tab" class="update-tab-btn is-active" data-update-tab="notes" aria-selected="true">
+            <span>更新说明</span>
+            <span id="updateTabNotesBadge" class="update-tab-badge"></span>
+          </button>
+          <button type="button" role="tab" class="update-tab-btn" data-update-tab="settings" aria-selected="false">
+            <span>更新策略</span>
+            <span id="updateTabSettingsBadge" class="update-tab-badge"></span>
+          </button>
+          <button type="button" role="tab" class="update-tab-btn" data-update-tab="cli" aria-selected="false">
+            <span>CLI 工具</span>
+            <span id="updateTabCliBadge" class="update-tab-badge"></span>
+          </button>
+        </div>
+
+        <div class="update-tab-panels">
+          <div class="update-tab-panel" data-update-panel="notes" role="tabpanel">
+            <section id="updateReleaseNotesSection" class="update-notes-card" hidden>
+              <div id="updateReleaseNotesBody"></div>
+            </section>
+
+            <section id="updatePendingSection" class="update-pending-card" hidden>
+              <details id="updatePendingDetails" class="update-commits-details">
+                <summary class="update-commits-summary">
+                  <strong class="tunnel-card-title">技术提交明细</strong>
+                  <span id="updatePendingCount" class="update-pending-count">0 条提交</span>
+                </summary>
+                <ul id="updatePendingList" class="update-pending-list"></ul>
+              </details>
+            </section>
+          </div>
+
+          <div class="update-tab-panel" data-update-panel="settings" role="tabpanel" hidden>
+            <section class="tunnel-card update-settings-card">
+              <label class="update-toggle-row">
+                <input id="autoCheckUpdateToggle" type="checkbox" checked />
+                <span class="update-toggle-copy">
+                  <strong>定期自动检测新版本</strong>
+                  <small>每 6 小时自动检查远端仓库更新并多端提醒</small>
+                </span>
+              </label>
+              <label class="update-toggle-row">
+                <input id="autoUpdateToggle" type="checkbox" />
+                <span class="update-toggle-copy">
+                  <strong>闲时自动更新并重启服务</strong>
+                  <small>无未提交改动且无执行中对话或通话时平滑更新</small>
+                </span>
+              </label>
+              <label class="update-toggle-row">
+                <input id="autoUpdateDesktopToggle" type="checkbox" checked />
+                <span class="update-toggle-copy">
+                  <strong>同步更新桌面 App 壳子</strong>
+                  <small>服务端或桌面端代码变化时自动同步本机桌面壳子</small>
+                </span>
+              </label>
+              <label class="update-toggle-row">
+                <input id="agentAutoTitleToggle" type="checkbox" checked />
+                <span class="update-toggle-copy">
+                  <strong>允许 AI 会话主动同步标题</strong>
+                  <small>在确定主题时自动同步简短中文标题，关闭后保留原标题</small>
+                </span>
+              </label>
+              <label class="update-toggle-row">
+                <input id="autoUpdateCliToggle" type="checkbox" checked />
+                <span class="update-toggle-copy">
+                  <strong>闲时自动更新已接入的 CLI</strong>
+                  <small>每 6 小时检查 Codex / Claude / Grok / Qoder 及已发现 ACP CLI 最新版，空闲时自动升级</small>
+                </span>
+              </label>
+              <div class="update-toggle-row">
+                <input id="agyAutoCompactToggle" type="checkbox" checked />
+                <span class="update-toggle-copy">
+                  <label for="agyAutoCompactToggle" class="update-toggle-label">
+                    <strong>AGY 发送前自动压缩上下文</strong>
+                    <small>上下文较上次压缩增长超过阈值时，先执行 /compact 再发送消息，节省周额度</small>
+                  </label>
+                  <select id="agyAutoCompactTokensSelect" class="update-inline-select" aria-label="AGY 自动压缩阈值">
+                    <option value="40000">40K</option>
+                    <option value="60000" selected>60K</option>
+                    <option value="90000">90K</option>
+                    <option value="120000">120K</option>
+                    <option value="200000">200K</option>
+                    <option value="300000">300K</option>
+                    <option value="500000">500K</option>
+                    <option value="700000">700K</option>
+                    <option value="900000">900K</option>
+                  </select>
+                </span>
+              </div>
+              <label class="update-toggle-row">
+                <input id="agyAutoRetryAuth401Toggle" type="checkbox" checked />
+                <span class="update-toggle-copy">
+                  <strong>AGY 遇到瞬时 401 自动续发一次继续</strong>
+                  <small>每小时 OAuth 令牌刷新间隙触发 401 中断时，延迟 2.5 秒自动补发一次「继续」（单轮最多 1 次）</small>
+                </span>
+              </label>
+              <label class="update-toggle-row">
+                <input id="sharedMemoryToggle" type="checkbox" checked />
+                <span class="update-toggle-copy">
+                  <strong>启用内置共享记忆与任务投影</strong>
+                  <small>自动注入项目记忆指针，并将树状任务单向投影到记忆库（默认使用数据目录下的 memory 文件夹）</small>
+                </span>
+              </label>
+            </section>
+            <section class="tunnel-card update-settings-card memory-skill-settings-card">
+              <div class="tunnel-card-head">
+                <strong class="tunnel-card-title">共享记忆库目录与三端技能同步</strong>
+              </div>
+              <label class="field">
+                <span>自定义记忆库目录（支持 Obsidian Vault，留空则使用内置默认）</span>
+                <div class="memory-vault-row">
+                  <input id="memoryVaultPathInput" type="text" placeholder="留空使用内置默认记忆目录" />
+                  <button type="button" id="saveMemoryConfigBtn" class="btn-secondary btn-xs">保存路径</button>
+                  <button type="button" id="resetMemoryVaultBtn" class="btn-secondary btn-xs">恢复默认</button>
+                </div>
+                <small id="memoryVaultEffectiveHint" class="task-muted"></small>
+              </label>
+              <label class="update-toggle-row">
+                <input id="memoryWeeklyCompactToggle" type="checkbox" />
+                <span class="update-toggle-copy">
+                  <strong>开启每周自动记忆整理与遗忘（默认关闭）</strong>
+                  <small>每周自动清理过期动态事实与旧任务投影，并对超标项目卡做保守合并瘦身；每次改写前自动快照，支持回滚</small>
+                </span>
+              </label>
+              <div class="skill-sync-box">
+                <div class="skill-sync-head">
+                  <span>内置跨端技能同步（Claude / Codex / Antigravity）</span>
+                  <div class="skill-sync-actions">
+                    <button type="button" id="installSkillSyncBtn" class="btn-primary btn-xs">一键同步全部技能</button>
+                    <button type="button" id="uninstallSkillSyncBtn" class="btn-secondary btn-xs">卸载托管技能</button>
+                  </div>
+                </div>
+                <div id="skillSyncTargets" class="skill-sync-targets"></div>
+              </div>
+            </section>
+          </div>
+
+          <div class="update-tab-panel" data-update-panel="cli" role="tabpanel" hidden>
+            <section id="cliUpdateCard" class="tunnel-card update-cli-panel">
+              <div class="tunnel-card-head">
+                <strong class="tunnel-card-title"><span class="btn-icon-glyph" data-icon="terminal" data-icon-size="13" aria-hidden="true"></span> 已检测的 CLI 工具</strong>
+                <div class="engine-card-actions">
+                  <button type="button" id="rescanCliUpdateBtn" class="btn-secondary btn-xs">重新扫描</button>
+                  <button type="button" id="checkCliUpdatesBtn" class="btn-secondary btn-xs">检查 CLI 更新</button>
+                </div>
+              </div>
+              <div id="cliVersionsList" class="cli-cards-grid"></div>
+            </section>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot update-modal-foot">
+        <button type="button" id="restartServiceBtn" class="btn-secondary btn-sm">重启服务</button>
+        <div class="update-foot-spacer"></div>
+        <div id="desktopUpdateMenuWrap" class="desktop-update-menu-wrap" hidden>
+          <button type="button" id="applyDesktopUpdateBtn" class="btn-secondary btn-sm" aria-haspopup="menu" aria-expanded="false" hidden>更新桌面 App</button>
+          <div id="desktopUpdateMenu" class="desktop-update-menu" role="menu" hidden>
+            <button type="button" id="desktopUpdateOpenBtn" class="desktop-update-menu-item" role="menuitem" data-desktop-open="1">
+              <strong id="desktopUpdateOpenLabel">重编并打开桌面 App</strong>
+              <small>完成后自动打开窗口（适合本机操作）</small>
+            </button>
+            <button type="button" id="desktopUpdateSilentBtn" class="desktop-update-menu-item" role="menuitem" data-desktop-open="0">
+              <strong id="desktopUpdateSilentLabel">仅重编，不自动打开</strong>
+              <small>只更新安装与快捷方式（适合远程操作）</small>
+            </button>
+          </div>
+        </div>
+        <button type="button" id="checkUpdateBtn" class="btn-secondary btn-sm">立即检查</button>
+        <button type="button" id="applyUpdateBtn" class="btn-primary btn-sm" disabled>一键更新并重启</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="tasksModal" class="modal-dialog tasks-modal" aria-label="树状任务管理">
+    <div class="modal-card tasks-modal-card">
+      <div class="modal-head">
+        <h3>树状任务与跨会话协同</h3>
+        <button type="button" class="icon-btn" data-close-modal="tasksModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div class="tasks-modal-toolbar">
+        <div class="tasks-status-tabs" role="tablist">
+          <button type="button" class="tasks-status-tab is-active" data-tasks-status="open">进行中</button>
+          <button type="button" class="tasks-status-tab" data-tasks-status="done">已完成</button>
+          <button type="button" class="tasks-status-tab" data-tasks-status="all">全部</button>
+        </div>
+        <input id="tasksSearchInput" type="search" class="tasks-search-input" placeholder="筛选任务标题、目标或 ID…" autocomplete="off" />
+        <button type="button" id="newRootTaskBtn" class="btn-primary btn-xs">+ 新建根任务</button>
+      </div>
+      <form id="newRootTaskForm" class="new-root-task-form" hidden>
+        <input id="newRootTaskTitleInput" type="text" maxlength="60" placeholder="输入新任务标题…" required />
+        <input id="newRootTaskGoalInput" type="text" maxlength="200" placeholder="一句话目标（可选）" />
+        <button type="submit" class="btn-primary btn-xs">创建</button>
+        <button type="button" id="cancelNewRootTaskBtn" class="btn-secondary btn-xs">取消</button>
+      </form>
+      <div id="tasksModalBody" class="modal-body tasks-modal-body">
+        <div class="empty-state">正在加载任务…</div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="automationsModal" class="modal-dialog" aria-label="Agent 定时任务托管">
+    <div class="modal-card automations-modal-card">
+      <div class="modal-head">
+        <h3>Agent 定时任务与后台唤起</h3>
+        <button type="button" class="icon-btn" data-close-modal="automationsModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div class="modal-body automations-modal-body">
+        <section class="tunnel-card">
+          <div class="tunnel-card-head">
+            <strong class="tunnel-card-title"><span class="btn-icon-glyph" data-icon="clock" data-icon-size="13" aria-hidden="true"></span> 后台自动唤起托管</strong>
+            <span id="automationsSummaryBadge" class="tunnel-state-pill">加载中…</span>
+          </div>
+          <label class="update-toggle-row">
+            <input id="automationsGlobalToggle" type="checkbox" checked />
+            <span class="update-toggle-copy">
+              <strong>原 App 未开启时，由 RemoDeck 到点自动唤起执行</strong>
+              <small>每 30 秒检查一次 Codex / Claude / 自定义计划任务；若原客户端已运行过则自动跳过，绝不重复触发或篡改原库。</small>
+            </span>
+          </label>
+          <div id="automationsStatusBar" class="composer-status" role="status" aria-live="polite" hidden></div>
+        </section>
+
+        <details id="automationCreateDetails" class="tunnel-card">
+          <summary id="automationCreateSummary" class="automation-create-summary">+ 新建通用定时任务（支持 Codex / Claude / Antigravity / Grok）</summary>
+          <form id="automationCreateForm" class="automation-create-form">
+            <input id="autoTaskIdInput" type="hidden" value="" />
+            <label class="field">
+              <span>任务名称</span>
+              <input id="autoNameInput" type="text" placeholder="例如：每天早报 / 自动巡检日志" />
+            </label>
+            <div class="automation-form-row">
+              <label class="field">
+                <span>智能体</span>
+                <select id="autoProviderSelect">
+                  <option value="codex">Codex</option>
+                  <option value="claude">Claude Code（支持 API）</option>
+                  <option value="antigravity">Antigravity</option>
+                  <option value="grok">Grok</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>实例配置</span>
+                <select id="autoProfileSelect"></select>
+              </label>
+            </div>
+            <div class="automation-form-row">
+              <label class="field">
+                <span>模型</span>
+                <select id="autoModelSelect">
+                  <option value="">跟随默认模型</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>推理强度</span>
+                <select id="autoEffortSelect">
+                  <option value="">默认强度</option>
+                </select>
+              </label>
+            </div>
+            <div class="automation-form-row">
+              <label class="field">
+                <span>执行周期</span>
+                <select id="autoScheduleSelect">
+                  <option value="FREQ=HOURLY;INTERVAL=1;BYMINUTE=0">每小时整点</option>
+                  <option value="FREQ=MINUTELY;INTERVAL=30">每 30 分钟</option>
+                  <option value="FREQ=DAILY;BYHOUR=9;BYMINUTE=0" selected>每天 09:00</option>
+                  <option value="FREQ=DAILY;BYHOUR=21;BYMINUTE=0">每天 21:00</option>
+                  <option value="FREQ=WEEKLY;BYDAY=MO,WE,FR;BYHOUR=10;BYMINUTE=0">每周一/三/五 10:00</option>
+                  <option value="__custom__">自定义 RRULE</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>工作目录</span>
+                <input id="autoCwdInput" type="text" placeholder="留空使用用户主目录" />
+              </label>
+            </div>
+            <label id="autoScheduleCustomField" class="field" hidden>
+              <span>自定义 RRULE 规则</span>
+              <input id="autoScheduleCustomInput" type="text" placeholder="例如：FREQ=DAILY;BYHOUR=21;BYMINUTE=15" />
+            </label>
+            <label class="field">
+              <span>执行指令</span>
+              <textarea id="autoPromptInput" rows="3" placeholder="到点时自动发送给智能体的指令…" required></textarea>
+            </label>
+            <div class="automation-form-actions">
+              <button type="button" id="autoCancelEditBtn" class="btn-secondary btn-sm" hidden>取消编辑</button>
+              <button type="submit" id="autoSubmitBtn" class="btn-primary btn-sm">保存并启用托管</button>
+            </div>
+          </form>
+        </details>
+
+        <div id="automationsList" class="automations-list">
+          <div class="empty-state">正在扫描本机定时任务…</div>
+        </div>
+      </div>
+      <div class="modal-foot update-modal-foot">
+        <button type="button" id="refreshAutomationsBtn" class="btn-secondary btn-sm">刷新列表</button>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="iqBenchModal" class="modal-dialog iq-bench-modal" aria-label="SVG 测智实验室">
+    <div id="iqBenchRoot" class="modal-card iq-bench-shell"></div>
+  </dialog>
+
+  <dialog id="instanceManagerModal" class="modal-dialog instance-manager-modal" aria-label="多开实例管理">
+    <div class="modal-card instance-manager-modal-card">
+      <div class="modal-head">
+        <h3>多开实例管理</h3>
+        <button type="button" id="closeInstanceManagerBtn" class="icon-btn" data-close-modal="instanceManagerModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div class="modal-body instance-manager-modal-body">
+        <p class="instance-mgr-intro">每个实例使用独立隔离目录保存登录态；首次登录授权后即可关闭外部窗口，平时由 RemoDeck 在后台直接接管控制。</p>
+        <div id="instProviderTabs" class="inst-provider-tabs" role="tablist" aria-label="选择智能体">
+          <button type="button" class="inst-provider-tab is-active" data-inst-provider="codex">Codex</button>
+          <button type="button" class="inst-provider-tab" data-inst-provider="claude">Claude Code（支持 API）</button>
+        </div>
+        <form id="instanceCreateForm" class="tunnel-card instance-create-form">
+          <div class="instance-create-grid">
+            <label class="field">
+              <span>实例名称</span>
+              <input id="instNameInput" type="text" maxlength="40" placeholder="例如：Codex 备用号 / 工作号" required />
+            </label>
+            <label class="field">
+              <span>独立目录（可选）</span>
+              <input id="instCustomHomeInput" type="text" placeholder="留空则自动创建独立隔离目录" />
+            </label>
+          </div>
+          <div class="instance-create-actions">
+            <button type="submit" id="instCreateAndLoginBtn" class="btn-primary btn-sm">创建并去登录</button>
+            <button type="button" id="instCreateOnlyBtn" class="btn-secondary btn-sm">仅创建</button>
+          </div>
+        </form>
+        <form id="instTokenImportForm" class="tunnel-card" hidden>
+          <p id="instTokenImportTitle"></p>
+          <p class="instance-mgr-intro">选择 auth.json 或粘贴包含凭证 JSON 的内容，支持说明文字、代码块和包装 JSON。自动识别 id_token、access_token、refresh_token；替换前会把原始登录凭证保存到该实例的收集箱，可随时恢复。</p>
+          <label class="field">
+            <span>凭证文件</span>
+            <input id="instTokenFileInput" type="file" accept=".json,.txt,application/json,text/plain" />
+          </label>
+          <label class="field">
+            <span>凭证内容（自动识别）</span>
+            <textarea id="instTokenJsonInput" rows="5" autocomplete="off" autocapitalize="off" spellcheck="false" required></textarea>
+          </label>
+          <p id="instTokenImportStatus" role="status"></p>
+          <div class="instance-create-actions">
+            <button type="submit" id="instTokenImportBtn" class="btn-primary btn-sm">导入凭证</button>
+            <button type="button" id="instTokenImportCancelBtn" class="btn-secondary btn-sm">取消</button>
+          </div>
+        </form>
+        <section id="instAuthInbox" class="tunnel-card" hidden>
+          <p id="instAuthInboxTitle"></p>
+          <p class="instance-mgr-intro">这里保留导入或恢复前的原始登录凭证。恢复前也会保存当前凭证，列表仅显示账号与保存时间。</p>
+          <div id="instAuthInboxList"></div>
+          <p id="instAuthInboxStatus" role="status"></p>
+          <button type="button" id="instAuthInboxCloseBtn" class="btn-secondary btn-sm">关闭收集箱</button>
+        </section>
+        <form id="instClaudeApiForm" class="tunnel-card instance-create-form" hidden>
+          <p id="instClaudeApiTitle"></p>
+          <p class="instance-mgr-intro">配置 Anthropic 官方 API Key，或填写 DeepSeek、Kimi、智谱 GLM、MiniMax、阿里云百炼、火山方舟、硅基流动等 Anthropic 兼容接口；仅写入该实例的原生 <code>settings.json</code>，接口响应与界面均不回显密钥。</p>
+          <div class="instance-create-grid">
+            <label class="field">
+              <span>接口预设</span>
+              <select id="instClaudeApiPreset"></select>
+            </label>
+            <label class="field">
+              <span>Base URL（Anthropic 官方留空即可）</span>
+              <input id="instClaudeApiBaseUrl" type="url" autocomplete="off" spellcheck="false" placeholder="例如 https://api.deepseek.com/anthropic" />
+            </label>
+            <label class="field">
+              <span>API Key</span>
+              <input id="instClaudeApiKey" type="password" autocomplete="off" placeholder="输入 API Key (sk-...)" />
+            </label>
+            <label class="field">
+              <span>默认模型 ID（可选）</span>
+              <input id="instClaudeApiModel" type="text" autocomplete="off" spellcheck="false" placeholder="例如 deepseek-chat / glm-4.7 / kimi-k2.5" />
+            </label>
+          </div>
+          <p id="instClaudeApiPresetHint" class="inst-claude-api-hint"></p>
+          <p id="instClaudeApiStatus" class="inst-claude-api-status" role="status"></p>
+          <div class="instance-create-actions">
+            <button type="submit" id="instClaudeApiSaveProbeBtn" class="btn-primary btn-sm">保存并测通</button>
+            <button type="button" id="instClaudeApiSaveOnlyBtn" class="btn-secondary btn-sm">仅保存</button>
+            <button type="button" id="instClaudeApiClearBtn" class="btn-secondary btn-sm is-danger-outline" hidden>清除 API 配置</button>
+            <button type="button" id="instClaudeApiCancelBtn" class="btn-secondary btn-sm">取消</button>
+          </div>
+        </form>
+        <div id="instLoginGuide" class="inst-login-guide" hidden></div>
+        <div id="instanceManagerList" class="instance-mgr-list">
+          <div class="empty-state">正在加载实例列表…</div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="newThreadCwdPopover" class="cwd-picker-popover" role="dialog" aria-label="选择工作目录" hidden>
+    <div class="cwd-picker-head">
+      <input
+        id="newThreadCwdSearchInput"
+        class="cwd-picker-input"
+        type="text"
+        placeholder="搜索项目或输入目录路径…"
+        autocomplete="off"
+        spellcheck="false"
+        aria-label="搜索项目或输入目录路径…"
+      />
+      <button
+        type="button"
+        id="newThreadCwdBrowseBtn"
+        class="btn-secondary btn-xs cwd-picker-browse-btn"
+        title="从本机选择文件夹"
+        hidden
+      >
+        <span class="btn-icon-glyph" data-icon="folder" data-icon-size="12" aria-hidden="true"></span>
+        <span>浏览…</span>
+      </button>
+    </div>
+    <div id="newThreadCwdStatus" class="cwd-picker-status" role="status" hidden></div>
+    <div id="newThreadCwdList" class="cwd-picker-list" role="listbox" aria-label="工作目录列表"></div>
+  </div>
+
+  <dialog id="engineConnectModal" class="modal-dialog" aria-label="连接与登录 AI 引擎">
+    <div class="modal-card engine-connect-modal-card">
+      <div class="modal-head">
+        <h3>连接与登录 AI 引擎</h3>
+        <button type="button" class="icon-btn" data-close-modal="engineConnectModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div class="modal-body">
+        <div class="engine-extra-head" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+          <p class="instance-mgr-intro" style="margin:0;">直接在 RemoDeck 内一键安装或自动识别本机 AI 引擎（支持 ACP CLI 与 custom-clis.json）；所有凭据仍仅保留在各工具原生目录中。</p>
+          <button type="button" id="rescanLocalClisBtn" class="btn-secondary btn-xs" style="flex-shrink:0;">重新扫描本机 CLI</button>
+        </div>
+        <div id="engineConnectStatus" class="composer-status" role="status" aria-live="polite" hidden></div>
+        <div id="engineConnectPrimaryGrid" class="engine-connect-grid"></div>
+        <details class="relay-advanced-details engine-extra-details">
+          <summary class="relay-advanced-summary">更多引擎与本机自动发现（Grok / Qoder / ZCode / Gemini CLI / Kimi Code / CodeBuddy / OpenCode 等）</summary>
+          <div class="relay-advanced-body">
+            <div id="engineConnectExtraGrid" class="engine-connect-grid"></div>
+          </div>
+        </details>
+        <div id="engineLoginStage" class="engine-login-stage" hidden>
+          <div class="engine-login-stage-head">
+            <strong id="engineLoginStageTitle">应用内登录终端</strong>
+            <div class="engine-card-actions">
+              <button type="button" id="engineLoginProbeBtn" class="btn-primary btn-xs">我已登录，立即测通</button>
+              <button type="button" id="engineLoginCloseBtn" class="btn-secondary btn-xs">关闭终端</button>
+            </div>
+          </div>
+          <div id="engineLoginAuthBar" class="engine-login-auth-bar" hidden></div>
+          <div id="engineLoginTerminal" class="engine-login-terminal"></div>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="usageModal" class="modal-dialog usage-modal" aria-label="本机使用习惯分析">
+    <div class="modal-card usage-modal-card">
+      <div class="modal-head">
+        <h3>本机使用习惯分析与精简诊断</h3>
+        <button type="button" class="icon-btn" data-close-modal="usageModal" aria-label="关闭"><span class="btn-icon-glyph" data-icon="close" data-icon-size="14" aria-hidden="true"></span></button>
+      </div>
+      <div id="usageModalBody" class="modal-body usage-modal-body">
+        <div class="empty-state">正在读取本机使用埋点…</div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="./vendor/xterm.js?v=20261204a"></script>
+  <script src="./vendor/xterm-addon-fit.js?v=20261204a"></script>
+  <script type="module" src="./i18n.js?v=20261207a"></script>
+  <script type="module" src="./app.js?v=20261207a"></script>
+</body>
+</html>

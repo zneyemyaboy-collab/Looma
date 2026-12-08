@@ -1,0 +1,917 @@
+package com.looma.remote
+
+import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.PathInterpolator
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import com.google.android.material.bottomsheet.BottomSheetDialog
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import java.io.File
+import kotlin.math.roundToInt
+
+class LoomaJsBridge(
+    private val onScan: () -> Unit,
+    private val onLines: () -> Unit,
+    private val onReload: () -> Unit,
+    private val onLabel: () -> String,
+    private val onTheme: (Boolean) -> Unit,
+    private val onDownload: (String, String) -> Unit
+) {
+    @JavascriptInterface
+    fun openScanner() = onScan()
+
+    @JavascriptInterface
+    fun openLineManager() = onLines()
+
+    @JavascriptInterface
+    fun reloadPage() = onReload()
+
+    @JavascriptInterface
+    fun getActiveLabel(): String = onLabel()
+
+    @JavascriptInterface
+    fun syncTheme(isDark: Boolean) = onTheme(isDark)
+
+    @JavascriptInterface
+    fun downloadFile(url: String, fileName: String) = onDownload(url, fileName)
+}
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var store: ConnectionStore
+    private lateinit var rootStack: FrameLayout
+    private lateinit var contentContainer: FrameLayout
+    private lateinit var webView: WebView
+    private lateinit var welcomeOverlay: LinearLayout
+    private lateinit var offlineOverlay: LinearLayout
+    private lateinit var offlineMsgView: TextView
+    private lateinit var splashOverlay: LinearLayout
+    private lateinit var splashCube: SplashCubeView
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var profiles: MutableList<ConnectionProfile> = mutableListOf()
+    private var activeProfile: ConnectionProfile? = null
+    private var isDarkTheme: Boolean = false
+    private var lastBackAt: Long = 0L
+
+    private var splashMinDone: Boolean = false
+    private var splashPageReady: Boolean = false
+    private var splashDismissed: Boolean = false
+
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val cb = pendingFileCallback ?: return@registerForActivityResult
+        pendingFileCallback = null
+        val data = result.data
+        if (result.resultCode != RESULT_OK || data == null) {
+            cb.onReceiveValue(null)
+            return@registerForActivityResult
+        }
+        val uris = mutableListOf<Uri>()
+        val clip = data.clipData
+        if (clip != null) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let { uris.add(it) }
+            }
+        } else {
+            data.data?.let { uris.add(it) }
+        }
+        cb.onReceiveValue(if (uris.isEmpty()) null else uris.toTypedArray())
+    }
+
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents?.trim().orEmpty()
+        if (raw.isEmpty()) return@registerForActivityResult
+        handleIncomingEndpoint(raw)
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        store = ConnectionStore(this)
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        applySystemBars(dark = false, splashMode = true)
+
+        buildUi()
+        setContentView(rootStack)
+        setupBackNavigation()
+
+        profiles = store.loadProfiles()
+        val incomingUrl = extractPairUrl(intent)
+        if (incomingUrl.isNotEmpty()) {
+            handleIncomingEndpoint(incomingUrl)
+        } else if (profiles.isNotEmpty()) {
+            val savedId = store.getActiveProfileId()
+            val chosen = profiles.firstOrNull { it.id == savedId } ?: profiles.first()
+            connectToProfile(chosen, forcePairUrl = false)
+        } else {
+            showWelcomeState()
+        }
+
+        startLaunchSplash()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val incomingUrl = extractPairUrl(intent)
+        if (incomingUrl.isNotEmpty()) {
+            handleIncomingEndpoint(incomingUrl)
+        }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        runCatching { CookieManager.getInstance().flush() }
+    }
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
+        splashCube.stopAnimationLoop()
+        webView.destroy()
+        super.onDestroy()
+    }
+
+    private fun extractPairUrl(intent: Intent?): String {
+        if (intent == null) return ""
+        val extra = intent.getStringExtra("pairUrl")?.trim().orEmpty()
+        if (extra.isNotEmpty()) return extra
+        val data = intent.data
+        if (data != null && data.scheme.equals("looma", ignoreCase = true)) {
+            return data.getQueryParameter("url")?.trim().orEmpty()
+        }
+        return ""
+    }
+
+    private fun buildUi() {
+        rootStack = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#FAF7F2"))
+        }
+
+        contentContainer = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#FAF9F5"))
+        }
+
+        ViewCompat.setOnApplyWindowInsetsListener(contentContainer) { view, insets ->
+            val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            view.setPadding(sys.left, sys.top, sys.right, maxOf(sys.bottom, ime.bottom))
+            insets
+        }
+
+        webView = createConfiguredWebView()
+        contentContainer.addView(
+            webView,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        offlineOverlay = createOfflineOverlay()
+        contentContainer.addView(
+            offlineOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        welcomeOverlay = createWelcomeOverlay()
+        contentContainer.addView(
+            welcomeOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        rootStack.addView(contentContainer)
+
+        splashOverlay = createSplashOverlay()
+        rootStack.addView(
+            splashOverlay,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun createConfiguredWebView(): WebView {
+        val wv = WebView(this)
+        wv.setBackgroundColor(Color.parseColor("#FAF9F5"))
+        val settings = wv.settings
+        settings.javaScriptEnabled = true
+        settings.domStorageEnabled = true
+        settings.databaseEnabled = true
+        settings.allowFileAccess = false
+        settings.allowContentAccess = true
+        settings.mediaPlaybackRequiresUserGesture = false
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        settings.loadWithOverviewMode = true
+        settings.useWideViewPort = true
+        settings.setSupportZoom(false)
+        settings.builtInZoomControls = false
+        settings.userAgentString = USER_AGENT
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(wv, true)
+
+        val bridge = LoomaJsBridge(
+            onScan = { mainHandler.post { launchQrScanner() } },
+            onLines = { mainHandler.post { openLineManagerSheet() } },
+            onReload = { mainHandler.post { reloadCurrentPage() } },
+            onLabel = { activeProfile?.label ?: "" },
+            onTheme = { dark -> mainHandler.post { applySystemBars(dark, splashMode = false) } },
+            onDownload = { url, fileName -> mainHandler.post { startNativeDownload(url, fileName) } }
+        )
+        // Expose both HarmonyBridge (shared with /m mobile.js) and LoomaBridge
+        wv.addJavascriptInterface(bridge, "HarmonyBridge")
+        wv.addJavascriptInterface(bridge, "LoomaBridge")
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val target = request?.url ?: return false
+                val scheme = target.scheme?.lowercase() ?: ""
+                if (scheme == "http" || scheme == "https") {
+                    val activeHost = activeProfile?.let { Uri.parse(it.origin).host }
+                    if (activeHost != null && target.host.equals(activeHost, ignoreCase = true)) {
+                        return false
+                    }
+                    // Open external docs/links in system browser
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, target)) }
+                    return true
+                }
+                return false
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                runCatching { CookieManager.getInstance().flush() }
+                if (!url.isNullOrEmpty() && url != "about:blank") {
+                    splashPageReady = true
+                    tryDismissSplash()
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true) {
+                    val code = error?.errorCode ?: -1
+                    val desc = error?.description?.toString().orEmpty()
+                    offlineMsgView.text = "暂时无法连接电脑 ($code)\n$desc"
+                    offlineOverlay.visibility = View.VISIBLE
+                    splashPageReady = true
+                    tryDismissSplash()
+                }
+            }
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                pendingFileCallback?.onReceiveValue(null)
+                pendingFileCallback = filePathCallback
+                val intent = try {
+                    fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                } catch (_: Exception) {
+                    Intent(Intent.ACTION_GET_CONTENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = "*/*"
+                    }
+                }
+                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                return try {
+                    fileChooserLauncher.launch(intent)
+                    true
+                } catch (_: Exception) {
+                    pendingFileCallback = null
+                    false
+                }
+            }
+        }
+
+        wv.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+            val guessed = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            startNativeDownload(url, guessed)
+        }
+
+        return wv
+    }
+
+    private fun createWelcomeOverlay(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#FAF7F2"))
+            setPadding(dp(28), dp(36), dp(28), dp(36))
+            visibility = View.GONE
+
+            val icon = ImageView(context).apply {
+                setImageResource(R.mipmap.ic_launcher)
+                layoutParams = LinearLayout.LayoutParams(dp(88), dp(88)).apply {
+                    bottomMargin = dp(20)
+                }
+            }
+            addView(icon)
+
+            addView(TextView(context).apply {
+                text = "Looma"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+                setTextColor(Color.parseColor("#1F1E1C"))
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                letterSpacing = 0.08f
+                gravity = Gravity.CENTER
+            })
+
+            addView(TextView(context).apply {
+                text = "Codex · Antigravity · DeepSeek 远程任务伴侣"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(Color.parseColor("#7C766C"))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(8)
+                    bottomMargin = dp(36)
+                }
+            })
+
+            addView(pillButton("扫码配对电脑", primary = true) { launchQrScanner() }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(50)).apply {
+                    bottomMargin = dp(12)
+                }
+            })
+
+            addView(pillButton("手动粘贴配对链接", primary = false) { openLineManagerSheet() }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+            })
+
+            addView(TextView(context).apply {
+                text = "在电脑运行 start-remote.bat / start-remote.ps1\n扫描终端输出的局域网或公网隧道二维码即可直连"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextColor(Color.parseColor("#9A9389"))
+                gravity = Gravity.CENTER
+                setLineSpacing(dp(4).toFloat(), 1f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(26) }
+            })
+        }
+    }
+
+    private fun createOfflineOverlay(): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#F5FAF7F2"))
+            setPadding(dp(28), dp(28), dp(28), dp(28))
+            visibility = View.GONE
+
+            addView(TextView(context).apply {
+                text = "连接已断开"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                setTextColor(Color.parseColor("#1F1E1C"))
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            })
+
+            offlineMsgView = TextView(context).apply {
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                setTextColor(Color.parseColor("#7C766C"))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(8)
+                    bottomMargin = dp(24)
+                }
+            }
+            addView(offlineMsgView)
+
+            addView(pillButton("重新连接", primary = true) { reloadCurrentPage() }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
+                    bottomMargin = dp(10)
+                }
+            })
+
+            addView(pillButton("切换 / 扫码添加线路", primary = false) { openLineManagerSheet() }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
+            })
+        }
+    }
+
+    private val letterViews = mutableListOf<TextView>()
+    private lateinit var brandRuleView: View
+    private lateinit var subBrandView: TextView
+
+    private fun createSplashOverlay(): LinearLayout {
+        val bg = GradientDrawable(
+            GradientDrawable.Orientation.TL_BR,
+            intArrayOf(
+                Color.parseColor("#FEFDFB"),
+                Color.parseColor("#FAF6F0"),
+                Color.parseColor("#F1EAE0")
+            )
+        )
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            background = bg
+            isClickable = true
+            isFocusable = true
+
+            splashCube = SplashCubeView(context).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(236), dp(236)).apply {
+                    bottomMargin = dp(16)
+                }
+                alpha = 0f
+                scaleX = 0.94f
+                scaleY = 0.94f
+            }
+            addView(splashCube)
+
+            val lettersRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            letterViews.clear()
+            val word = listOf("L", "o", "o", "m", "a")
+            word.forEachIndexed { idx, ch ->
+                val tv = TextView(context).apply {
+                    text = ch
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 31f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    setTextColor(Color.parseColor(if (idx == 4) "#D96843" else "#1F1E1C"))
+                    alpha = 0f
+                    translationY = dp(18).toFloat()
+                    setPadding(dp(3), 0, dp(3), 0)
+                }
+                letterViews.add(tv)
+                lettersRow.addView(tv)
+            }
+            addView(lettersRow)
+
+            brandRuleView = View(context).apply {
+                background = GradientDrawable(
+                    GradientDrawable.Orientation.LEFT_RIGHT,
+                    intArrayOf(
+                        Color.parseColor("#00D97757"),
+                        Color.parseColor("#D97757"),
+                        Color.parseColor("#00F17A3E")
+                    )
+                ).apply { cornerRadius = dp(1).toFloat() }
+                alpha = 0f
+                scaleX = 0.05f
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(2)).apply {
+                    topMargin = dp(12)
+                    bottomMargin = dp(12)
+                }
+            }
+            addView(brandRuleView)
+
+            subBrandView = TextView(context).apply {
+                text = "CODEX · ANTIGRAVITY · DEEPSEEK"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                setTextColor(Color.parseColor("#8C857B"))
+                letterSpacing = 0.22f
+                alpha = 0f
+                translationY = dp(10).toFloat()
+            }
+            addView(subBrandView)
+        }
+    }
+
+    private fun startLaunchSplash() {
+        splashCube.startAnimationLoop()
+        splashCube.animate()
+            .alpha(1f).scaleX(1f).scaleY(1f)
+            .setDuration(540L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        val friction = PathInterpolator(0.2f, 0.85f, 0.25f, 1f)
+        letterViews.forEachIndexed { idx, tv ->
+            tv.animate()
+                .alpha(1f).translationY(0f)
+                .setStartDelay(300L + idx * 58L)
+                .setDuration(460L)
+                .setInterpolator(friction)
+                .start()
+        }
+
+        brandRuleView.animate()
+            .alpha(0.9f).scaleX(1f)
+            .setStartDelay(520L)
+            .setDuration(440L)
+            .setInterpolator(friction)
+            .start()
+
+        subBrandView.animate()
+            .alpha(1f).translationY(0f)
+            .setStartDelay(620L)
+            .setDuration(420L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        mainHandler.postDelayed({
+            splashMinDone = true
+            if (activeProfile == null) splashPageReady = true
+            tryDismissSplash()
+        }, 1260L)
+
+        mainHandler.postDelayed({
+            splashMinDone = true
+            splashPageReady = true
+            tryDismissSplash()
+        }, 2600L)
+    }
+
+    private fun tryDismissSplash() {
+        if (splashDismissed || !splashMinDone || !splashPageReady) return
+        splashDismissed = true
+        splashOverlay.animate()
+            .alpha(0f).scaleX(1.055f).scaleY(1.055f)
+            .setDuration(400L)
+            .setInterpolator(PathInterpolator(0.4f, 0f, 0.2f, 1f))
+            .withEndAction {
+                splashCube.stopAnimationLoop()
+                splashOverlay.visibility = View.GONE
+                applySystemBars(isDarkTheme, splashMode = false)
+            }
+            .start()
+    }
+
+    private fun applySystemBars(dark: Boolean, splashMode: Boolean) {
+        isDarkTheme = dark
+        val bgHex = when {
+            splashMode -> "#FAF7F2"
+            dark -> "#141413"
+            else -> "#FAF9F5"
+        }
+        val color = Color.parseColor(bgHex)
+        @Suppress("DEPRECATION")
+        window.statusBarColor = color
+        @Suppress("DEPRECATION")
+        window.navigationBarColor = color
+        if (::contentContainer.isInitialized) {
+            contentContainer.setBackgroundColor(color)
+            rootStack.setBackgroundColor(color)
+        }
+        val ctrl = WindowInsetsControllerCompat(window, window.decorView)
+        val lightIcons = !splashMode && dark
+        ctrl.isAppearanceLightStatusBars = !lightIcons
+        ctrl.isAppearanceLightNavigationBars = !lightIcons
+    }
+
+    private fun showWelcomeState() {
+        activeProfile = null
+        offlineOverlay.visibility = View.GONE
+        welcomeOverlay.visibility = View.VISIBLE
+        splashPageReady = true
+        tryDismissSplash()
+    }
+
+    private fun handleIncomingEndpoint(raw: String) {
+        val profile = store.upsertFromUrl(raw)
+        if (profile == null) {
+            Toast.makeText(this, "未识别到有效的 http/https 配对链接", Toast.LENGTH_SHORT).show()
+            return
+        }
+        profiles = store.loadProfiles()
+        connectToProfile(profile, forcePairUrl = true)
+        Toast.makeText(this, "已连接：${profile.label}", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun connectToProfile(profile: ConnectionProfile, forcePairUrl: Boolean) {
+        activeProfile = profile
+        store.setActiveProfileId(profile.id)
+        welcomeOverlay.visibility = View.GONE
+        offlineOverlay.visibility = View.GONE
+        val target = if (forcePairUrl || profile.connectUrl.contains("/connect/")) {
+            profile.connectUrl
+        } else {
+            "${profile.origin}/m"
+        }
+        loadIntoWeb(target)
+    }
+
+    private fun loadIntoWeb(url: String) {
+        val headers = mapOf(
+            "X-Pinggy-No-Screen" to "1",
+            "X-Pinggy-No-Screen-Cookie" to "true"
+        )
+        webView.loadUrl(url, headers)
+    }
+
+    private fun reloadCurrentPage() {
+        val profile = activeProfile ?: return
+        offlineOverlay.visibility = View.GONE
+        val cur = webView.url.orEmpty()
+        if (cur.startsWith("http://") || cur.startsWith("https://")) {
+            webView.reload()
+        } else {
+            connectToProfile(profile, forcePairUrl = true)
+        }
+    }
+
+    private fun launchQrScanner() {
+        val opts = ScanOptions().apply {
+            setCaptureActivity(PortraitScanActivity::class.java)
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("将电脑端 Looma 配对二维码放入框内")
+            setBeepEnabled(false)
+            setOrientationLocked(true)
+            setBarcodeImageEnabled(false)
+        }
+        qrScanLauncher.launch(opts)
+    }
+
+    private fun openLineManagerSheet() {
+        val dialog = BottomSheetDialog(this)
+        val dark = isDarkTheme
+        val sheetBg = Color.parseColor(if (dark) "#1C1B19" else "#FAF8F4")
+        val cardBg = Color.parseColor(if (dark) "#262421" else "#FFFFFF")
+        val textMain = Color.parseColor(if (dark) "#ECEAE4" else "#1F1E1C")
+        val textMuted = Color.parseColor(if (dark) "#9A948A" else "#7C766C")
+        val borderCol = Color.parseColor(if (dark) "#33302B" else "#E6DFD3")
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(sheetBg)
+                cornerRadii = floatArrayOf(dp(24f), dp(24f), dp(24f), dp(24f), 0f, 0f, 0f, 0f)
+            }
+            setPadding(dp(20), dp(14), dp(20), dp(26))
+        }
+
+        container.addView(View(this).apply {
+            background = GradientDrawable().apply {
+                setColor(borderCol)
+                cornerRadius = dp(2f)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(16)
+            }
+        })
+
+        container.addView(TextView(this).apply {
+            text = "连接线路管理"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTextColor(textMain)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(14) }
+        })
+
+        container.addView(pillButton("扫码添加 / 更新线路", primary = true) {
+            dialog.dismiss()
+            launchQrScanner()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
+                bottomMargin = dp(12)
+            }
+        })
+
+        // Manual URL paste row
+        val inputRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(16) }
+        }
+        val urlInput = EditText(this).apply {
+            hint = "粘贴 http://192.168... 或 https://..."
+            setHintTextColor(textMuted)
+            setTextColor(textMain)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            isSingleLine = true
+            background = GradientDrawable().apply {
+                setColor(cardBg)
+                setStroke(dp(1), borderCol)
+                cornerRadius = dp(12f)
+            }
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(8) }
+        }
+        val addBtn = pillButton("连接", primary = false) {
+            val raw = urlInput.text?.toString()?.trim().orEmpty()
+            if (raw.isNotEmpty()) {
+                dialog.dismiss()
+                handleIncomingEndpoint(raw)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(dp(72), dp(44))
+        }
+        inputRow.addView(urlInput)
+        inputRow.addView(addBtn)
+        container.addView(inputRow)
+
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        profiles = store.loadProfiles()
+        if (profiles.isEmpty()) {
+            listBox.addView(TextView(this).apply {
+                text = "暂无已保存线路"
+                setTextColor(textMuted)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                gravity = Gravity.CENTER
+                setPadding(0, dp(16), 0, dp(12))
+            })
+        } else {
+            for (p in profiles) {
+                val isCurrent = activeProfile?.id == p.id
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    background = GradientDrawable().apply {
+                        setColor(cardBg)
+                        setStroke(dp(if (isCurrent) 2 else 1), if (isCurrent) Color.parseColor("#D97757") else borderCol)
+                        cornerRadius = dp(14f)
+                    }
+                    setPadding(dp(14), dp(12), dp(10), dp(12))
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(8) }
+                    setOnClickListener {
+                        dialog.dismiss()
+                        connectToProfile(p, forcePairUrl = false)
+                    }
+                }
+                val info = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                val kindTag = when (p.kind) {
+                    "lan" -> "局域网 · 低延迟"
+                    "tunnel" -> "公网隧道"
+                    else -> "自定义"
+                }
+                info.addView(TextView(this).apply {
+                    text = if (isCurrent) "● ${p.label}" else p.label
+                    setTextColor(if (isCurrent) Color.parseColor("#D97757") else textMain)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                    isSingleLine = true
+                })
+                info.addView(TextView(this).apply {
+                    text = "$kindTag · ${p.origin}"
+                    setTextColor(textMuted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                    isSingleLine = true
+                })
+                val del = TextView(this).apply {
+                    text = "删除"
+                    setTextColor(textMuted)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    setPadding(dp(10), dp(6), dp(8), dp(6))
+                    setOnClickListener {
+                        profiles = store.deleteProfile(p.id)
+                        dialog.dismiss()
+                        if (profiles.isEmpty()) showWelcomeState() else openLineManagerSheet()
+                    }
+                }
+                row.addView(info)
+                row.addView(del)
+                listBox.addView(row)
+            }
+        }
+
+        val scroll = ScrollView(this).apply {
+            addView(listBox)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+        container.addView(scroll)
+        dialog.setContentView(container)
+        dialog.show()
+    }
+
+    private fun startNativeDownload(rawUrl: String, suggestedName: String) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return
+        val fullUrl = if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+            trimmed
+        } else {
+            val base = activeProfile?.origin ?: return
+            if (trimmed.startsWith("/")) "$base$trimmed" else "$base/$trimmed"
+        }
+        val cleanName = suggestedName.trim()
+            .replace(Regex("[<>:\"/\\\\|?*]"), "_")
+            .ifEmpty { "looma_${System.currentTimeMillis()}" }
+            .takeLast(72)
+
+        try {
+            val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
+            val req = DownloadManager.Request(Uri.parse(fullUrl)).apply {
+                setTitle(cleanName)
+                setDescription("Looma 正在保存到下载目录")
+                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                addRequestHeader("User-Agent", USER_AGENT)
+                addRequestHeader("X-Pinggy-No-Screen", "1")
+                val cookie = CookieManager.getInstance().getCookie(fullUrl)
+                if (!cookie.isNullOrEmpty()) addRequestHeader("Cookie", cookie)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Looma${File.separator}$cleanName")
+            }
+            dm.enqueue(req)
+            Toast.makeText(this, "开始下载：$cleanName（保存至 Downloads/Looma）", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "下载失败：${e.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (activeProfile != null && webView.canGoBack()) {
+                    webView.goBack()
+                    return
+                }
+                val now = System.currentTimeMillis()
+                if (now - lastBackAt < 2000L) {
+                    finish()
+                } else {
+                    lastBackAt = now
+                    Toast.makeText(this@MainActivity, "再按一次返回键退出", Toast.LENGTH_SHORT).show()
+                }
+            }
+        })
+    }
+
+    private fun pillButton(label: String, primary: Boolean, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            setTextColor(Color.parseColor(if (primary) "#FFFFFF" else "#1F1E1C"))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (primary) "#D97757" else "#FFFFFF"))
+                if (!primary) setStroke(dp(1), Color.parseColor("#DFD8CB"))
+                cornerRadius = dp(14f)
+            }
+            stateListAnimator = null
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+    private fun dp(v: Float): Float = v * resources.displayMetrics.density
+
+    companion object {
+        private const val USER_AGENT = "Looma/1.0 (AgentRemote; Android; Mobile)"
+    }
+}

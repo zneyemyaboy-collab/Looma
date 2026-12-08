@@ -1,0 +1,53 @@
+# OS & editors
+.DS_Store
+Thumbs.db
+*.log
+test-server*.log
+.vscode/
+.idea/
+
+# Secrets, keys & signing material (NEVER commit!)
+.env
+.env.*
+*.p12
+*.cer
+*.p7b
+*.jks
+*.keystore
+*.pem
+*.key
+harmony-app/.sign/
+android-app/local.properties
+**/keystore.properties
+
+# Node / pc-server
+pc-server/node_modules/
+pc-server/.data/
+pc-server/data/
+*.db
+*.sqlite
+*.sqlite3
+
+# HarmonyOS build artifacts
+harmony-app/.hvigor/
+harmony-app/.idea/
+harmony-app/oh_modules/
+harmony-app/build/
+harmony-app/entry/build/
+harmony-app/entry/oh_modules/
+harmony-app/entry/.cxx/
+harmony-app/entry/.preview/
+
+# Android build artifacts
+android-app/.gradle/
+android-app/.idea/
+android-app/build/
+android-app/app/build/
+android-app/captures/
+
+# Large binaries & compiled packages (distributed via GitHub Releases)
+tools/cloudflared
+tools/cloudflared.exe
+dist/*.hap
+dist/*.apk
+dist/*.aab

@@ -1,0 +1,27 @@
+{
+  "name": "Looma",
+  "short_name": "Looma",
+  "description": "极简本地优先的 Codex · Antigravity · DeepSeek 手机远程任务伴侣",
+  "start_url": "/m",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#FAF7F2",
+  "theme_color": "#FAF7F2",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}

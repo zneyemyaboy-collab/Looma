@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "Looma 鸿蒙远程智能体客户端"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "远程控制 PC 端 Codex 与 Antigravity 任务"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "Looma"
+    }
+  ]
+}
