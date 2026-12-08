@@ -164,6 +164,30 @@ function turnPrimaryReply(turn) {
   return "";
 }
 
+function normalizeCompareText(value) {
+  return String(value || "").trim().replace(/\s+/g, " ");
+}
+
+function turnHasMatchingAgentMessage(turn, replyText) {
+  const normTarget = normalizeCompareText(replyText);
+  if (!normTarget) return false;
+  const items = Array.isArray(turn?.items) ? turn.items : [];
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i];
+    if (it?.type !== "agentMessage") continue;
+    const normPersisted = normalizeCompareText(it.text);
+    if (!normPersisted) continue;
+    if (
+      normPersisted === normTarget
+      || (normTarget.length >= 10 && normPersisted.includes(normTarget))
+      || (normPersisted.length >= 10 && normTarget.endsWith(normPersisted) && normPersisted.length >= normTarget.length * 0.9)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 将内存运行中 turn 合并进已落盘的历史 turns，避免同一条用户输入渲染出双气泡。
  */
@@ -191,13 +215,36 @@ export function mergeActiveTurnIntoHistory(turns = [], active = null, { liveItem
     && activeReply === prevCompletedReply,
   );
 
-  if (lastTurn && activeUserText && lastUserText === activeUserText && !lastTurnHasCompletedReply) {
+  const sameUserText = Boolean(
+    activeUserText
+    && lastUserText
+    && (
+      lastUserText === activeUserText
+      || (activeUserText.length >= 6 && (lastUserText.includes(activeUserText) || activeUserText.includes(lastUserText)))
+    ),
+  );
+  const activeStartedAt = Number(active.startedAt) || 0;
+  const lastStartedAt = Number(lastTurn?.startedAt) || 0;
+  const lastStartedAtMatchesOrFollowsActive = Boolean(
+    activeStartedAt > 0
+    && lastStartedAt > 0
+    && lastStartedAt >= activeStartedAt - 5,
+  );
+  const lastTurnIsSameInProgress = Boolean(
+    lastTurn?.status === "inProgress"
+    && !(activeStartedAt > 0 && lastStartedAt > 0 && activeStartedAt - lastStartedAt > 15),
+  );
+  const sameTurnAsLast = Boolean(
+    lastTurn
+    && (
+      (sameUserText && (lastStartedAtMatchesOrFollowsActive || lastTurnIsSameInProgress || !lastTurnHasCompletedReply))
+      || (!activeUserText && lastStartedAtMatchesOrFollowsActive && lastTurnIsSameInProgress)
+    ),
+  );
+
+  if (sameTurnAsLast) {
     const nextItems = Array.isArray(lastTurn.items) ? [...lastTurn.items] : [];
-    const hasSameLiveReply = activeReply && nextItems.some(
-      (it) => it?.type === "agentMessage"
-        && it.phase !== "commentary"
-        && String(it.text || "").trim() === activeReply,
-    );
+    const hasSameLiveReply = activeReply && turnHasMatchingAgentMessage(lastTurn, activeReply);
     if (activeReply && !hasSameLiveReply && !isStaleEchoOfPrevTurn) {
       nextItems.push({
         type: "agentMessage",
@@ -217,9 +264,9 @@ export function mergeActiveTurnIntoHistory(turns = [], active = null, { liveItem
 
   // Never append a stale completed/earlier active turn below a newer turn in history.
   const lastTurnHasNewerTimestamp = Boolean(
-    Number(active.startedAt) > 0
-    && Number(lastTurn?.startedAt) > 0
-    && Number(active.startedAt) + 2 < Number(lastTurn.startedAt),
+    activeStartedAt > 0
+    && lastStartedAt > 0
+    && activeStartedAt + 2 < lastStartedAt,
   );
   const earlierTurnMatchesPrompt = Boolean(
     activeUserText
@@ -235,11 +282,9 @@ export function mergeActiveTurnIntoHistory(turns = [], active = null, { liveItem
     return list;
   }
 
-  const lastTurnReply = lastTurn ? turnPrimaryReply(lastTurn) : "";
   const isEchoOfLastCompletedTurn = Boolean(
-    activeReply.length >= 20
-    && lastTurnReply
-    && activeReply === lastTurnReply,
+    activeReply.length >= 16
+    && turnHasMatchingAgentMessage(lastTurn, activeReply),
   );
 
   const liveItems = [];

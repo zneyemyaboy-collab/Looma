@@ -2418,12 +2418,119 @@ function fetchThreadCompact(threadId) {
   return p;
 }
 
+function extractTurnNormalizedUserText(turn, threadId) {
+  const items = Array.isArray(turn?.items) ? turn.items : [];
+  const texts = [];
+  for (const it of items) {
+    if (it?.type !== "userMessage") continue;
+    const { text } = extractUserMessageParts(it, threadId);
+    if (text) texts.push(text);
+  }
+  return normalizeMsgText(texts.join("\n"));
+}
+
+function isTextAlreadyPersistedInTurns(turns, rawText) {
+  const textTrim = String(rawText || "").trim();
+  if (!textTrim || !Array.isArray(turns) || !turns.length) return false;
+  const normStream = textTrim.replace(/\s+/g, " ");
+  const startIdx = Math.max(0, turns.length - 2);
+  for (let ti = turns.length - 1; ti >= startIdx; ti -= 1) {
+    const items = Array.isArray(turns[ti]?.items) ? turns[ti].items : [];
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const it = items[i];
+      if (it?.type !== "agentMessage") continue;
+      const persisted = String(it.text || "").trim();
+      if (!persisted) continue;
+      const normPersisted = persisted.replace(/\s+/g, " ");
+      if (
+        normPersisted === normStream
+        || (normStream.length >= 10 && normPersisted.includes(normStream))
+        || (normPersisted.length >= 10 && normStream.endsWith(normPersisted) && normPersisted.length >= normStream.length * 0.9)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isThoughtAlreadyPersistedInTurns(turns, rawThought) {
+  const thoughtTrim = String(rawThought || "").trim();
+  if (!thoughtTrim || !Array.isArray(turns) || !turns.length) return false;
+  const normThought = thoughtTrim.replace(/\s+/g, " ");
+  const startIdx = Math.max(0, turns.length - 2);
+  for (let ti = turns.length - 1; ti >= startIdx; ti -= 1) {
+    const items = Array.isArray(turns[ti]?.items) ? turns[ti].items : [];
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      const it = items[i];
+      if (it?.type !== "reasoning") continue;
+      const persisted = Array.isArray(it.summary)
+        ? it.summary.join("\n").trim()
+        : String(it.summary || it.content || it.text || "").trim();
+      if (!persisted) continue;
+      const normPersisted = persisted.replace(/\s+/g, " ");
+      if (
+        normPersisted === normThought
+        || (normThought.length >= 12 && normPersisted.includes(normThought))
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * 防御性兜底：若后端把运行中的合成 turn（如 agy-turn-*）重复追加在已落盘的同一次请求 turn 之后，
+ * 合并非重复回复并去掉重复用户气泡，避免同一句话在对话中出现两遍。
+ */
+function dedupeSyntheticTrailingTurns(turns, threadId) {
+  if (!Array.isArray(turns) || turns.length < 2) return Array.isArray(turns) ? turns : [];
+  const last = turns[turns.length - 1];
+  const prev = turns[turns.length - 2];
+  const lastId = String(last?.id || "");
+  const isSyntheticActive = /^(?:agy|claude|grok)-turn-\d+/.test(lastId);
+  if (!isSyntheticActive || !prev) return turns;
+
+  const lastUser = extractTurnNormalizedUserText(last, threadId);
+  const prevUser = extractTurnNormalizedUserText(prev, threadId);
+  const samePrompt = Boolean(
+    lastUser
+    && prevUser
+    && (lastUser === prevUser || (lastUser.length >= 6 && (prevUser.includes(lastUser) || lastUser.includes(prevUser)))),
+  );
+  if (!samePrompt) return turns;
+
+  const lastStarted = Number(last?.startedAt) || 0;
+  const prevStarted = Number(prev?.startedAt) || 0;
+  const timeMatches = Boolean(lastStarted > 0 && prevStarted > 0 && prevStarted >= lastStarted - 5);
+  const prevInProgress = prev?.status === "inProgress" && !(lastStarted > 0 && prevStarted > 0 && lastStarted - prevStarted > 15);
+  if (!timeMatches && !prevInProgress) return turns;
+
+  const mergedItems = Array.isArray(prev.items) ? [...prev.items] : [];
+  const lastItems = Array.isArray(last.items) ? last.items : [];
+  for (const it of lastItems) {
+    if (it?.type === "agentMessage" && String(it.text || "").trim()) {
+      if (!isTextAlreadyPersistedInTurns([{ items: mergedItems }], it.text)) {
+        mergedItems.push(it);
+      }
+    }
+  }
+  const next = turns.slice(0, -1);
+  next[next.length - 1] = {
+    ...prev,
+    status: last.status === "inProgress" ? "inProgress" : prev.status,
+    items: mergedItems,
+  };
+  return next;
+}
+
 function renderChatStream({ forceDom = false } = {}) {
   const stream = $("chatStream");
   const t = state.activeThread;
   if (!stream || !t) return;
 
-  const turns = Array.isArray(t.turns) ? t.turns : [];
+  const turns = dedupeSyntheticTrailingTurns(Array.isArray(t.turns) ? t.turns : [], t.id);
   const pendingList = reconcilePendingUserMessages(t, turns);
 
   if (!turns.length && !pendingList.length) {
@@ -2543,44 +2650,9 @@ function renderLiveTurn() {
   const textTrim = state.streamingText.trim();
 
   // 若最新 turn 已把同一段思考内容或过渡回复落盘到 #chatStream，避免在 #liveTurnBox 再重复渲染一遍
-  const turns = Array.isArray(t.turns) ? t.turns : [];
-  const lastTurn = turns.length ? turns[turns.length - 1] : null;
-  const lastItems = Array.isArray(lastTurn?.items) ? lastTurn.items : [];
-
-  let thoughtAlreadyPersisted = false;
-  if (thoughtTrim) {
-    for (let i = lastItems.length - 1; i >= 0; i -= 1) {
-      const it = lastItems[i];
-      if (it?.type === "reasoning") {
-        const persisted = Array.isArray(it.summary)
-          ? it.summary.join("\n").trim()
-          : String(it.summary || it.content || it.text || "").trim();
-        if (persisted && persisted === thoughtTrim) thoughtAlreadyPersisted = true;
-        break;
-      }
-    }
-  }
-
-  let textAlreadyPersisted = false;
-  if (textTrim) {
-    const normStream = textTrim.replace(/\s+/g, " ");
-    for (let i = lastItems.length - 1; i >= 0; i -= 1) {
-      const it = lastItems[i];
-      if (it?.type === "agentMessage") {
-        const persisted = String(it.text || "").trim();
-        if (!persisted) continue;
-        const normPersisted = persisted.replace(/\s+/g, " ");
-        if (
-          normPersisted === normStream
-          || (normStream.length >= 10 && normPersisted.endsWith(normStream))
-          || (normPersisted.length >= 10 && normStream.endsWith(normPersisted) && normPersisted.length >= normStream.length * 0.9)
-        ) {
-          textAlreadyPersisted = true;
-          break;
-        }
-      }
-    }
-  }
+  const turns = dedupeSyntheticTrailingTurns(Array.isArray(t.turns) ? t.turns : [], t.id);
+  const thoughtAlreadyPersisted = isThoughtAlreadyPersistedInTurns(turns, thoughtTrim);
+  const textAlreadyPersisted = isTextAlreadyPersistedInTurns(turns, textTrim);
 
   const showThought = Boolean(thoughtTrim && !thoughtAlreadyPersisted);
   const showText = Boolean(textTrim && !textAlreadyPersisted);
@@ -3889,18 +3961,29 @@ function startLiveActivityPolling() {
               const srvText = typeof act.streaming?.text === "string" ? act.streaming.text : "";
               const srvThought = typeof act.streaming?.thought === "string" ? act.streaming.thought : "";
               let streamUpdated = false;
-              if (srvText && srvText.length > state.streamingText.length) {
-                state.streamingText = srvText;
+              const effectiveTurns = dedupeSyntheticTrailingTurns(state.activeThread?.turns || [], targetId);
+              if (srvText) {
+                if (srvText !== state.streamingText && (srvText.length > state.streamingText.length || !state.streamingText.startsWith(srvText))) {
+                  state.streamingText = srvText;
+                  streamUpdated = true;
+                }
+              } else if (state.streamingText && act.streaming && isTextAlreadyPersistedInTurns(effectiveTurns, state.streamingText)) {
+                state.streamingText = "";
                 streamUpdated = true;
               }
-              if (srvThought && srvThought.length > state.streamingThought.length) {
-                state.streamingThought = srvThought;
+              if (srvThought) {
+                if (srvThought !== state.streamingThought && (srvThought.length > state.streamingThought.length || !state.streamingThought.startsWith(srvThought))) {
+                  state.streamingThought = srvThought;
+                  streamUpdated = true;
+                }
+              } else if (state.streamingThought && act.streaming && isThoughtAlreadyPersistedInTurns(effectiveTurns, state.streamingThought)) {
+                state.streamingThought = "";
                 streamUpdated = true;
               }
               if (act.streaming?.turnId && act.streaming.turnId !== state.streamingTurnId) {
                 state.streamingTurnId = act.streaming.turnId;
-                if (srvText) state.streamingText = srvText;
-                if (srvThought) state.streamingThought = srvThought;
+                state.streamingText = srvText;
+                state.streamingThought = srvThought;
                 streamUpdated = true;
               }
               if (act.plan) {
@@ -4185,8 +4268,12 @@ function connectSse() {
       const rawLabel = evt.update?.title || evt.toolUse?.name || "执行工具中…";
       state.livePhaseByThread.set(tid, formatLivePhaseLabel(rawLabel, evt.provider));
       if (isActive) {
+        if (evt.type === "tool_use" || evt.update?.sessionUpdate === "tool_call") {
+          state.streamingText = "";
+          state.streamingThought = "";
+        }
         renderLiveTurn();
-        scheduleActiveThreadReload(500, { force: false });
+        scheduleActiveThreadReload(260, { force: false });
       }
       renderThreadList();
     } else if (evt.type === "tool_result") {
