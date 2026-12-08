@@ -2088,3 +2088,102 @@ test("readCompressedThreadPreview and loadCodexThreadHistory recover turns from 
   });
   assert.deepEqual(recoveredOnError.thread.turns.map((turn) => turn.id), ["turn-zst-4", "turn-zst-5"]);
 });
+
+test("Codex normalizer and large rollout preview strip <oai-mem-citation> and deduplicate matching replies", async () => {
+  const {
+    normalizeCodexAgentMessageItem,
+    stripCodexAgentInternalTags,
+  } = await import("../src/codex-input-clean.mjs");
+
+  const withCitation = "已完成 V8 试验台。\n\n<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1208-1208|note=[沿用离线验收]\n</citation_entries>\n<rollout_ids>\n01a20bd5-d85f-7270-9edf-7a07a72b0cbb\n</rollout_ids>\n</oai-mem-citation>";
+  assert.equal(stripCodexAgentInternalTags(withCitation), "已完成 V8 试验台。");
+
+  const streamingIncomplete = "已完成 V8 试验台。\n\n<oai-mem-citation>\n<citation_entries>\nMEMORY.md:1208";
+  assert.equal(stripCodexAgentInternalTags(streamingIncomplete, { allowIncomplete: true }), "已完成 V8 试验台。");
+  assert.equal(stripCodexAgentInternalTags("已完成 V8 试验台。\n\n<oai-mem", { allowIncomplete: true }), "已完成 V8 试验台。");
+
+  const withCodeExample = "示例标签如下：\n```xml\n<oai-mem-citation><rollout_ids>demo</rollout_ids></oai-mem-citation>\n```\n\n<oai-mem-citation>\n<rollout_ids>real</rollout_ids>\n</oai-mem-citation>";
+  assert.equal(
+    stripCodexAgentInternalTags(withCodeExample),
+    "示例标签如下：\n```xml\n<oai-mem-citation><rollout_ids>demo</rollout_ids></oai-mem-citation>\n```",
+  );
+
+  const normalizedAgent = normalizeCodexAgentMessageItem({
+    type: "agentMessage",
+    id: "a-cit-1",
+    text: withCitation,
+    phase: "final_answer",
+  });
+  assert.equal(normalizedAgent.text, "已完成 V8 试验台。");
+
+  // Verify rollout with item_completed (clean + memory_citation) followed by response_item (raw + <oai-mem-citation>)
+  // collapses into ONE clean agentMessage with memoryCitation preserved.
+  const tmpDir = await mkdtemp(resolve(os.tmpdir(), "looma-codex-cit-"));
+  try {
+    const rolloutPath = resolve(tmpDir, "rollout-cit.jsonl");
+    const lines = [
+      JSON.stringify({ timestamp: "2026-12-08T19:05:40.000Z", type: "event_msg", payload: { type: "task_started", turn_id: "turn-cit-1" } }),
+      JSON.stringify({ timestamp: "2026-12-08T19:05:41.000Z", type: "event_msg", payload: { type: "user_message", message: "做个 V8 发动机" } }),
+      JSON.stringify({
+        timestamp: "2026-12-08T19:05:45.527Z",
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          item: {
+            type: "AgentMessage",
+            id: "msg-1",
+            phase: "final_answer",
+            content: [{ type: "Text", text: "已完成 V8 试验台。\n\n" }],
+            memory_citation: { rollout_ids: ["01a20bd5-d85f-7270-9edf-7a07a72b0cbb"] },
+          },
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-08T19:05:45.575Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          phase: "final_answer",
+          content: [{ type: "output_text", text: withCitation }],
+        },
+      }),
+      JSON.stringify({ timestamp: "2026-12-08T19:05:46.000Z", type: "event_msg", payload: { type: "task_complete", turn_id: "turn-cit-1" } }),
+    ];
+    await writeFile(rolloutPath, `${lines.join("\n")}\n`, "utf8");
+    const preview = await readLargeThreadPreview(rolloutPath, { limit: 10 });
+    assert.equal(preview.turns.length, 1);
+    const agentItems = preview.turns[0].items.filter((it) => it.type === "agentMessage");
+    assert.equal(agentItems.length, 1);
+    assert.equal(agentItems[0].text, "已完成 V8 试验台。");
+    assert.deepEqual(agentItems[0].memoryCitation, { rollout_ids: ["01a20bd5-d85f-7270-9edf-7a07a72b0cbb"] });
+
+    // Also verify RPC thread/read path strips tags and deduplicates adjacent identical agentMessages.
+    const dupRpcClient = {
+      async request() {
+        return {
+          thread: {
+            id: "t-cit-rpc",
+            turns: [
+              {
+                id: "rpc-turn-cit",
+                status: "completed",
+                items: [
+                  { type: "userMessage", id: "u1", content: [{ type: "text", text: "做个 V8 发动机" }] },
+                  { type: "agentMessage", id: "a1", phase: "final_answer", text: "已完成 V8 试验台。" },
+                  { type: "agentMessage", id: "a2", phase: "final_answer", text: withCitation },
+                ],
+              },
+            ],
+          },
+        };
+      },
+    };
+    const rpcRes = await loadCodexThreadHistory({ client: dupRpcClient, rawId: "t-cit-rpc", limit: 5 });
+    const rpcAgents = rpcRes.thread.turns[0].items.filter((it) => it.type === "agentMessage");
+    assert.equal(rpcAgents.length, 1);
+    assert.equal(rpcAgents[0].text, "已完成 V8 试验台。");
+  } finally {
+    await rm(tmpDir, { recursive: true, force: true });
+  }
+});

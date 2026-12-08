@@ -940,6 +940,9 @@ const CLIENT_APPS_CTX_RE = /<codex_apps_[^>]*>[\s\S]*?<\/codex_apps_[^>]*>/gi;
 const CLIENT_HEARTBEAT_START_RE = /^\s*(?:```(?:xml)?\s*\n)?<heartbeat\b/i;
 const CLIENT_HEARTBEAT_BLOCK_RE = /(?:```(?:xml)?\s*\n)?<heartbeat\b[^>]*>([\s\S]*?)<\/heartbeat>(?:\s*```)?/i;
 const CLIENT_HEARTBEAT_INCOMPLETE_RE = /(?:```(?:xml)?\s*\n)?<heartbeat\b[^>]*>([\s\S]*)$/i;
+const CLIENT_AGENT_INTERNAL_BLOCK_RE = /<(oai-mem-[a-z0-9_-]+|memory_citation|citation_entries|rollout_ids)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const CLIENT_AGENT_INTERNAL_INCOMPLETE_RE = /<(?:oai-mem-[a-z0-9_-]+|memory_citation|citation_entries|rollout_ids)\b[\s\S]*$/i;
+const CLIENT_AGENT_INTERNAL_PARTIAL_OPEN_RE = /<(?:oai-mem(?:-[a-z0-9_-]*)?|memory_citation(?:[a-z0-9_-]*)?|citation_entries|rollout_ids)$/i;
 const CLIENT_HTML_SPACE_RE = /(?:&#x0*20;|&#0*32;|&nbsp;)/gi;
 const CLIENT_RASTER_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
 const CLIENT_CLAUDE_SYS_PREFIX_RE = /\[SYSTEM NOTIFICATION - NOT USER INPUT\](?:[^\n]*\n?){0,6}?(?=\s*<task-notification\b|\s*$)/gi;
@@ -1111,8 +1114,36 @@ function parseClientHeartbeatAgentReply(rawText = "", { allowIncomplete = false 
   };
 }
 
+function stripClientAgentInternalTags(rawText = "", { allowIncomplete = false } = {}) {
+  const normalized = String(rawText || "").replace(/\r\n?/g, "\n");
+  if (!normalized || !normalized.includes("<")) return normalized;
+  const segments = normalized.split(/(```[\s\S]*?```)/g);
+  const lastIdx = segments.length - 1;
+  let changed = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    if (i % 2 === 1) continue;
+    const orig = segments[i];
+    let next = orig.replace(CLIENT_AGENT_INTERNAL_BLOCK_RE, "\n");
+    if (allowIncomplete && i === lastIdx) {
+      const fenceTicks = next.match(/```/g);
+      const insideUnclosedFence = Boolean(fenceTicks && fenceTicks.length % 2 === 1);
+      if (!insideUnclosedFence) {
+        next = next
+          .replace(CLIENT_AGENT_INTERNAL_INCOMPLETE_RE, "\n")
+          .replace(CLIENT_AGENT_INTERNAL_PARTIAL_OPEN_RE, "");
+      }
+    }
+    if (next !== orig) {
+      segments[i] = next;
+      changed = true;
+    }
+  }
+  if (!changed) return normalized;
+  return segments.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function cleanStreamingAgentText(rawText = "") {
-  const text = String(rawText || "");
+  const text = stripClientAgentInternalTags(String(rawText || ""), { allowIncomplete: true });
   if (!CLIENT_HEARTBEAT_START_RE.test(text)) return text;
   const parsed = parseClientHeartbeatAgentReply(text, { allowIncomplete: true });
   if (!parsed) return text;
@@ -2413,7 +2444,7 @@ function extractCodexAsyncQuestionList(item) {
 }
 
 function renderAgentMessageItem(item, agentLabel, { forcePrimary = false, threadId = "", modelBadge = null, deferImages = false, forkTurnIndex = -1, forkTurnId = "", timestamp = null } = {}) {
-  const rawText = String(item.text || "");
+  const rawText = stripClientAgentInternalTags(String(item.text || ""), { allowIncomplete: false });
   const parsedHb = item.heartbeat || parseClientHeartbeatAgentReply(rawText, { allowIncomplete: false });
   const text = item.heartbeat
     ? rawText
@@ -3230,8 +3261,24 @@ export function isStreamingTextAlreadyPersisted(turns = [], streamingText = "") 
 
 function classifyTurnItems(turn, { hideSyntheticLiveReply = false } = {}) {
   const normalizedTurn = normalizeTurnForRender(turn);
-  const cleanItems = (Array.isArray(normalizedTurn?.items) ? normalizedTurn.items : [])
+  const filteredItems = (Array.isArray(normalizedTurn?.items) ? normalizedTurn.items : [])
     .filter((item) => !isRawToolEchoItem(item) && !(hideSyntheticLiveReply && isSyntheticLiveReplyItem(item)));
+  const cleanItems = [];
+  for (const item of filteredItems) {
+    if (item?.type === "agentMessage") {
+      const prev = cleanItems[cleanItems.length - 1];
+      const currText = stripClientAgentInternalTags(item.text || "", { allowIncomplete: false }).trim();
+      const prevText = prev?.type === "agentMessage"
+        ? stripClientAgentInternalTags(prev.text || "", { allowIncomplete: false }).trim()
+        : "";
+      const prevHasQ = Array.isArray(prev?.questions) && prev.questions.length > 0;
+      const currHasQ = Array.isArray(item.questions) && item.questions.length > 0;
+      if (prev?.type === "agentMessage" && currText && currText === prevText && !prevHasQ && !currHasQ) {
+        continue;
+      }
+    }
+    cleanItems.push(item);
+  }
   const primaryAgentIndexes = new Set();
   for (let i = 0; i < cleanItems.length; i += 1) {
     const item = cleanItems[i];

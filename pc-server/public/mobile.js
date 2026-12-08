@@ -1308,8 +1308,40 @@ function renderInlineMarkdown(text) {
   return out.trim();
 }
 
+const AGENT_INTERNAL_BLOCK_RE = /<(oai-mem-[a-z0-9_-]+|memory_citation|citation_entries|rollout_ids)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const AGENT_INTERNAL_INCOMPLETE_RE = /<(?:oai-mem-[a-z0-9_-]+|memory_citation|citation_entries|rollout_ids)\b[\s\S]*$/i;
+const AGENT_INTERNAL_PARTIAL_OPEN_RE = /<(?:oai-mem(?:-[a-z0-9_-]*)?|memory_citation(?:[a-z0-9_-]*)?|citation_entries|rollout_ids)$/i;
+
+function stripAgentInternalMarkup(raw, { allowIncomplete = false } = {}) {
+  const normalized = String(raw || "").replace(/\r\n?/g, "\n");
+  if (!normalized || !normalized.includes("<")) return normalized;
+  const segments = normalized.split(/(```[\s\S]*?```)/g);
+  const lastIdx = segments.length - 1;
+  let changed = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    if (i % 2 === 1) continue;
+    const orig = segments[i];
+    let next = orig.replace(AGENT_INTERNAL_BLOCK_RE, "\n");
+    if (allowIncomplete && i === lastIdx) {
+      const fenceTicks = next.match(/```/g);
+      const insideUnclosedFence = Boolean(fenceTicks && fenceTicks.length % 2 === 1);
+      if (!insideUnclosedFence) {
+        next = next
+          .replace(AGENT_INTERNAL_INCOMPLETE_RE, "\n")
+          .replace(AGENT_INTERNAL_PARTIAL_OPEN_RE, "");
+      }
+    }
+    if (next !== orig) {
+      segments[i] = next;
+      changed = true;
+    }
+  }
+  if (!changed) return normalized;
+  return segments.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function renderMarkdown(raw) {
-  const src = String(raw || "").replace(/\r\n/g, "\n").trim();
+  const src = stripAgentInternalMarkup(raw, { allowIncomplete: false }).replace(/\r\n/g, "\n").trim();
   if (!src) return "";
   const fenceRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
   const blocks = [];
@@ -2430,7 +2462,7 @@ function extractTurnNormalizedUserText(turn, threadId) {
 }
 
 function isTextAlreadyPersistedInTurns(turns, rawText) {
-  const textTrim = String(rawText || "").trim();
+  const textTrim = stripAgentInternalMarkup(rawText || "", { allowIncomplete: true }).trim();
   if (!textTrim || !Array.isArray(turns) || !turns.length) return false;
   const normStream = textTrim.replace(/\s+/g, " ");
   const startIdx = Math.max(0, turns.length - 2);
@@ -2439,7 +2471,7 @@ function isTextAlreadyPersistedInTurns(turns, rawText) {
     for (let i = items.length - 1; i >= 0; i -= 1) {
       const it = items[i];
       if (it?.type !== "agentMessage") continue;
-      const persisted = String(it.text || "").trim();
+      const persisted = stripAgentInternalMarkup(it.text || "", { allowIncomplete: false }).trim();
       if (!persisted) continue;
       const normPersisted = persisted.replace(/\s+/g, " ");
       if (
@@ -2550,6 +2582,7 @@ function renderChatStream({ forceDom = false } = {}) {
   for (const turn of turns) {
     const items = Array.isArray(turn.items) ? turn.items : [];
     let pendingTraces = [];
+    let lastAgentNorm = "";
 
     const flushTraces = () => {
       if (!pendingTraces.length) return;
@@ -2562,11 +2595,13 @@ function renderChatStream({ forceDom = false } = {}) {
         parts.push(`<div class="cc-step-list is-flat">${activeSteps.map((tr) => renderClaudeStepRowHtml(tr, { inTimeline: false })).join("")}</div>`);
       }
       pendingTraces = [];
+      lastAgentNorm = "";
     };
 
     for (const item of items) {
       if (item.type === "userMessage") {
         flushTraces();
+        lastAgentNorm = "";
         const { text: uText, media: uMedia } = extractUserMessageParts(item, t.id);
         if (uText || uMedia.length) {
           const isPlaceholderOnly = uMedia.length > 0 && /^(?:请查看我上传的图片。|请查看我上传的附件。)$/.test(uText.trim());
@@ -2579,19 +2614,27 @@ function renderChatStream({ forceDom = false } = {}) {
         continue;
       }
       if (item.type === "agentMessage") {
-        const aText = String(item.text || "").trim();
+        const aText = stripAgentInternalMarkup(item.text || "", { allowIncomplete: false }).trim();
         if (aText) {
+          const aNorm = normalizeMsgText(aText);
+          if (!pendingTraces.length && aNorm && aNorm === lastAgentNorm) {
+            continue;
+          }
           const renderedMd = renderMarkdown(aText);
           const mediaItems = extractMediaFromText(aText, t.id);
           if (renderedMd || mediaItems.length) {
             flushTraces();
+            lastAgentNorm = aNorm;
             parts.push(`<div class="msg-agent">${renderedMd}${renderMediaCardsHtml(mediaItems)}</div>`);
           }
         }
         continue;
       }
       const trace = buildTraceItem(item);
-      if (trace) pendingTraces.push(trace);
+      if (trace) {
+        pendingTraces.push(trace);
+        lastAgentNorm = "";
+      }
     }
     flushTraces();
 
@@ -2647,7 +2690,7 @@ function renderLiveTurn() {
   const rawPhase = state.livePhaseByThread.get(t.id) || (running ? `${providerName(t.provider)} 正在处理…` : "");
   const phase = formatLivePhaseLabel(rawPhase, t.provider);
   const thoughtTrim = state.streamingThought.trim();
-  const textTrim = state.streamingText.trim();
+  const textTrim = stripAgentInternalMarkup(state.streamingText, { allowIncomplete: true }).trim();
 
   // 若最新 turn 已把同一段思考内容或过渡回复落盘到 #chatStream，避免在 #liveTurnBox 再重复渲染一遍
   const turns = dedupeSyntheticTrailingTurns(Array.isArray(t.turns) ? t.turns : [], t.id);
@@ -2703,7 +2746,7 @@ function renderLiveTurn() {
   }
 
   const nextTextHtml = showText
-    ? `<div class="msg-agent">${renderMarkdown(state.streamingText)}${renderMediaCardsHtml(extractMediaFromText(state.streamingText, t.id))}</div>`
+    ? `<div class="msg-agent">${renderMarkdown(textTrim)}${renderMediaCardsHtml(extractMediaFromText(textTrim, t.id))}</div>`
     : "";
   if (nextTextHtml !== state.lastLiveBodyHtml) {
     textSlot.innerHTML = nextTextHtml;

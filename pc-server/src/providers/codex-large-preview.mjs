@@ -420,11 +420,17 @@ function createPreviewTurnBuilder({ automationNames = null } = {}) {
                 const preservedQuestions = Array.isArray(item.questions) && item.questions.length
                   ? item.questions
                   : (Array.isArray(prevItem.questions) && prevItem.questions.length ? prevItem.questions : null);
-                if (preservedDelivery !== (item.delivery || null) || preservedQuestions !== (item.questions || null)) {
+                const preservedMemoryCitation = item.memoryCitation || prevItem.memoryCitation || null;
+                if (
+                  preservedDelivery !== (item.delivery || null)
+                  || preservedQuestions !== (item.questions || null)
+                  || preservedMemoryCitation !== (item.memoryCitation || null)
+                ) {
                   mergedItem = {
                     ...item,
                     ...(preservedDelivery ? { delivery: preservedDelivery } : {}),
                     ...(preservedQuestions ? { questions: preservedQuestions } : {}),
+                    ...(preservedMemoryCitation ? { memoryCitation: preservedMemoryCitation } : {}),
                   };
                 }
               }

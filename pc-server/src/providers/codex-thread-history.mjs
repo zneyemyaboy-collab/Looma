@@ -166,29 +166,49 @@ function normalizeCodexTurns(turns = [], automationNames = null) {
     if (!turn || !Array.isArray(turn.items)) {
       return turn ? { ...turn, _sourceIndex: idx } : turn;
     }
+    const normalizedItems = [];
+    for (const rawItem of turn.items) {
+      let item = rawItem;
+      if (item?.type === "userMessage") {
+        item = normalizeCodexUserMessageItem(item, { automationNames });
+      } else if (item?.type === "agentMessage") {
+        item = normalizeCodexAgentMessageItem(item, { automationNames });
+        const prev = normalizedItems[normalizedItems.length - 1];
+        const currText = String(item?.text || "").trim();
+        const prevText = prev?.type === "agentMessage" ? String(prev.text || "").trim() : "";
+        if (prev?.type === "agentMessage" && currText && currText === prevText) {
+          const prevHasQ = Array.isArray(prev.questions) && prev.questions.length > 0;
+          const currHasQ = Array.isArray(item.questions) && item.questions.length > 0;
+          if (!prevHasQ || !currHasQ || JSON.stringify(prev.questions) === JSON.stringify(item.questions)) {
+            normalizedItems[normalizedItems.length - 1] = {
+              ...prev,
+              ...item,
+              phase: item.phase || prev.phase || null,
+              ...(item.delivery || prev.delivery ? { delivery: item.delivery || prev.delivery } : {}),
+              ...(currHasQ ? { questions: item.questions } : (prevHasQ ? { questions: prev.questions } : {})),
+              ...(item.memoryCitation || prev.memoryCitation ? { memoryCitation: item.memoryCitation || prev.memoryCitation } : {}),
+              ...(item.heartbeat || prev.heartbeat ? { heartbeat: item.heartbeat || prev.heartbeat } : {}),
+            };
+            continue;
+          }
+        }
+      } else if (item?.type === "Extension" || item?.type === "extension") {
+        const rawDuration = Number(item.durationMs ?? item.duration_ms);
+        const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+        item = {
+          type: "mcpToolCall",
+          id: item.id || "",
+          status: item.status || "completed",
+          tool: item.kind || item.tool || "extension",
+          ...(durationMs ? { durationMs, arguments: { duration_ms: durationMs } } : {}),
+        };
+      }
+      normalizedItems.push(item);
+    }
     return {
       ...turn,
       _sourceIndex: idx,
-      items: turn.items.map((item) => {
-        if (item?.type === "userMessage") {
-          return normalizeCodexUserMessageItem(item, { automationNames });
-        }
-        if (item?.type === "agentMessage") {
-          return normalizeCodexAgentMessageItem(item, { automationNames });
-        }
-        if (item?.type === "Extension" || item?.type === "extension") {
-          const rawDuration = Number(item.durationMs ?? item.duration_ms);
-          const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
-          return {
-            type: "mcpToolCall",
-            id: item.id || "",
-            status: item.status || "completed",
-            tool: item.kind || item.tool || "extension",
-            ...(durationMs ? { durationMs, arguments: { duration_ms: durationMs } } : {}),
-          };
-        }
-        return item;
-      }),
+      items: normalizedItems,
     };
   });
 }

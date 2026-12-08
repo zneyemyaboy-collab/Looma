@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { resolve } from "node:path";
 import { codexExecutionPolicy, isBypassPermissionMode } from "../permissions.mjs";
+import { stripCodexAgentInternalTags } from "../codex-input-clean.mjs";
 import { killProcessTreeCrossPlatform, prepareCrossPlatformSpawn } from "../platform.mjs";
 import {
   appServerEnvironment,
@@ -276,11 +277,14 @@ export class CodexExecRunner {
       }
 
       if (itemType === "agent_message" || itemType === "agentMessage") {
-        const fullText = extractItemText(item);
+        const rawFullText = extractItemText(item);
+        const fullText = stripCodexAgentInternalTags(rawFullText, { allowIncomplete: !completed });
         const prevText = sentAgentTextByItem.get(itemKey) || "";
         let delta = "";
         if (fullText.startsWith(prevText)) {
           delta = fullText.slice(prevText.length);
+        } else if (prevText.startsWith(fullText)) {
+          delta = "";
         } else if (fullText && fullText !== prevText) {
           delta = fullText;
         }

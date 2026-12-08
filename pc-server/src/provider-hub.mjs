@@ -54,6 +54,7 @@ import { SearchIndexService, splitSearchTerms } from "./search-index.mjs";
 import { createThreadMetaStore, normalizeProjectCwd, threadMetaPath } from "./thread-meta-store.mjs";
 import { cleanFollowUpNote } from "./thread-followup.mjs";
 import { DEFAULT_THREAD_TOOL_TEXT_CHARS, stripPromptNoise, truncateToolTextForRead } from "./thread-display.mjs";
+import { stripCodexAgentInternalTags } from "./codex-input-clean.mjs";
 import {
   isCanonicalDomainTitle,
   resolveEffectiveTitleMeta,
@@ -148,10 +149,14 @@ async function pruneUploadsDir(uploadsRoot, {
 }
 
 function extractLastAgentMessageFromCodexParams(params) {
-  if (typeof params?.turn?.lastAgentMessage === "string") return params.turn.lastAgentMessage;
+  if (typeof params?.turn?.lastAgentMessage === "string") {
+    return stripCodexAgentInternalTags(params.turn.lastAgentMessage, { allowIncomplete: false });
+  }
   const items = Array.isArray(params?.turn?.items) ? params.turn.items : [];
   for (let i = items.length - 1; i >= 0; i -= 1) {
-    if (items[i]?.type === "agentMessage" && items[i].text) return items[i].text;
+    if (items[i]?.type === "agentMessage" && items[i].text) {
+      return stripCodexAgentInternalTags(items[i].text, { allowIncomplete: false });
+    }
   }
   return "";
 }
@@ -1785,7 +1790,20 @@ export class ProviderHub {
           this.#telemetry?.recordStreamDelta("codex", threadId, delta);
         }
       } else if (threadId && method === "item/completed" && params?.item?.type === "agentMessage" && params.item.text) {
-        this.#lastAssistantText.set(threadId, params.item.text);
+        const cleanItemText = stripCodexAgentInternalTags(params.item.text, { allowIncomplete: false });
+        if (cleanItemText !== params.item.text) {
+          evt = {
+            ...evt,
+            params: {
+              ...params,
+              item: {
+                ...params.item,
+                text: cleanItemText,
+              },
+            },
+          };
+        }
+        this.#lastAssistantText.set(threadId, cleanItemText);
       } else if (threadId && method === "turn/goal/updated" && params?.goalState) {
         void this.#goalController.syncExternal(threadId, { ...params.goalState, backend: "native" });
         this.#broadcast("goal_state", { threadId, goalState: params.goalState });
@@ -1802,7 +1820,8 @@ export class ProviderHub {
           : (params?.turn?.status || "completed");
         this.#clearPendingRequestsForThread(threadId);
         const fatalError = recoverableErr ? null : rawError;
-        const lastMsg = extractLastAgentMessageFromCodexParams(params) || this.#lastAssistantText.get(threadId) || "";
+        const lastMsg = extractLastAgentMessageFromCodexParams(params)
+          || stripCodexAgentInternalTags(this.#lastAssistantText.get(threadId) || "", { allowIncomplete: false });
         if (evt.provider && evt.profileId) {
           if (turnStatus === "failed") {
             void this.#recordProfileFailure(evt.provider, evt.profileId, fatalError || "Codex 执行失败");

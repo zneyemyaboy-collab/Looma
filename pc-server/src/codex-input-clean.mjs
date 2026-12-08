@@ -19,6 +19,9 @@ const CODEX_APPS_CTX_RE = /<codex_apps_[^>]*>[\s\S]*?<\/codex_apps_[^>]*>/gi;
 const CODEX_HEARTBEAT_START_RE = /^\s*(?:```(?:xml)?\s*\n)?<heartbeat\b/i;
 const CODEX_HEARTBEAT_BLOCK_RE = /(?:```(?:xml)?\s*\n)?<heartbeat\b[^>]*>([\s\S]*?)<\/heartbeat>(?:\s*```)?/i;
 const CODEX_HEARTBEAT_INCOMPLETE_RE = /(?:```(?:xml)?\s*\n)?<heartbeat\b[^>]*>([\s\S]*)$/i;
+const CODEX_AGENT_INTERNAL_BLOCK_RE = /<(oai-mem-[a-z0-9_-]+|memory_citation|citation_entries|rollout_ids)\b[^>]*>[\s\S]*?<\/\1>/gi;
+const CODEX_AGENT_INTERNAL_INCOMPLETE_RE = /<(?:oai-mem-[a-z0-9_-]+|memory_citation|citation_entries|rollout_ids)\b[\s\S]*$/i;
+const CODEX_AGENT_INTERNAL_PARTIAL_OPEN_RE = /<(?:oai-mem(?:-[a-z0-9_-]*)?|memory_citation(?:[a-z0-9_-]*)?|citation_entries|rollout_ids)$/i;
 const HTML_SPACE_ENTITY_RE = /(?:&#x0*20;|&#0*32;|&nbsp;)/gi;
 const RASTER_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif)$/i;
 
@@ -558,13 +561,53 @@ export function normalizeCodexUserMessageItem(item, { automationNames = null } =
 }
 
 /**
- * Normalize a Codex agentMessage item so <heartbeat> replies are unwrapped into
- * clean display text plus structured heartbeat metadata.
+ * Strip Codex internal memory citation XML blocks (e.g. <oai-mem-citation>...</oai-mem-citation>)
+ * from assistant prose while preserving explicit fenced code blocks.
+ */
+export function stripCodexAgentInternalTags(rawText = "", { allowIncomplete = false } = {}) {
+  const normalized = String(rawText || "").replace(/\r\n?/g, "\n");
+  if (!normalized || !normalized.includes("<")) return normalized;
+  const segments = normalized.split(/(```[\s\S]*?```)/g);
+  const lastIdx = segments.length - 1;
+  let changed = false;
+  for (let i = 0; i < segments.length; i += 1) {
+    if (i % 2 === 1) continue;
+    const orig = segments[i];
+    let next = orig.replace(CODEX_AGENT_INTERNAL_BLOCK_RE, "\n");
+    if (allowIncomplete && i === lastIdx) {
+      const fenceTicks = next.match(/```/g);
+      const insideUnclosedFence = Boolean(fenceTicks && fenceTicks.length % 2 === 1);
+      if (!insideUnclosedFence) {
+        next = next
+          .replace(CODEX_AGENT_INTERNAL_INCOMPLETE_RE, "\n")
+          .replace(CODEX_AGENT_INTERNAL_PARTIAL_OPEN_RE, "");
+      }
+    }
+    if (next !== orig) {
+      segments[i] = next;
+      changed = true;
+    }
+  }
+  if (!changed) return normalized;
+  return segments.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/**
+ * Normalize a Codex agentMessage item so internal memory citation XML blocks and
+ * <heartbeat> replies are unwrapped into clean display text plus structured metadata.
  */
 export function normalizeCodexAgentMessageItem(item, { automationNames = null } = {}) {
   if (!item || typeof item !== "object" || item.type !== "agentMessage") return item;
-  const parsed = parseCodexHeartbeatAgentReply(item.text || "", { allowIncomplete: false });
-  if (!parsed) return item;
+  const rawText = typeof item.text === "string" ? item.text : "";
+  const strippedText = stripCodexAgentInternalTags(rawText, { allowIncomplete: false });
+  const parsed = parseCodexHeartbeatAgentReply(strippedText, { allowIncomplete: false });
+  if (!parsed) {
+    if (strippedText === rawText) return item;
+    return {
+      ...item,
+      text: strippedText,
+    };
+  }
   const autoId = parsed.automationId || item.heartbeat?.automationId || "";
   const autoName = (autoId && automationNames?.get(autoId)) || item.heartbeat?.automationName || "";
   const cleanText = [parsed.extraText, parsed.message].filter(Boolean).join("\n\n");

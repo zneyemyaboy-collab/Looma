@@ -1,4 +1,4 @@
-import { stripCodexPromptWrappers } from "./codex-input-clean.mjs";
+import { stripCodexAgentInternalTags, stripCodexPromptWrappers } from "./codex-input-clean.mjs";
 
 export const DEFAULT_THREAD_TOOL_TEXT_CHARS = 24 * 1024;
 
@@ -82,6 +82,7 @@ export function stripClaudeInvisibleNoise(value = "") {
 export function stripPromptNoise(value) {
   let text = extractUserRequestTag(String(value || ""));
   text = stripCodexPromptWrappers(text);
+  text = stripCodexAgentInternalTags(text, { allowIncomplete: false });
   text = text
     .replace(/<\/?USER_REQUEST>/gi, " ")
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ")

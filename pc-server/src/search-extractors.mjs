@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { formatCompositeThreadId } from "./composite-id.mjs";
 import {
   parseCodexHeartbeatAgentReply,
+  stripCodexAgentInternalTags,
   stripCodexPromptWrappers,
 } from "./codex-input-clean.mjs";
 import { isInternalVoiceCallThread } from "./thread-access.mjs";
@@ -167,7 +168,7 @@ function cleanCodexUserText(rawText) {
 }
 
 function cleanCodexAssistantText(rawText) {
-  const str = String(rawText || "").trim();
+  const str = stripCodexAgentInternalTags(String(rawText || ""), { allowIncomplete: false }).trim();
   if (!str) return "";
   const hb = parseCodexHeartbeatAgentReply(str, { allowIncomplete: false });
   if (hb) {
