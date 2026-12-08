@@ -656,7 +656,9 @@ export class GenericAcpProvider {
       if (update.content) item.result = { content: update.content };
       this.#emit("acp_tool_update", thread.rawId, { turnId: active.turn.id, update });
     } else if (type === "plan") {
-      this.#emit("acp_plan_update", thread.rawId, { turnId: active.turn.id, entries: update.entries || [] });
+      active.planEntries = Array.isArray(update.entries) ? update.entries : [];
+      active.seq += 1;
+      this.#emit("acp_plan_update", thread.rawId, { turnId: active.turn.id, entries: active.planEntries });
     }
   }
 
@@ -787,7 +789,13 @@ export class GenericAcpProvider {
       cursor: next,
       changed: cursor !== next,
       activity: active
-        ? { turnId: active.turn.id, status: "running", phase: active.phase, updatedAt: Math.floor(Date.now() / 1000) }
+        ? {
+            turnId: active.turn.id,
+            status: "running",
+            phase: active.phase,
+            updatedAt: Math.floor(Date.now() / 1000),
+            ...(Array.isArray(active.planEntries) && active.planEntries.length ? { plan: { entries: active.planEntries } } : {}),
+          }
         : null,
       streaming: active ? { turnId: active.turn.id, text: active.text, thought: active.thought } : null,
       nativeQueuedTurns: [],
@@ -887,7 +895,7 @@ export class GenericAcpProvider {
         ],
       }],
     };
-    const active = { turn, text: "", thought: "", phase: `${this.label} 执行中`, seq: 0, segment: 0 };
+    const active = { turn, text: "", thought: "", phase: `${this.label} 执行中`, seq: 0, segment: 0, planEntries: [] };
     this.#active.set(rawId, active);
 
     let client;

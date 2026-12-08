@@ -25,6 +25,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -87,12 +88,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var offlineMsgView: TextView
     private lateinit var splashOverlay: LinearLayout
     private lateinit var splashCube: SplashCubeView
+    private lateinit var topEscapeStrip: View
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var profiles: MutableList<ConnectionProfile> = mutableListOf()
     private var activeProfile: ConnectionProfile? = null
     private var isDarkTheme: Boolean = false
     private var lastBackAt: Long = 0L
+    private var lastTopSafeTapAt: Long = 0L
 
     private var splashMinDone: Boolean = false
     private var splashPageReady: Boolean = false
@@ -202,6 +205,11 @@ class MainActivity : AppCompatActivity() {
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             view.setPadding(sys.left, sys.top, sys.right, maxOf(sys.bottom, ime.bottom))
+            if (::topEscapeStrip.isInitialized) {
+                val lp = topEscapeStrip.layoutParams
+                lp.height = maxOf(sys.top, dp(20))
+                topEscapeStrip.layoutParams = lp
+            }
             insets
         }
 
@@ -224,6 +232,23 @@ class MainActivity : AppCompatActivity() {
         )
 
         rootStack.addView(contentContainer)
+
+        topEscapeStrip = View(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            setOnClickListener {
+                val now = System.currentTimeMillis()
+                if (now - lastTopSafeTapAt <= 480L) {
+                    lastTopSafeTapAt = 0L
+                    openLineManagerSheet()
+                } else {
+                    lastTopSafeTapAt = now
+                }
+            }
+        }
+        rootStack.addView(
+            topEscapeStrip,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(24), Gravity.TOP)
+        )
 
         splashOverlay = createSplashOverlay()
         rootStack.addView(
@@ -306,9 +331,37 @@ class MainActivity : AppCompatActivity() {
                     tryDismissSplash()
                 }
             }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (request?.isForMainFrame == true) {
+                    val status = errorResponse?.statusCode ?: 0
+                    if (status >= 500) {
+                        offlineMsgView.text = formatHttpErrorMessage(status)
+                        offlineOverlay.visibility = View.VISIBLE
+                        splashPageReady = true
+                        tryDismissSplash()
+                    }
+                }
+            }
         }
 
         wv.webChromeClient = object : WebChromeClient() {
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                super.onReceivedTitle(view, title)
+                val clean = title?.trim().orEmpty()
+                if (isDeadTunnelTitle(clean)) {
+                    offlineMsgView.text = "公网隧道或服务端已断开 ($clean)\n请切换备用线路或重新扫码"
+                    offlineOverlay.visibility = View.VISIBLE
+                    splashPageReady = true
+                    tryDismissSplash()
+                }
+            }
+
             override fun onShowFileChooser(
                 webView: WebView?,
                 filePathCallback: ValueCallback<Array<Uri>>?,
@@ -444,10 +497,46 @@ class MainActivity : AppCompatActivity() {
                 }
             })
 
-            addView(pillButton("切换 / 扫码添加线路", primary = false) { openLineManagerSheet() }.apply {
+            addView(pillButton("直接扫码配对", primary = false) { launchQrScanner() }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46)).apply {
+                    bottomMargin = dp(10)
+                }
+            })
+
+            addView(pillButton("切换 / 管理线路", primary = false) { openLineManagerSheet() }.apply {
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46))
             })
+
+            addView(TextView(context).apply {
+                text = "任何页面下双击顶部状态栏也可随时呼出线路管理"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextColor(Color.parseColor("#9A9389"))
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(14) }
+            })
         }
+    }
+
+    private fun formatHttpErrorMessage(status: Int): String {
+        return when (status) {
+            530 -> "公网隧道已离线 (Cloudflare 1033 / HTTP 530)\n请切换备用线路或重新扫码"
+            502, 503, 504 -> "电脑端服务暂时不可达 (HTTP $status)\n请稍后重试或切换线路"
+            else -> "服务端响应异常 (HTTP $status)\n请重试连接或重新扫码"
+        }
+    }
+
+    private fun isDeadTunnelTitle(rawTitle: String): Boolean {
+        val t = rawTitle.trim().lowercase()
+        if (t.isEmpty()) return false
+        return t.contains("error 1033")
+            || t.contains("cloudflare tunnel error")
+            || t.contains("502 bad gateway")
+            || t.contains("503 service")
+            || t.contains("504 gateway")
+            || t.contains("tunnel not found")
     }
 
     private val letterViews = mutableListOf<TextView>()
@@ -656,12 +745,7 @@ class MainActivity : AppCompatActivity() {
     private fun reloadCurrentPage() {
         val profile = activeProfile ?: return
         offlineOverlay.visibility = View.GONE
-        val cur = webView.url.orEmpty()
-        if (cur.startsWith("http://") || cur.startsWith("https://")) {
-            webView.reload()
-        } else {
-            connectToProfile(profile, forcePairUrl = true)
-        }
+        connectToProfile(profile, forcePairUrl = false)
     }
 
     private fun launchQrScanner() {

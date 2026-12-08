@@ -488,6 +488,11 @@ export class QuickTunnelManager {
   #lastError = "";
   #child = null;
   #stopping = false;
+  #closed = false;
+  #wantRunning = false;
+  #autoReconnect = true;
+  #reconnectTimer = null;
+  #reconnectAttempts = 0;
   #startPromise = null;
 
   constructor({
@@ -496,6 +501,7 @@ export class QuickTunnelManager {
     platform = process.platform,
     authGateway = null,
     disabled = false,
+    autoReconnect = undefined,
     onStateChange = () => {},
   } = {}) {
     this.#targetOrigin = String(targetOrigin || "").trim().replace(/\/+$/, "");
@@ -503,8 +509,40 @@ export class QuickTunnelManager {
     this.#platform = platform;
     this.#authGateway = authGateway;
     this.#disabled = Boolean(disabled);
+    const envReconnect = String(env?.AGENT_CONTROL_TUNNEL_AUTO_RECONNECT ?? "1").trim().toLowerCase();
+    this.#autoReconnect = autoReconnect !== undefined
+      ? Boolean(autoReconnect)
+      : (envReconnect !== "0" && envReconnect !== "false" && envReconnect !== "off");
     this.#onStateChange = onStateChange;
     this.#state = this.#disabled ? "disabled" : "stopped";
+  }
+
+  #clearReconnectTimer() {
+    if (this.#reconnectTimer) {
+      clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+    }
+  }
+
+  #scheduleReconnect(reason = "") {
+    if (!this.#autoReconnect || !this.#wantRunning || this.#stopping || this.#closed || this.#disabled) return;
+    if (this.#reconnectTimer || this.#startPromise) return;
+    const delayMs = Math.min(30_000, 3_000 * (2 ** Math.min(this.#reconnectAttempts, 4)));
+    this.#reconnectAttempts += 1;
+    const sec = Math.max(1, Math.round(delayMs / 1000));
+    const detail = reason ? `（${reason}）` : "";
+    this.#lastError = `隧道意外断开${detail}，${sec} 秒后自动重连（第 ${this.#reconnectAttempts} 次）...`;
+    this.#emitState();
+    this.#reconnectTimer = setTimeout(() => {
+      this.#reconnectTimer = null;
+      if (!this.#wantRunning || this.#stopping || this.#closed || this.#disabled) return;
+      void this.start().catch((err) => {
+        if (this.#wantRunning && !this.#stopping && !this.#closed) {
+          this.#scheduleReconnect(err?.message || "");
+        }
+      });
+    }, delayMs);
+    this.#reconnectTimer.unref?.();
   }
 
   setTargetOrigin(origin) {
@@ -660,6 +698,7 @@ export class QuickTunnelManager {
           failStart("隧道已停止", 499, "tunnel_stopped");
           return;
         }
+        const wasRunning = settled;
         const msg = err?.message || `启动 ${providerLabel} 失败`;
         this.#state = "error";
         this.#publicUrl = "";
@@ -667,6 +706,9 @@ export class QuickTunnelManager {
         this.#lastError = msg;
         this.#emitState();
         failStart(msg);
+        if (wasRunning) {
+          this.#scheduleReconnect(msg);
+        }
       });
 
       child.once("close", (code, signal) => {
@@ -679,6 +721,7 @@ export class QuickTunnelManager {
           failStart("隧道已停止", 499, "tunnel_stopped");
           return;
         }
+        const wasRunning = settled;
         const diagnostic = tailLines.slice(-4).join(" | ")
           || `${providerLabel} 异常退出（code=${code ?? "null"}${signal ? `, signal=${signal}` : ""}）`;
         this.#state = "error";
@@ -687,6 +730,9 @@ export class QuickTunnelManager {
         this.#lastError = diagnostic;
         this.#emitState();
         failStart(diagnostic);
+        if (wasRunning) {
+          this.#scheduleReconnect(diagnostic);
+        }
       });
     });
   }
@@ -764,6 +810,9 @@ export class QuickTunnelManager {
       await this.#startPromise;
       return this.status({ includeQr: true, includeSecrets: true });
     }
+    this.#clearReconnectTimer();
+    this.#closed = false;
+    this.#wantRunning = true;
 
     const startTask = (async () => {
       const binPath = resolveCloudflaredExecutable(this.#env, { platform: this.#platform });
@@ -826,6 +875,7 @@ export class QuickTunnelManager {
     this.#startPromise = startTask;
     try {
       await startTask;
+      this.#reconnectAttempts = 0;
       return this.status({ includeQr: true, includeSecrets: true });
     } finally {
       if (this.#startPromise === startTask) {
@@ -835,6 +885,8 @@ export class QuickTunnelManager {
   }
 
   async stop({ revokeSessions = true } = {}) {
+    this.#wantRunning = false;
+    this.#clearReconnectTimer();
     this.#stopping = true;
     await this.#terminateChild(this.#child);
     this.#publicUrl = "";
@@ -857,6 +909,9 @@ export class QuickTunnelManager {
   }
 
   async close() {
+    this.#closed = true;
+    this.#wantRunning = false;
+    this.#clearReconnectTimer();
     this.#stopping = true;
     await this.#terminateChild(this.#child);
     this.#publicUrl = "";

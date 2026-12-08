@@ -102,7 +102,7 @@ const state = {
   queuedTurns: [],
   livePhaseByThread: new Map(),
   livePlanByThread: new Map(),
-  planDockExpanded: false,
+  planDockExpanded: null,
   planDockDismissedSig: "",
   streamingText: "",
   streamingThought: "",
@@ -1660,6 +1660,22 @@ function getActiveThreadPlan() {
   return { ...chosen, summary: sum, running };
 }
 
+function renderClaudePlanIconHtml(status) {
+  if (status === "done") {
+    return `<span class="task-plan-icon is-done" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M5.2 8.2L7.1 10.1L10.9 6.1" stroke="#fff" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/></svg></span>`;
+  }
+  if (status === "in_progress") {
+    return `<span class="task-plan-icon is-run" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-opacity="0.22" stroke-width="1.6"/><path class="cc-plan-spinner" d="M8 2.2A5.8 5.8 0 0 1 13.8 8" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/></svg></span>`;
+  }
+  if (status === "failed") {
+    return `<span class="task-plan-icon is-fail" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6.5" fill="currentColor"/><path d="M5.7 5.7L10.3 10.3M10.3 5.7L5.7 10.3" stroke="#fff" stroke-width="1.55" stroke-linecap="round"/></svg></span>`;
+  }
+  if (status === "skipped") {
+    return `<span class="task-plan-icon is-skip" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4" stroke-dasharray="2.5 2.2"/><path d="M5.5 8H10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></span>`;
+  }
+  return `<span class="task-plan-icon is-pending" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.45"/></svg></span>`;
+}
+
 function renderTaskPlanChecklistHtml(steps, { compact = false } = {}) {
   const list = Array.isArray(steps) ? steps : [];
   if (!list.length) return "";
@@ -1667,24 +1683,20 @@ function renderTaskPlanChecklistHtml(steps, { compact = false } = {}) {
     <ul class="${compact ? "cc-plan-inline-list" : "task-plan-list"}">
       ${list.map((s) => {
         const st = s.status || "pending";
-        const iconHtml = st === "done"
-          ? `<span class="task-plan-icon is-done" aria-hidden="true">✓</span>`
-          : (st === "in_progress"
-            ? `<span class="task-plan-icon is-run" aria-hidden="true"></span>`
-            : (st === "failed"
-              ? `<span class="task-plan-icon is-fail" aria-hidden="true">✕</span>`
-              : (st === "skipped"
-                ? `<span class="task-plan-icon is-skip" aria-hidden="true">–</span>`
-                : `<span class="task-plan-icon is-pending" aria-hidden="true"></span>`)));
         return `
           <li class="task-plan-row is-${st}">
-            ${iconHtml}
+            ${renderClaudePlanIconHtml(st)}
             <span class="task-plan-text">${escapeHtml(s.title)}</span>
           </li>
         `;
       }).join("")}
     </ul>
   `;
+}
+
+function resolveTaskPlanExpanded(summary, running) {
+  if (typeof state.planDockExpanded === "boolean") return state.planDockExpanded;
+  return Boolean(running && !summary.allDone);
 }
 
 function renderTaskPlanDock() {
@@ -1709,40 +1721,34 @@ function renderTaskPlanDock() {
     return;
   }
 
+  const expanded = resolveTaskPlanExpanded(summary, running);
+  let leadStatus = "pending";
   let headline = "";
-  let leadIcon = `<span class="task-plan-icon is-pending" aria-hidden="true"></span>`;
   if (summary.allDone) {
-    headline = `已完成全部 ${summary.total} 步`;
-    leadIcon = `<span class="task-plan-icon is-done" aria-hidden="true">✓</span>`;
+    leadStatus = "done";
+    headline = expanded ? "任务清单" : `已完成全部 ${summary.total} 项任务`;
   } else if (summary.current) {
-    headline = summary.current.title;
-    leadIcon = `<span class="task-plan-icon is-run" aria-hidden="true"></span>`;
+    leadStatus = "in_progress";
+    headline = expanded ? "任务清单" : summary.current.title;
   } else if (summary.failed > 0 && !running) {
-    headline = `执行受阻（${summary.done}/${summary.total}）`;
-    leadIcon = `<span class="task-plan-icon is-fail" aria-hidden="true">✕</span>`;
+    leadStatus = "failed";
+    headline = expanded ? "任务清单" : `任务受阻（${summary.done}/${summary.total}）`;
   } else if (summary.nextPending) {
-    headline = summary.nextPending.title;
-    leadIcon = running
-      ? `<span class="task-plan-icon is-run" aria-hidden="true"></span>`
-      : `<span class="task-plan-icon is-pending" aria-hidden="true"></span>`;
+    leadStatus = running ? "in_progress" : "pending";
+    headline = expanded ? "任务清单" : summary.nextPending.title;
   } else {
-    headline = `任务进度（${summary.done}/${summary.total}）`;
+    headline = "任务清单";
   }
 
-  const expanded = Boolean(state.planDockExpanded);
   dock.hidden = false;
   dock.innerHTML = `
     <div class="task-plan-card ${expanded ? "is-expanded" : ""} ${summary.allDone ? "is-all-done" : ""}" data-plan-sig="${escapeHtml(sig)}">
-      <div class="task-plan-progress-track" aria-hidden="true">
-        <div class="task-plan-progress-fill" style="width:${summary.pct}%"></div>
-      </div>
       <div class="task-plan-bar" data-plan-toggle="1" role="button" tabindex="0" aria-expanded="${expanded ? "true" : "false"}">
-        ${leadIcon}
-        <span class="task-plan-kicker">${summary.allDone ? "任务完成" : "执行进度"}</span>
+        ${renderClaudePlanIconHtml(leadStatus)}
         <span class="task-plan-headline">${escapeHtml(headline)}</span>
         <span class="task-plan-count">${summary.done}/${summary.total}</span>
-        ${summary.allDone ? `<button type="button" class="task-plan-dismiss" data-plan-dismiss="${escapeHtml(sig)}" aria-label="收起已完成进度">×</button>` : ""}
-        <span class="task-plan-chevron" aria-hidden="true">${expanded ? "▾" : "▴"}</span>
+        ${summary.allDone ? `<button type="button" class="task-plan-dismiss" data-plan-dismiss="${escapeHtml(sig)}" aria-label="收起已完成任务"><svg viewBox="0 0 14 14" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg></button>` : ""}
+        <span class="task-plan-chevron" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.8L8 6.3L11.5 9.8"/></svg></span>
       </div>
       ${expanded ? `<div class="task-plan-body">${renderTaskPlanChecklistHtml(steps)}</div>` : ""}
     </div>
@@ -1972,7 +1978,7 @@ function buildTraceItem(item) {
 function renderClaudeStepRowHtml(tr) {
   const dotCls = tr.status === "running" ? "is-run" : (tr.isFail ? "is-fail" : "is-done");
   const bodyHtml = tr.kind === "plan" && Array.isArray(tr.planSteps) && tr.planSteps.length
-    ? `<div class="cc-step-output is-plan">${renderTaskPlanChecklistHtml(tr.planSteps, { compact: true })}</div>`
+    ? `<div class="cc-step-output is-plan"><span class="cc-elbow" aria-hidden="true">⎿</span>${renderTaskPlanChecklistHtml(tr.planSteps, { compact: true })}</div>`
     : `<div class="cc-step-output"><span class="cc-elbow" aria-hidden="true">⎿</span><pre class="cc-step-pre">${escapeHtml(tr.detail)}</pre></div>`;
   return `
     <details class="cc-step-item">
@@ -3172,7 +3178,7 @@ function showHomeView({ pushState = false } = {}) {
   state.activityCursor = "";
   state.lastRenderedStreamKey = "";
   state.lockConflict = null;
-  state.planDockExpanded = false;
+  state.planDockExpanded = null;
   clearLiveTurnBox();
   stopMobiusLoaderLoop();
   renderTaskPlanDock();
@@ -3193,7 +3199,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   state.streamingTurnId = "";
   state.activityCursor = "";
   state.lastRenderedStreamKey = "";
-  state.planDockExpanded = false;
+  state.planDockExpanded = null;
   if (state.lockConflict?.threadId !== threadId) {
     state.lockConflict = null;
   }
@@ -4477,7 +4483,9 @@ function bindEvents() {
     }
     const toggle = e.target.closest("[data-plan-toggle]");
     if (toggle) {
-      state.planDockExpanded = !state.planDockExpanded;
+      const plan = getActiveThreadPlan();
+      const currentlyExpanded = plan ? resolveTaskPlanExpanded(plan.summary, plan.running) : Boolean(state.planDockExpanded);
+      state.planDockExpanded = !currentlyExpanded;
       renderTaskPlanDock();
     }
   });

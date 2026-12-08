@@ -86,6 +86,7 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
   let sawActivityAfterTerminal = false;
   let tailPhase = "";
   let tailText = "";
+  let latestPlan = null;
 
   for (const line of lines) {
     if (!line.trim()) continue;
@@ -121,6 +122,16 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
         const rawArgs = typeof payload.input === "string"
           ? payload.input
           : (typeof payload.arguments === "string" ? payload.arguments : "");
+        if (rawName === "update_plan" || fullName.endsWith(".update_plan") || rawName === "update_steps") {
+          try {
+            const parsedPlan = typeof (payload.arguments ?? payload.input) === "string"
+              ? JSON.parse(payload.arguments ?? payload.input)
+              : (payload.arguments ?? payload.input);
+            if (parsedPlan && (Array.isArray(parsedPlan.plan) || Array.isArray(parsedPlan.steps) || Array.isArray(parsedPlan.entries))) {
+              latestPlan = parsedPlan;
+            }
+          } catch {}
+        }
         if (fullName === "clock.sleep" || (rawName === "sleep" && !rawNs)) {
           const durMs = parseSleepDurationMs(payload.arguments ?? payload.input);
           const durLabel = formatCompactDurationMs(durMs);
@@ -204,6 +215,9 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
       sawActivityAfterTerminal = true;
       tailPhase = phaseFromCompletedItem(payload.item);
       tailText = payload.item?.command ? String(payload.item.command).slice(0, 180) : "";
+    } else if (payload.type === "plan_update" && (Array.isArray(payload.plan) || Array.isArray(payload.entries))) {
+      latestPlan = payload;
+      if (!sawTerminal) sawActivityAfterTerminal = true;
     } else if (payload.type === "token_count") {
       if (!sawTerminal) sawActivityAfterTerminal = true;
     } else if (payload.type === "task_complete" && (!turnId || !payload.turn_id || payload.turn_id === turnId)) {
@@ -242,7 +256,14 @@ function summarizeRolloutActivity(lines, { mtimeMs = 0, nowMs = Date.now() } = {
     text = tailPhase ? tailText : (tailText || text);
   }
 
-  return { turnId, status, phase, text, updatedAt };
+  return {
+    turnId,
+    status,
+    phase,
+    text,
+    updatedAt,
+    ...(latestPlan ? { plan: latestPlan } : {}),
+  };
 }
 
 export async function readRolloutActivitySnapshot(rolloutPath, previousCursor = null, { nowMs = Date.now() } = {}) {

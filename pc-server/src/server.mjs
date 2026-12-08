@@ -4033,11 +4033,61 @@ const isMain = Boolean(
   && (process.platform === "win32" ? entryArg.toLowerCase() === entrySelf.toLowerCase() : entryArg === entrySelf),
 );
 if (isMain) {
+  const TRANSIENT_ERROR_CODES = new Set([
+    "EPIPE",
+    "ECONNRESET",
+    "ECONNABORTED",
+    "ECANCELED",
+    "ETIMEDOUT",
+    "ERR_STREAM_PREMATURE_CLOSE",
+    "ERR_STREAM_DESTROYED",
+  ]);
+  process.on("unhandledRejection", (reason) => {
+    const msg = reason instanceof Error ? (reason.stack || reason.message) : String(reason);
+    process.stderr.write(`[Looma][warn] Unhandled rejection: ${msg}\n`);
+  });
+  process.on("uncaughtException", (err) => {
+    const code = String(err?.code || "");
+    const msg = err instanceof Error ? (err.stack || err.message) : String(err);
+    if (TRANSIENT_ERROR_CODES.has(code)) {
+      process.stderr.write(`[Looma][warn] Ignored transient error (${code}): ${msg}\n`);
+      return;
+    }
+    process.stderr.write(`[Looma][fatal] Uncaught exception: ${msg}\n`);
+    process.exit(1);
+  });
+
   try {
     const control = await createAgentControlServer();
     await control.start();
     process.stdout.write(`Agent Control listening at ${control.url} (instance=${control.identity.instanceId})\n`);
+
+    const autoTunnelFlag = String(process.env.AGENT_CONTROL_AUTO_TUNNEL || "").trim().toLowerCase();
+    if (autoTunnelFlag === "1" || autoTunnelFlag === "true" || autoTunnelFlag === "yes") {
+      const startAutoTunnelWithRetry = async () => {
+        const retryDelays = [0, 5_000, 15_000, 30_000];
+        for (let i = 0; i < retryDelays.length; i += 1) {
+          if (retryDelays[i] > 0) {
+            await new Promise((r) => setTimeout(r, retryDelays[i]));
+          }
+          try {
+            const st = await control.quickTunnel.start();
+            if (st?.publicUrl) {
+              process.stdout.write(`[Looma] Public tunnel ready: ${st.publicUrl}\n`);
+              return;
+            }
+          } catch (err) {
+            process.stderr.write(`[Looma][warn] Auto tunnel attempt ${i + 1} failed: ${err?.message || err}\n`);
+          }
+        }
+      };
+      void startAutoTunnelWithRetry();
+    }
+
+    let shuttingDown = false;
     const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       await control.close();
       process.exit(0);
     };

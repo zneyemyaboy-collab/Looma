@@ -161,6 +161,7 @@ struct Index {
   private webAttached: boolean = false;
   private pendingLoadUrl: string = '';
   private lastBackPressAt: number = 0;
+  private lastTopSafeTapAt: number = 0;
   private splashMinDone: boolean = false;
   private splashPageReady: boolean = false;
   private splashDismissed: boolean = false;
@@ -985,6 +986,39 @@ struct Index {
     }
   }
 
+  private formatHttpErrorMessage(statusCode: number): string {
+    if (statusCode === 530) {
+      return '公网隧道已离线 (Cloudflare 1033 / HTTP 530)，请切换备用线路或重新扫码';
+    }
+    if (statusCode === 502 || statusCode === 503 || statusCode === 504) {
+      return `电脑端服务暂时不可达 (HTTP ${statusCode})，请稍后重试或切换线路`;
+    }
+    return `服务端响应异常 (HTTP ${statusCode})，请重试连接或重新扫码`;
+  }
+
+  private isDeadTunnelTitle(rawTitle: string): boolean {
+    const t = rawTitle.trim().toLowerCase();
+    if (!t) {
+      return false;
+    }
+    return t.includes('error 1033')
+      || t.includes('cloudflare tunnel error')
+      || t.includes('502 bad gateway')
+      || t.includes('503 service')
+      || t.includes('504 gateway')
+      || t.includes('tunnel not found');
+  }
+
+  private handleTopSafeAreaTap(): void {
+    const now = Date.now();
+    if (now - this.lastTopSafeTapAt <= 480) {
+      this.lastTopSafeTapAt = 0;
+      this.showManagerSheet = true;
+      return;
+    }
+    this.lastTopSafeTapAt = now;
+  }
+
   private findAlternateProfile(): ConnectionProfile | null {
     if (this.activeProfile === null) {
       return null;
@@ -1074,6 +1108,14 @@ struct Index {
                   // Ignore cookie flush warnings on unsupported URLs.
                 }
               })
+              .onTitleReceive((event) => {
+                if (event && event.title && this.isDeadTunnelTitle(event.title)) {
+                  this.isLoading = false;
+                  this.loadErrorMessage = `公网隧道或服务端已断开 (${event.title.trim()})，请切换备用线路或重新扫码`;
+                  this.splashPageReady = true;
+                  this.tryDismissSplash();
+                }
+              })
               .onErrorReceive((event) => {
                 if (event && event.request.isMainFrame()) {
                   const errCode = event.error.getErrorCode();
@@ -1086,6 +1128,8 @@ struct Index {
                   this.isLoading = false;
                   hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onErrorReceive code=%{public}d info=%{public}s url=%{public}s', errCode, errInfo, reqUrl);
                   this.loadErrorMessage = `暂时无法连接电脑 (${errCode}: ${errInfo})`;
+                  this.splashPageReady = true;
+                  this.tryDismissSplash();
                 }
               })
               .onHttpErrorReceive((event) => {
@@ -1093,6 +1137,12 @@ struct Index {
                   const statusCode = event.response.getResponseCode();
                   const reqUrl = event.request.getRequestUrl();
                   hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onHttpErrorReceive status=%{public}d url=%{public}s', statusCode, reqUrl);
+                  if (statusCode >= 500) {
+                    this.isLoading = false;
+                    this.loadErrorMessage = this.formatHttpErrorMessage(statusCode);
+                    this.splashPageReady = true;
+                    this.tryDismissSplash();
+                  }
                 }
               })
               .onShowFileSelector((event) => {
@@ -1128,6 +1178,17 @@ struct Index {
         top: this.topRectHeight,
         bottom: this.bottomRectHeight
       })
+
+      if (!this.showSplash && !this.showManagerSheet && this.topRectHeight > 0) {
+        Row()
+          .width('100%')
+          .height(this.topRectHeight)
+          .position({ x: 0, y: 0 })
+          .backgroundColor('#00000000')
+          .onClick(() => {
+            this.handleTopSafeAreaTap();
+          })
+      }
 
       if (this.showManagerSheet) {
         this.ConnectionManagerModal()
@@ -1301,63 +1362,84 @@ struct Index {
 
   @Builder
   OfflineOverlay() {
-    Column({ space: 14 }) {
-      Text('连接中断')
-        .fontSize(18)
-        .fontWeight(FontWeight.Medium)
-        .fontColor('#ECEAE4')
+    Stack({ alignContent: Alignment.Center }) {
+      Column({ space: 14 }) {
+        Text('连接中断')
+          .fontSize(18)
+          .fontWeight(FontWeight.Medium)
+          .fontColor('#ECEAE4')
 
-      Text(this.loadErrorMessage)
-        .fontSize(13)
-        .fontColor('#EF6F6C')
-        .textAlign(TextAlign.Center)
+        Text(this.loadErrorMessage)
+          .fontSize(13)
+          .fontColor('#EF6F6C')
+          .textAlign(TextAlign.Center)
 
-      Button('重试连接')
-        .width('100%')
-        .height(44)
-        .fontSize(15)
-        .fontColor('#141413')
-        .backgroundColor('#E08B6C')
-        .borderRadius(12)
-        .onClick(() => {
-          if (this.activeProfile !== null) {
-            this.connectToProfile(this.activeProfile, false);
-          }
-        })
+        Button('重试连接')
+          .width('100%')
+          .height(44)
+          .fontSize(15)
+          .fontColor('#141413')
+          .backgroundColor('#E08B6C')
+          .borderRadius(12)
+          .onClick(() => {
+            if (this.activeProfile !== null) {
+              this.connectToProfile(this.activeProfile, false);
+            }
+          })
 
-      if (this.findAlternateProfile() !== null) {
-        Button('切换备用线路')
+        if (this.findAlternateProfile() !== null) {
+          Button('切换备用线路')
+            .width('100%')
+            .height(42)
+            .fontSize(14)
+            .fontColor('#ECEAE4')
+            .backgroundColor('#2A2825')
+            .borderRadius(12)
+            .onClick(() => {
+              const alt = this.findAlternateProfile();
+              if (alt !== null) {
+                this.store.setActiveProfile(alt.id);
+                this.connectToProfile(alt, false);
+              }
+            })
+        }
+
+        Button('重新扫码')
           .width('100%')
           .height(42)
           .fontSize(14)
           .fontColor('#ECEAE4')
-          .backgroundColor('#2A2825')
+          .backgroundColor('#262421')
           .borderRadius(12)
           .onClick(() => {
-            const alt = this.findAlternateProfile();
-            if (alt !== null) {
-              this.store.setActiveProfile(alt.id);
-              this.connectToProfile(alt, false);
-            }
+            this.startQrScan();
           })
-      }
 
-      Button('重新扫码')
-        .width('100%')
-        .height(42)
-        .fontSize(14)
-        .fontColor('#A19D94')
-        .backgroundColor('#1D1C1A')
-        .borderRadius(12)
-        .onClick(() => {
-          this.startQrScan();
-        })
+        Button('管理 / 粘贴线路')
+          .width('100%')
+          .height(40)
+          .fontSize(13)
+          .fontColor('#A19D94')
+          .backgroundColor('#141413')
+          .borderRadius(12)
+          .onClick(() => {
+            this.showManagerSheet = true;
+          })
+
+        Text('任何页面下双击顶部状态栏也可随时呼出线路管理')
+          .fontSize(11)
+          .fontColor('#76726A')
+          .textAlign(TextAlign.Center)
+      }
+      .width('84%')
+      .padding(22)
+      .backgroundColor('#1D1C1A')
+      .borderRadius(18)
+      .border({ width: 1, color: '#2C2A27' })
     }
-    .width('84%')
-    .padding(22)
-    .backgroundColor('#1D1C1A')
-    .borderRadius(18)
-    .border({ width: 1, color: '#2C2A27' })
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.isDarkTheme ? '#EB141413' : '#EBFAF9F5')
   }
 
   @Builder

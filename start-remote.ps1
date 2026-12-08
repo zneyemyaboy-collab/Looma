@@ -2,13 +2,27 @@
   [int]$Port = 43310,
   [switch]$LanOnly,
   [switch]$NoBrowser,
-  [switch]$OpenFirewall
+  [switch]$OpenFirewall,
+  [switch]$InstallDaemon,
+  [switch]$DaemonStatus
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $PcDir = Join-Path $Root 'pc-server'
 $ToolsDir = Join-Path $Root 'tools'
+
+if ($DaemonStatus) {
+  & (Join-Path $Root 'scripts\install-daemon.ps1') -Port $Port -Status
+  exit $LASTEXITCODE
+}
+
+if ($InstallDaemon) {
+  $daemonArgs = @('-Port', "$Port")
+  if ($LanOnly) { $daemonArgs += '-LanOnly' }
+  & (Join-Path $Root 'scripts\install-daemon.ps1') @daemonArgs
+  exit $LASTEXITCODE
+}
 
 # 首次运行自动安装 pc-server 依赖
 if (-not (Test-Path (Join-Path $PcDir 'node_modules'))) {
