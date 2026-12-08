@@ -1102,7 +1102,7 @@ struct Index {
                 const context = this.getAbilityContext();
                 const docPicker = new picker.DocumentViewPicker(context);
                 const opts = new picker.DocumentSelectOptions();
-                opts.maxSelectNumber = 5;
+                opts.maxSelectNumber = 10;
                 docPicker.select(opts)
                   .then((uris: Array<string>) => {
                     event.result.handleFileList(uris);

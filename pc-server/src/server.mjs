@@ -2963,7 +2963,7 @@ export async function createAgentControlServer({
       }
 
       if (pathname === "/api/thread/upload" && request.method === "POST") {
-        const body = await readJsonBody(request, 28 * 1024 * 1024);
+        const body = await readJsonBody(request, 85 * 1024 * 1024);
         context.threadId = body.threadId || "";
         const result = await hub.saveUploadedFiles({
           threadId: body.threadId || "",

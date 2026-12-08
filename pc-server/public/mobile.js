@@ -123,6 +123,8 @@ const state = {
   lightboxDownloadUrl: "",
   lightboxFileName: "",
   skin: { ...DEFAULT_SKIN },
+  chatAttachments: [],
+  newAttachments: [],
   sending: false,
   autoScroll: true,
 };
@@ -2062,7 +2064,201 @@ function updateComposerButtons() {
   const input = $("promptInput");
   const sendBtn = $("sendBtn");
   if (!input || !sendBtn) return;
-  sendBtn.disabled = state.sending || !input.value.trim();
+  const hasContent = Boolean(input.value.trim()) || state.chatAttachments.length > 0;
+  sendBtn.disabled = state.sending || !hasContent;
+}
+
+/* 附件（图片 / 视频 / 音频 / 文档）选择、压缩与上传 */
+function formatAttachBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error(`读取文件失败：${file.name}`));
+    reader.readAsDataURL(file);
+  });
+}
+
+function compressImageIfNeeded(file, rawDataUrl) {
+  return new Promise((resolve) => {
+    if (!/^image\/(jpeg|jpg|png|webp)$/i.test(file.type || "") || file.size <= 900 * 1024) {
+      resolve(rawDataUrl);
+      return;
+    }
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxSide = 2048;
+        let { width, height } = img;
+        if (width > maxSide || height > maxSide) {
+          const ratio = Math.min(maxSide / width, maxSide / height);
+          width = Math.max(1, Math.round(width * ratio));
+          height = Math.max(1, Math.round(height * ratio));
+        }
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(rawDataUrl);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        const compressed = canvas.toDataURL("image/jpeg", 0.88);
+        resolve(compressed.length < rawDataUrl.length ? compressed : rawDataUrl);
+      } catch {
+        resolve(rawDataUrl);
+      }
+    };
+    img.onerror = () => resolve(rawDataUrl);
+    img.src = rawDataUrl;
+  });
+}
+
+function getAttachList(target) {
+  return target === "new" ? state.newAttachments : state.chatAttachments;
+}
+
+function renderAttachStrip(target) {
+  const strip = $(target === "new" ? "newAttachStrip" : "chatAttachStrip");
+  if (!strip) return;
+  const list = getAttachList(target);
+  if (!list.length) {
+    strip.hidden = true;
+    strip.innerHTML = "";
+    if (target === "chat") updateComposerButtons();
+    return;
+  }
+  strip.hidden = false;
+  strip.innerHTML = list.map((item) => {
+    const isImg = item.isImage && item.previewUrl;
+    const icon = item.isVideo ? "🎬" : item.isAudio ? "🎵" : "📎";
+    const mediaHtml = isImg
+      ? `<img class="attach-thumb" src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.name)}" />`
+      : `<span class="attach-icon-box" aria-hidden="true">${icon}</span>`;
+    return `
+      <div class="attach-chip" data-attach-id="${escapeHtml(item.id)}">
+        ${mediaHtml}
+        <div class="attach-meta">
+          <span class="attach-name">${escapeHtml(item.name)}</span>
+          <span class="attach-size">${escapeHtml(formatAttachBytes(item.size))}</span>
+        </div>
+        <button type="button" class="attach-remove" data-remove-attach="${escapeHtml(item.id)}" data-attach-target="${target}" aria-label="移除附件">×</button>
+      </div>
+    `;
+  }).join("");
+  if (target === "chat") updateComposerButtons();
+}
+
+async function addAttachments(target, fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const list = getAttachList(target);
+  const MAX_FILES = 10;
+  const MAX_SINGLE = 40 * 1024 * 1024;
+  const MAX_TOTAL = 60 * 1024 * 1024;
+  let totalBytes = list.reduce((sum, item) => sum + (item.size || 0), 0);
+
+  for (const file of files) {
+    if (list.length >= MAX_FILES) {
+      showToast(`最多同时添加 ${MAX_FILES} 个附件`);
+      break;
+    }
+    if (file.size > MAX_SINGLE) {
+      showToast(`${file.name} 超过 40 MB 上限`, 2800);
+      continue;
+    }
+    if (totalBytes + file.size > MAX_TOTAL) {
+      showToast("附件总大小不能超过 60 MB", 2800);
+      break;
+    }
+    const mime = String(file.type || "").toLowerCase();
+    const isImage = mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(file.name);
+    const isVideo = mime.startsWith("video/") || /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(file.name);
+    const isAudio = mime.startsWith("audio/") || /\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(file.name);
+    const previewUrl = isImage ? URL.createObjectURL(file) : "";
+    list.push({
+      id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      file,
+      name: file.name || "未命名文件",
+      type: mime || "application/octet-stream",
+      size: file.size || 0,
+      isImage,
+      isVideo,
+      isAudio,
+      previewUrl,
+    });
+    totalBytes += file.size || 0;
+  }
+  renderAttachStrip(target);
+}
+
+function removeAttachment(target, id) {
+  const list = getAttachList(target);
+  const idx = list.findIndex((item) => item.id === id);
+  if (idx < 0) return;
+  const [removed] = list.splice(idx, 1);
+  if (removed?.previewUrl) {
+    try { URL.revokeObjectURL(removed.previewUrl); } catch {}
+  }
+  renderAttachStrip(target);
+}
+
+function clearAttachments(target) {
+  const list = getAttachList(target);
+  for (const item of list) {
+    if (item?.previewUrl) {
+      try { URL.revokeObjectURL(item.previewUrl); } catch {}
+    }
+  }
+  list.length = 0;
+  renderAttachStrip(target);
+}
+
+async function uploadAndPrepareAttachments(threadId, items) {
+  if (!items.length) return { images: [], extraText: "" };
+  showToast(items.length === 1 ? `正在上传 ${items[0].name}…` : `正在上传 ${items.length} 个附件…`, 2200);
+  const images = [];
+  const uploadPayload = [];
+
+  for (const item of items) {
+    const rawDataUrl = await readFileAsDataUrl(item.file);
+    const finalDataUrl = item.isImage ? await compressImageIfNeeded(item.file, rawDataUrl) : rawDataUrl;
+    const commaIdx = finalDataUrl.indexOf(",");
+    const base64 = commaIdx >= 0 ? finalDataUrl.slice(commaIdx + 1) : finalDataUrl;
+    uploadPayload.push({
+      name: item.name,
+      type: item.type,
+      dataBase64: base64,
+    });
+    if (item.isImage) {
+      images.push({ name: item.name, dataUrl: finalDataUrl });
+    }
+  }
+
+  const uploaded = await apiPost("/api/thread/upload", {
+    threadId: threadId || "",
+    files: uploadPayload,
+  });
+  const savedFiles = Array.isArray(uploaded?.files) ? uploaded.files : [];
+  const fileNotes = [];
+  savedFiles.forEach((saved, idx) => {
+    const src = items[idx];
+    if (!src?.isImage && saved?.path) {
+      const kind = src?.isVideo ? "视频" : src?.isAudio ? "音频" : "文件";
+      fileNotes.push(`[附件${kind}] ${saved.name} (${formatAttachBytes(saved.size)}) -> ${saved.path}`);
+    }
+  });
+  return {
+    images,
+    extraText: fileNotes.length ? `\n\n${fileNotes.join("\n")}` : "",
+  };
 }
 
 function resizeTextarea(el) {
@@ -2472,9 +2668,10 @@ function scheduleRefreshThreads(delayMs = 450) {
 /* 发送指令 / 排队 / 中止 */
 async function handleSendPrompt() {
   const input = $("promptInput");
-  const text = String(input?.value || "").trim();
+  const rawText = String(input?.value || "").trim();
   const thread = state.activeThread;
-  if (!text || !thread || state.sending) return;
+  const attachSnapshot = state.chatAttachments.slice();
+  if ((!rawText && !attachSnapshot.length) || !thread || state.sending) return;
 
   state.sending = true;
   updateComposerButtons();
@@ -2487,10 +2684,18 @@ async function handleSendPrompt() {
   };
 
   try {
+    const { images, extraText } = await uploadAndPrepareAttachments(thread.id, attachSnapshot);
+    const baseText = rawText || (images.length && !extraText ? "请查看我上传的图片。" : "请查看我上传的附件。");
+    const text = `${baseText}${extraText}`.trim();
+    const displayText = attachSnapshot.length
+      ? `${baseText}\n${attachSnapshot.map((a) => `[${a.isImage ? "图片" : a.isVideo ? "视频" : "附件"}: ${a.name}]`).join(" ")}`
+      : baseText;
+
     if (running) {
       const res = await apiPost("/api/thread/queue", {
         threadId: thread.id,
         text,
+        images,
         ...opts,
       });
       if (Array.isArray(res?.queuedTurns)) {
@@ -2499,14 +2704,16 @@ async function handleSendPrompt() {
       }
       input.value = "";
       resizeTextarea(input);
+      clearAttachments("chat");
       state.autoScroll = true;
       showToast("已加入追问队列");
     } else {
       // 乐观立即上屏：直接把用户消息气泡增量追加到 #chatStream 底部（零重排、不重解析旧 Markdown），再展示 3D 魔方处理状态
       input.value = "";
       resizeTextarea(input);
+      clearAttachments("chat");
       state.autoScroll = true;
-      const pendingEntry = addPendingUserMessage(thread.id, text, thread.turns);
+      const pendingEntry = addPendingUserMessage(thread.id, displayText, thread.turns);
       state.livePhaseByThread.set(thread.id, `${providerName(thread.provider)} 正在处理…`);
       state.streamingText = "";
       state.streamingThought = "";
@@ -2531,6 +2738,7 @@ async function handleSendPrompt() {
           threadId: thread.id,
           cwd: stripWinLongPrefix(thread.cwd),
           text,
+          images,
           ...opts,
         });
         scheduleActiveThreadReload(650, { force: true });
@@ -2538,7 +2746,7 @@ async function handleSendPrompt() {
         if (pendingEntry) removePendingUserMessage(thread.id, pendingEntry.id);
         state.livePhaseByThread.delete(thread.id);
         if (state.activeThread?.id === thread.id) state.activeThread.live = false;
-        input.value = text;
+        input.value = rawText;
         resizeTextarea(input);
         renderChatHeader();
         renderChatStream({ forceDom: true });
@@ -2706,10 +2914,11 @@ async function handleCreateWorkspace() {
 
 async function submitNewTask() {
   const btn = $("submitNewTaskBtn");
-  const prompt = String($("newPromptInput")?.value || "").trim();
+  const rawPrompt = String($("newPromptInput")?.value || "").trim();
   const cwd = String($("newCwdInput")?.value || "").trim();
-  if (!prompt) {
-    showToast("请先输入任务指令");
+  const attachSnapshot = state.newAttachments.slice();
+  if (!rawPrompt && !attachSnapshot.length) {
+    showToast("请先输入任务指令或添加附件");
     return;
   }
   const provider = state.newProvider;
@@ -2717,13 +2926,17 @@ async function submitNewTask() {
   const profileId = matchedProfile?.id || (provider === "antigravity" ? "desktop" : "default");
 
   btn.disabled = true;
-  btn.textContent = "启动中…";
+  btn.textContent = attachSnapshot.length ? "上传并启动中…" : "启动中…";
   try {
+    const { images, extraText } = await uploadAndPrepareAttachments("", attachSnapshot);
+    const basePrompt = rawPrompt || (images.length && !extraText ? "请查看我上传的图片。" : "请查看我上传的附件。");
+    const prompt = `${basePrompt}${extraText}`.trim();
     const res = await apiPost("/api/thread/new", {
       provider,
       profileId,
       cwd,
       text: prompt,
+      images,
       model: state.newModel || "",
       effort: state.newEffort || "",
       permissionMode: state.newPermissionMode || "workspace",
@@ -2731,6 +2944,7 @@ async function submitNewTask() {
     const newThread = res?.thread || null;
     const newId = newThread?.id || res?.threadId || res?.id || "";
     $("newPromptInput").value = "";
+    clearAttachments("new");
     closeNewSheet();
     void refreshThreads();
     if (newId) {
@@ -3261,6 +3475,32 @@ function bindEvents() {
 
   $("sendBtn")?.addEventListener("click", () => void handleSendPrompt());
   $("stopBtn")?.addEventListener("click", () => void handleStopTurn());
+
+  $("chatAttachBtn")?.addEventListener("click", () => {
+    const fileInput = $("chatAttachInput");
+    if (fileInput) {
+      fileInput.value = "";
+      fileInput.click();
+    }
+  });
+  $("chatAttachInput")?.addEventListener("change", (e) => {
+    void addAttachments("chat", e.target?.files);
+  });
+  $("newAttachBtn")?.addEventListener("click", () => {
+    const fileInput = $("newAttachInput");
+    if (fileInput) {
+      fileInput.value = "";
+      fileInput.click();
+    }
+  });
+  $("newAttachInput")?.addEventListener("change", (e) => {
+    void addAttachments("new", e.target?.files);
+  });
+  document.addEventListener("click", (e) => {
+    const rmBtn = e.target.closest?.("[data-remove-attach]");
+    if (!rmBtn) return;
+    removeAttachment(rmBtn.dataset.attachTarget || "chat", rmBtn.dataset.removeAttach || "");
+  });
 
   $("lockConflictDock")?.addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-lock-action]");

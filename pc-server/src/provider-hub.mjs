@@ -3378,8 +3378,8 @@ export class ProviderHub {
       throw Object.assign(new Error("未收到任何文件"), { status: 400 });
     }
     const MAX_FILES = 10;
-    const MAX_SINGLE_BYTES = 15 * 1024 * 1024;
-    const MAX_TOTAL_BYTES = 20 * 1024 * 1024;
+    const MAX_SINGLE_BYTES = 40 * 1024 * 1024;
+    const MAX_TOTAL_BYTES = 60 * 1024 * 1024;
     if (list.length > MAX_FILES) {
       throw Object.assign(new Error(`单次最多上传 ${MAX_FILES} 个文件`), { status: 400 });
     }
@@ -3394,11 +3394,11 @@ export class ProviderHub {
       const rawBase64 = item.dataBase64.trim();
       const buf = rawBase64 ? Buffer.from(rawBase64, "base64") : Buffer.alloc(0);
       if (buf.length > MAX_SINGLE_BYTES) {
-        throw Object.assign(new Error(`文件 ${safeName} 超过 15 MB 上限`), { status: 413 });
+        throw Object.assign(new Error(`文件 ${safeName} 超过 40 MB 上限`), { status: 413 });
       }
       totalBytes += buf.length;
       if (totalBytes > MAX_TOTAL_BYTES) {
-        throw Object.assign(new Error("单次上传文件总大小超过 20 MB 上限"), { status: 413 });
+        throw Object.assign(new Error("单次上传文件总大小超过 60 MB 上限"), { status: 413 });
       }
       decodedItems.push({
         name: safeName,
