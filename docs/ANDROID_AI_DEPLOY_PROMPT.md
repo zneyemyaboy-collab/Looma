@@ -20,8 +20,9 @@
    - 如果没有：Windows 可用 `winget install --id Cloudflare.cloudflared`（或下载官方 `cloudflared-windows-amd64.exe` 放到 `Looma/tools/cloudflared.exe`）；macOS 可用 `brew install cloudflared`；若无法安装也没关系，后端支持免安装的 Pinggy 隧道兜底或纯 Wi-Fi 局域网直连。
 
 3. **启动 PC 端 Looma 控制中枢（后台守护）**
-   - 环境变量：`HOST=0.0.0.0`、`PORT=43310`、`AGENT_CONTROL_DISABLE_TELEMETRY=1`。
-   - Windows 上注意：如果使用 `fnm` / `nvm`，请使用真实 `node.exe` 安装路径（避免临时软链无法命中防火墙规则），并自动探测 Codex 桌面版 `codex.exe`、`agy.exe`、`dsh.cmd`（直接复用 `start-remote.ps1` 里的路径发现逻辑即可）。
+   - **Windows 推荐方式**：直接执行 `.\scripts\install-daemon.ps1` 注册独立后台常驻守护任务（`LoomaRemoteDaemon`，重启 AI 工具或关掉终端也不掉线，开机自启 + 隧道自动重连）；若只需临时前台运行，也可用 `.\start-remote.ps1`。
+   - **通用/手动方式环境变量**：`HOST=0.0.0.0`、`PORT=43310`、`AGENT_CONTROL_DISABLE_TELEMETRY=1`。
+   - Windows 上注意：如果使用 `fnm` / `nvm`，请使用真实 `node.exe` 安装路径（避免临时软链无法命中防火墙规则），并自动探测 Codex 桌面版 `codex.exe`、`agy.exe`、`dsh.cmd`（直接复用 `start-remote.ps1` / `scripts/looma-daemon.ps1` 里的路径发现逻辑即可）。
    - 验证 `http://127.0.0.1:43310/health?lite=1` 返回 `{"ok":true}`。
    - 若我的系统启用了防火墙且同 Wi-Fi 手机无法访问 `43310`，提示我确认后放行入站 TCP `43310`（Windows 可运行 `.\start-remote.ps1 -OpenFirewall`）。
 
