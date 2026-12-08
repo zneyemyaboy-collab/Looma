@@ -101,6 +101,9 @@ const state = {
   activeThread: null,
   queuedTurns: [],
   livePhaseByThread: new Map(),
+  livePlanByThread: new Map(),
+  planDockExpanded: false,
+  planDockDismissedSig: "",
   streamingText: "",
   streamingThought: "",
   streamingTurnId: "",
@@ -1462,12 +1465,288 @@ function shortFileTarget(rawPath) {
 function cleanToolDisplayName(rawName) {
   const s = String(rawName || "").trim();
   if (!s) return "Tool";
+  if (/^(?:update_steps|todowrite|todo_write|update_plan|task_plan)$/i.test(s)) return "Plan";
   if (/^read_file$|^view_file$|^view_code_item$/i.test(s)) return "Read";
   if (/^edit_file$|^write_file$|^replace_file_content$|^multi_replace_file_content$|apply_edits$/i.test(s)) return "Edit";
   if (/batch_search$|^grep_search$|^find_by_name$|^search_web$|quick_outline$|read_slices$/i.test(s)) return "Search";
   if (/^run_command$|run_checks$/i.test(s)) return "Bash";
   const stripped = s.replace(/^mcp_[a-z0-9_-]+?_(?:fast_)?/i, "").replace(/_/g, " ").trim();
   return stripped.length > 22 ? `${stripped.slice(0, 22)}…` : (stripped || s);
+}
+
+function isPlanToolName(rawName) {
+  return /^(?:update_steps|todowrite|todo_write|update_plan|task_plan|plan)$/i.test(String(rawName || "").trim());
+}
+
+function normalizePlanStatus(raw) {
+  const s = String(raw || "pending").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (s === "done" || s === "completed" || s === "complete" || s === "finished" || s === "success") return "done";
+  if (s === "in_progress" || s === "inprogress" || s === "running" || s === "active" || s === "working" || s === "doing") return "in_progress";
+  if (s === "failed" || s === "error") return "failed";
+  if (s === "skipped" || s === "cancelled" || s === "canceled") return "skipped";
+  return "pending";
+}
+
+function normalizePlanEntries(rawList) {
+  if (!Array.isArray(rawList)) return [];
+  const out = [];
+  for (const entry of rawList) {
+    if (!entry) continue;
+    if (typeof entry === "string") {
+      const title = entry.trim();
+      if (title) out.push({ title, status: "pending" });
+      continue;
+    }
+    if (typeof entry !== "object") continue;
+    const title = String(
+      entry.title
+      || entry.content
+      || entry.step
+      || entry.activeForm
+      || entry.text
+      || entry.label
+      || ""
+    ).replace(/\s+/g, " ").trim();
+    if (!title) continue;
+    out.push({
+      title,
+      status: normalizePlanStatus(entry.status || entry.state),
+    });
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function extractTruncatedPlanStepsFromText(rawStr) {
+  const s = String(rawStr || "");
+  if (!s || !/(?:title|content|step|status)/i.test(s)) return [];
+  // 还原双重转义的 JSON 字符串（例如 Antigravity transcript 中 args.steps 为字符串再被 compact 截断）
+  const unescaped = s.replace(/\\"/g, "\"").replace(/\\\\/g, "\\");
+  const out = [];
+  const objRe = /\{[^{}]*\}/g;
+  let m;
+  while ((m = objRe.exec(unescaped)) !== null) {
+    const chunk = m[0];
+    let parsed = null;
+    try {
+      parsed = JSON.parse(chunk);
+    } catch {
+      const tMatch = chunk.match(/"(?:title|content|step|text)"\s*:\s*"([^"]+)"/i);
+      const sMatch = chunk.match(/"(?:status|state)"\s*:\s*"([^"]+)"/i);
+      if (tMatch) parsed = { title: tMatch[1], status: sMatch ? sMatch[1] : "pending" };
+    }
+    if (parsed && typeof parsed === "object") {
+      const title = String(parsed.title || parsed.content || parsed.step || parsed.text || "").replace(/\s+/g, " ").trim();
+      if (title) {
+        out.push({
+          title,
+          status: normalizePlanStatus(parsed.status || parsed.state),
+        });
+      }
+    }
+    if (out.length >= 20) break;
+  }
+  return out;
+}
+
+function extractPlanStepsFromPayload(raw, depth = 0) {
+  if (!raw || depth > 3) return [];
+  if (Array.isArray(raw)) return normalizePlanEntries(raw);
+  if (typeof raw === "string") {
+    const parsed = parseMaybeJson(raw);
+    if (parsed) {
+      const res = extractPlanStepsFromPayload(parsed, depth + 1);
+      if (res.length) return res;
+    }
+    return extractTruncatedPlanStepsFromText(raw);
+  }
+  if (typeof raw === "object") {
+    const candidates = [raw.steps, raw.todos, raw.plan, raw.entries, raw.items, raw.update?.entries, raw.arguments, raw.input];
+    for (const c of candidates) {
+      if (!c) continue;
+      const res = extractPlanStepsFromPayload(c, depth + 1);
+      if (res.length) return res;
+    }
+  }
+  return [];
+}
+
+function summarizePlanSteps(steps) {
+  const list = Array.isArray(steps) ? steps : [];
+  const total = list.length;
+  const done = list.filter((s) => s.status === "done").length;
+  const skipped = list.filter((s) => s.status === "skipped").length;
+  const failed = list.filter((s) => s.status === "failed").length;
+  const current = list.find((s) => s.status === "in_progress") || null;
+  const nextPending = list.find((s) => s.status === "pending") || null;
+  const allDone = total > 0 && (done + skipped) === total;
+  const pct = total > 0 ? Math.round(((done + skipped) / total) * 100) : 0;
+  return { total, done, skipped, failed, current, nextPending, allDone, pct };
+}
+
+function planStepsSignature(steps) {
+  if (!Array.isArray(steps) || !steps.length) return "";
+  return steps.map((s) => `${s.status}:${s.title}`).join("|");
+}
+
+function extractLatestPlanFromThread(thread) {
+  const turns = Array.isArray(thread?.turns) ? thread.turns : [];
+  if (!turns.length) return null;
+  const lastTurnIdx = turns.length - 1;
+  const startIdx = Math.max(0, lastTurnIdx - 2);
+  for (let ti = lastTurnIdx; ti >= startIdx; ti -= 1) {
+    const turn = turns[ti];
+    const items = Array.isArray(turn?.items) ? turn.items : [];
+    for (let ii = items.length - 1; ii >= 0; ii -= 1) {
+      const it = items[ii];
+      if (!it || typeof it !== "object") continue;
+      const t = String(it.type || "");
+      const toolName = String(it.tool || it.name || it.toolName || "");
+      if (t === "plan" || ((t === "mcpToolCall" || t === "toolCall" || t === "toolUse") && isPlanToolName(toolName))) {
+        const steps = extractPlanStepsFromPayload(it.arguments ?? it.steps ?? it.entries ?? it.plan ?? it.todos ?? it.input);
+        if (steps.length) {
+          return {
+            steps,
+            turnId: turn.id || "",
+            isLatestTurn: ti === lastTurnIdx,
+            source: "history",
+          };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function updateLivePlanForThread(threadId, rawPayload, turnId = "") {
+  if (!threadId) return false;
+  const steps = extractPlanStepsFromPayload(rawPayload);
+  if (!steps.length) return false;
+  state.livePlanByThread.set(threadId, {
+    steps,
+    turnId: turnId || "",
+    updatedAt: Date.now(),
+    isLatestTurn: true,
+    source: "live",
+  });
+  return true;
+}
+
+function getActiveThreadPlan() {
+  const t = state.activeThread;
+  if (!t || !state.activeThreadId) return null;
+  const running = isThreadRunning(t);
+  const livePlan = state.livePlanByThread.get(t.id) || null;
+  const histPlan = extractLatestPlanFromThread(t);
+
+  let chosen = null;
+  if (livePlan?.steps?.length) {
+    if (!running && histPlan?.steps?.length && histPlan.isLatestTurn) {
+      // 回合结束后优先信任落盘后的完整历史状态（防止错过最后一次 done 推送）
+      const histSum = summarizePlanSteps(histPlan.steps);
+      const liveSum = summarizePlanSteps(livePlan.steps);
+      chosen = histSum.done >= liveSum.done ? histPlan : livePlan;
+    } else {
+      chosen = livePlan;
+    }
+  } else if (histPlan?.steps?.length) {
+    chosen = histPlan;
+  }
+
+  if (!chosen || !chosen.steps?.length) return null;
+  const sum = summarizePlanSteps(chosen.steps);
+  // 早期历史轮次已经全部完成的旧任务编排不再常驻吸底遮挡当前新对话
+  if (sum.allDone && !chosen.isLatestTurn && !running) return null;
+  return { ...chosen, summary: sum, running };
+}
+
+function renderTaskPlanChecklistHtml(steps, { compact = false } = {}) {
+  const list = Array.isArray(steps) ? steps : [];
+  if (!list.length) return "";
+  return `
+    <ul class="${compact ? "cc-plan-inline-list" : "task-plan-list"}">
+      ${list.map((s) => {
+        const st = s.status || "pending";
+        const iconHtml = st === "done"
+          ? `<span class="task-plan-icon is-done" aria-hidden="true">✓</span>`
+          : (st === "in_progress"
+            ? `<span class="task-plan-icon is-run" aria-hidden="true"></span>`
+            : (st === "failed"
+              ? `<span class="task-plan-icon is-fail" aria-hidden="true">✕</span>`
+              : (st === "skipped"
+                ? `<span class="task-plan-icon is-skip" aria-hidden="true">–</span>`
+                : `<span class="task-plan-icon is-pending" aria-hidden="true"></span>`)));
+        return `
+          <li class="task-plan-row is-${st}">
+            ${iconHtml}
+            <span class="task-plan-text">${escapeHtml(s.title)}</span>
+          </li>
+        `;
+      }).join("")}
+    </ul>
+  `;
+}
+
+function renderTaskPlanDock() {
+  const dock = $("taskPlanDock");
+  if (!dock) return;
+  if (!state.activeThreadId || (state.loadingThreadId && state.loadingThreadId === state.activeThreadId)) {
+    dock.hidden = true;
+    dock.innerHTML = "";
+    return;
+  }
+  const plan = getActiveThreadPlan();
+  if (!plan) {
+    dock.hidden = true;
+    dock.innerHTML = "";
+    return;
+  }
+  const { steps, summary, running } = plan;
+  const sig = `${state.activeThreadId}::${planStepsSignature(steps)}`;
+  if (summary.allDone && state.planDockDismissedSig === sig) {
+    dock.hidden = true;
+    dock.innerHTML = "";
+    return;
+  }
+
+  let headline = "";
+  let leadIcon = `<span class="task-plan-icon is-pending" aria-hidden="true"></span>`;
+  if (summary.allDone) {
+    headline = `已完成全部 ${summary.total} 步`;
+    leadIcon = `<span class="task-plan-icon is-done" aria-hidden="true">✓</span>`;
+  } else if (summary.current) {
+    headline = summary.current.title;
+    leadIcon = `<span class="task-plan-icon is-run" aria-hidden="true"></span>`;
+  } else if (summary.failed > 0 && !running) {
+    headline = `执行受阻（${summary.done}/${summary.total}）`;
+    leadIcon = `<span class="task-plan-icon is-fail" aria-hidden="true">✕</span>`;
+  } else if (summary.nextPending) {
+    headline = summary.nextPending.title;
+    leadIcon = running
+      ? `<span class="task-plan-icon is-run" aria-hidden="true"></span>`
+      : `<span class="task-plan-icon is-pending" aria-hidden="true"></span>`;
+  } else {
+    headline = `任务进度（${summary.done}/${summary.total}）`;
+  }
+
+  const expanded = Boolean(state.planDockExpanded);
+  dock.hidden = false;
+  dock.innerHTML = `
+    <div class="task-plan-card ${expanded ? "is-expanded" : ""} ${summary.allDone ? "is-all-done" : ""}" data-plan-sig="${escapeHtml(sig)}">
+      <div class="task-plan-progress-track" aria-hidden="true">
+        <div class="task-plan-progress-fill" style="width:${summary.pct}%"></div>
+      </div>
+      <div class="task-plan-bar" data-plan-toggle="1" role="button" tabindex="0" aria-expanded="${expanded ? "true" : "false"}">
+        ${leadIcon}
+        <span class="task-plan-kicker">${summary.allDone ? "任务完成" : "执行进度"}</span>
+        <span class="task-plan-headline">${escapeHtml(headline)}</span>
+        <span class="task-plan-count">${summary.done}/${summary.total}</span>
+        ${summary.allDone ? `<button type="button" class="task-plan-dismiss" data-plan-dismiss="${escapeHtml(sig)}" aria-label="收起已完成进度">×</button>` : ""}
+        <span class="task-plan-chevron" aria-hidden="true">${expanded ? "▾" : "▴"}</span>
+      </div>
+      ${expanded ? `<div class="task-plan-body">${renderTaskPlanChecklistHtml(steps)}</div>` : ""}
+    </div>
+  `;
 }
 
 function formatLivePhaseLabel(rawPhase, provider = "") {
@@ -1499,7 +1778,8 @@ function formatLivePhaseLabel(rawPhase, provider = "") {
   compact = compact.replace(/\bmcp_[a-z0-9_-]+\b/gi, (m) => cleanToolDisplayName(m));
   compact = compact.replace(/\bread_file\b/gi, "Read")
     .replace(/\bedit_file\b|\bwrite_file\b/gi, "Edit")
-    .replace(/\brun_command\b/gi, "Bash");
+    .replace(/\brun_command\b/gi, "Bash")
+    .replace(/\b(?:update_steps|todowrite|todo_write|update_plan)\b/gi, "Plan · 更新任务进度");
 
   if (compact.length > 44) {
     compact = `${compact.slice(0, 44)}…`;
@@ -1583,6 +1863,24 @@ function buildTraceItem(item) {
       isProse: false,
     };
   }
+  if (type === "plan") {
+    const planSteps = extractPlanStepsFromPayload(item.steps ?? item.entries ?? item.plan ?? item.todos);
+    if (!planSteps.length) return null;
+    const sum = summarizePlanSteps(planSteps);
+    return {
+      kind: "plan",
+      verb: "Plan",
+      target: sum.allDone
+        ? `已完成全部 ${sum.total} 步`
+        : (sum.current ? sum.current.title : `规划 ${sum.total} 个步骤`),
+      meta: `${sum.done}/${sum.total}`,
+      status: sum.allDone ? "done" : (sum.current ? "running" : "done"),
+      isFail: sum.failed > 0,
+      planSteps,
+      detail: "",
+      isProse: false,
+    };
+  }
   if (type === "mcpToolCall" || type === "toolCall" || type === "toolUse") {
     const rawTool = String(item.tool || item.name || item.toolName || "Tool").trim();
     const rawSt = String(item.status || "").toLowerCase();
@@ -1594,7 +1892,27 @@ function buildTraceItem(item) {
     let target = "";
     let meta = "";
 
-    if (verb === "Read") {
+    if (isPlanToolName(rawTool)) {
+      const planSteps = extractPlanStepsFromPayload(item.arguments ?? item.input);
+      if (planSteps.length) {
+        const sum = summarizePlanSteps(planSteps);
+        return {
+          kind: "plan",
+          verb: "Plan",
+          target: sum.allDone
+            ? `已完成全部 ${sum.total} 步`
+            : (sum.current ? sum.current.title : `规划 ${sum.total} 个步骤`),
+          meta: `${sum.done}/${sum.total}`,
+          status: isFail ? "failed" : (sum.allDone ? "done" : "done"),
+          isFail,
+          planSteps,
+          detail: "",
+          isProse: false,
+        };
+      }
+      kind = "plan";
+      target = "更新任务进度";
+    } else if (verb === "Read") {
       kind = "read";
       const p = argsObj?.Path || argsObj?.path || argsObj?.filePath || argsObj?.AbsolutePath || "";
       target = shortFileTarget(p) || "";
@@ -1653,6 +1971,9 @@ function buildTraceItem(item) {
 
 function renderClaudeStepRowHtml(tr) {
   const dotCls = tr.status === "running" ? "is-run" : (tr.isFail ? "is-fail" : "is-done");
+  const bodyHtml = tr.kind === "plan" && Array.isArray(tr.planSteps) && tr.planSteps.length
+    ? `<div class="cc-step-output is-plan">${renderTaskPlanChecklistHtml(tr.planSteps, { compact: true })}</div>`
+    : `<div class="cc-step-output"><span class="cc-elbow" aria-hidden="true">⎿</span><pre class="cc-step-pre">${escapeHtml(tr.detail)}</pre></div>`;
   return `
     <details class="cc-step-item">
       <summary>
@@ -1662,7 +1983,7 @@ function renderClaudeStepRowHtml(tr) {
         ${tr.meta ? `<span class="cc-step-meta">${escapeHtml(tr.meta)}</span>` : ""}
         ${tr.isFail ? `<span class="cc-step-badge is-fail">失败</span>` : ""}
       </summary>
-      <div class="cc-step-output"><span class="cc-elbow" aria-hidden="true">⎿</span><pre class="cc-step-pre">${escapeHtml(tr.detail)}</pre></div>
+      ${bodyHtml}
     </details>
   `;
 }
@@ -2823,8 +3144,12 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (data.streaming && typeof data.streaming.text === "string" && data.streaming.text && !state.streamingText) {
     state.streamingText = data.streaming.text;
   }
+  if (Array.isArray(data.plan) && data.plan.length) {
+    updateLivePlanForThread(threadId, data.plan, data.streaming?.turnId || "");
+  }
   renderChatHeader();
   renderChatStream();
+  renderTaskPlanDock();
   renderApprovalDock();
   renderQueuedStrip();
   if (forceScroll) scrollChatToBottomIfAuto(true);
@@ -2847,8 +3172,10 @@ function showHomeView({ pushState = false } = {}) {
   state.activityCursor = "";
   state.lastRenderedStreamKey = "";
   state.lockConflict = null;
+  state.planDockExpanded = false;
   clearLiveTurnBox();
   stopMobiusLoaderLoop();
+  renderTaskPlanDock();
   renderLockConflictDock();
   $("chatView").hidden = true;
   $("homeView").hidden = false;
@@ -2866,6 +3193,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   state.streamingTurnId = "";
   state.activityCursor = "";
   state.lastRenderedStreamKey = "";
+  state.planDockExpanded = false;
   if (state.lockConflict?.threadId !== threadId) {
     state.lockConflict = null;
   }
@@ -2915,6 +3243,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   }
   renderChatHeader();
   clearLiveTurnBox();
+  renderTaskPlanDock();
   $("chatStream").innerHTML = renderMobiusLoader("正在加载会话…");
   ensureMobiusLoaderLoop();
   renderApprovalDock();
@@ -3498,6 +3827,11 @@ function startLiveActivityPolling() {
                 if (srvThought) state.streamingThought = srvThought;
                 streamUpdated = true;
               }
+              if (Array.isArray(act.plan) && act.plan.length) {
+                if (updateLivePlanForThread(targetId, act.plan, act.streaming?.turnId || "")) {
+                  renderTaskPlanDock();
+                }
+              }
               if (streamUpdated || phaseText) {
                 renderChatHeader();
                 renderLiveTurn();
@@ -3686,6 +4020,11 @@ function connectSse() {
         renderThreadList();
       } else if (method === "item/started") {
         const it = params?.item || {};
+        if (it.type === "plan" || isPlanToolName(it.tool || it.name || it.toolName)) {
+          if (updateLivePlanForThread(tid, it.arguments ?? it.steps ?? it.plan ?? it.entries ?? it.input, state.streamingTurnId)) {
+            if (isActive) renderTaskPlanDock();
+          }
+        }
         const desc = it.type === "commandExecution"
           ? `执行命令 · ${summarizeCommand(it.command)}`
           : (it.type === "reasoning" ? "Codex 思考中…" : "Codex 执行工具…");
@@ -3697,6 +4036,10 @@ function connectSse() {
           }
         }
         renderThreadList();
+      } else if (method === "turn/plan/updated") {
+        if (updateLivePlanForThread(tid, params?.plan ?? params?.steps ?? params?.entries, params?.turnId || "")) {
+          if (isActive) renderTaskPlanDock();
+        }
       } else if (method === "item/agentMessage/delta" || method === "codex/event/agent_message_content_delta") {
         state.livePhaseByThread.set(tid, "Codex 回复中…");
         if (isActive) {
@@ -3752,7 +4095,17 @@ function connectSse() {
           scheduleLiveTurnRender(64);
         }
       }
+    } else if (evt.type === "acp_plan_update") {
+      const planPayload = evt.entries || evt.update?.entries || evt.steps || evt.plan;
+      if (updateLivePlanForThread(tid, planPayload, evt.turnId || "")) {
+        if (isActive) renderTaskPlanDock();
+      }
     } else if (evt.type === "tool_use" || evt.type === "acp_tool_update") {
+      if (evt.toolUse && isPlanToolName(evt.toolUse.name)) {
+        if (updateLivePlanForThread(tid, evt.toolUse.input ?? evt.toolUse.arguments, evt.turnId || "")) {
+          if (isActive) renderTaskPlanDock();
+        }
+      }
       const rawLabel = evt.update?.title || evt.toolUse?.name || "执行工具中…";
       state.livePhaseByThread.set(tid, formatLivePhaseLabel(rawLabel, evt.provider));
       if (isActive) {
@@ -4110,6 +4463,22 @@ function bindEvents() {
     } catch (err) {
       showToast(`操作失败：${err.message}`, 3500);
       btn.disabled = false;
+    }
+  });
+
+  $("taskPlanDock")?.addEventListener("click", (e) => {
+    const dismissBtn = e.target.closest("[data-plan-dismiss]");
+    if (dismissBtn) {
+      e.stopPropagation();
+      state.planDockDismissedSig = dismissBtn.dataset.planDismiss || "";
+      state.planDockExpanded = false;
+      renderTaskPlanDock();
+      return;
+    }
+    const toggle = e.target.closest("[data-plan-toggle]");
+    if (toggle) {
+      state.planDockExpanded = !state.planDockExpanded;
+      renderTaskPlanDock();
     }
   });
 

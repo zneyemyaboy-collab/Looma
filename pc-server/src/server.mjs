@@ -303,10 +303,13 @@ function compactThreadItemForMobile(item, isRecent) {
     return out;
   }
   if (type === "mcpToolCall" || type === "toolCall" || type === "toolUse") {
+    const rawToolName = String(item.tool || item.name || item.toolName || "工具");
+    const isPlanTool = /^(?:update_steps|todowrite|todo_write|update_plan)$/i.test(rawToolName.trim());
+    const effArgCap = isPlanTool ? (isRecent ? 6000 : 2000) : argCap;
     const out = {
       type,
       id: item.id,
-      tool: item.tool || item.name || item.toolName || "工具",
+      tool: rawToolName,
       status: item.status,
     };
     if (item.error) {
@@ -315,7 +318,7 @@ function compactThreadItemForMobile(item, isRecent) {
     }
     if (item.arguments !== undefined && item.arguments !== null) {
       const argStr = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments);
-      out.arguments = truncateCompactText(argStr, argCap);
+      out.arguments = truncateCompactText(argStr, effArgCap);
     }
     if (item.result !== undefined && item.result !== null) {
       const resStr = typeof item.result === "string" ? item.result : JSON.stringify(item.result);

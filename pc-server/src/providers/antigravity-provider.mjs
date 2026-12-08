@@ -358,6 +358,12 @@ export class AntigravityProvider {
         update: slimUpdate,
       });
     } else if (updateType === "plan") {
+      const planEntries = Array.isArray(update.entries) ? update.entries : [];
+      if (active && planEntries.length) {
+        active.planEntries = planEntries;
+        active.updatedAt = Math.floor(Date.now() / 1000);
+        active.seq = (active.seq || 0) + 1;
+      }
       this.#onEvent({
         type: "acp_plan_update",
         provider: "antigravity",
@@ -365,7 +371,7 @@ export class AntigravityProvider {
         rawId,
         threadId: compositeId,
         turnId: active?.turnId || "",
-        entries: update.entries || [],
+        entries: planEntries,
       });
     }
   }
@@ -724,6 +730,7 @@ export class AntigravityProvider {
         cursor,
         activity: null,
         streaming: null,
+        plan: null,
       };
     }
     const phase = (active?.phase && active.phase !== "Antigravity 执行中")
@@ -735,6 +742,7 @@ export class AntigravityProvider {
       ? activeDetail
       : (diskLive?.detail || activeDetail || "");
     const updatedAt = Math.max(active?.updatedAt || 0, diskLive?.updatedAt || 0) || Math.floor(Date.now() / 1000);
+    const plan = Array.isArray(active?.planEntries) && active.planEntries.length ? active.planEntries : null;
     return {
       live: true,
       cursor,
@@ -750,6 +758,7 @@ export class AntigravityProvider {
         text: active?.lastText || "",
         thought: active?.lastThought || (!active ? diskLive?.lastThought : "") || "",
       },
+      plan,
     };
   }
 
@@ -850,6 +859,7 @@ export class AntigravityProvider {
       activity: payload.activity,
       activityCursor: payload.cursor,
       streaming: payload.streaming,
+      plan: payload.plan || null,
       nativeQueuedTurns,
     };
   }
@@ -874,6 +884,7 @@ export class AntigravityProvider {
       live: payload.live,
       activity: payload.activity,
       streaming: payload.streaming,
+      plan: payload.plan || null,
       nativeQueuedTurns,
     };
   }

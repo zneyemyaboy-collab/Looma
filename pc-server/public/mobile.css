@@ -1197,6 +1197,234 @@ button, input, textarea, select {
   font-size: 13.5px;
 }
 
+/* 内嵌极简任务编排进度条（Antigravity / Claude Code 风格，可展开查看完整步骤清单） */
+.task-plan-dock {
+  padding: 4px 14px 4px;
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.task-plan-card {
+  position: relative;
+  border-radius: 13px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.03);
+}
+
+.task-plan-progress-track {
+  height: 2px;
+  width: 100%;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.task-plan-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.task-plan-card.is-all-done .task-plan-progress-fill {
+  background: var(--status-ok);
+}
+
+.task-plan-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  cursor: pointer;
+  user-select: none;
+  min-width: 0;
+}
+
+.task-plan-bar:active {
+  background: var(--surface-subtle);
+}
+
+.task-plan-kicker {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  letter-spacing: 0.01em;
+}
+
+.task-plan-headline {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.task-plan-count {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  padding: 1px 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.task-plan-card.is-all-done .task-plan-count {
+  color: var(--status-ok);
+}
+
+.task-plan-dismiss {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.task-plan-dismiss:active {
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+.task-plan-chevron {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.task-plan-body {
+  border-top: 1px solid var(--border);
+  padding: 6px 10px 8px;
+  max-height: 210px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.task-plan-list,
+.cc-plan-inline-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.task-plan-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.task-plan-row.is-in_progress {
+  background: var(--accent-soft);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.task-plan-row.is-done .task-plan-text {
+  color: var(--text-muted);
+  text-decoration: line-through;
+  text-decoration-color: rgba(128, 128, 128, 0.45);
+}
+
+.task-plan-row.is-skipped .task-plan-text {
+  color: var(--text-muted);
+  opacity: 0.75;
+  text-decoration: line-through;
+}
+
+.task-plan-row.is-failed .task-plan-text {
+  color: var(--status-wait);
+}
+
+.task-plan-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.task-plan-icon {
+  width: 14px;
+  height: 14px;
+  margin-top: 2px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.task-plan-bar > .task-plan-icon {
+  margin-top: 0;
+}
+
+.task-plan-icon.is-done {
+  background: var(--status-ok);
+  color: #ffffff;
+}
+
+.task-plan-icon.is-run {
+  width: 9px;
+  height: 9px;
+  margin: 4px 2.5px 0;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  animation: ccDotPulse 1.4s ease-in-out infinite;
+}
+
+.task-plan-bar > .task-plan-icon.is-run {
+  margin: 0 2.5px;
+}
+
+.task-plan-icon.is-pending {
+  width: 12px;
+  height: 12px;
+  margin: 3px 1px 0;
+  border: 1.5px solid var(--border);
+  background: transparent;
+}
+
+.task-plan-bar > .task-plan-icon.is-pending {
+  margin: 0 1px;
+}
+
+.task-plan-icon.is-fail {
+  background: var(--status-wait);
+  color: #ffffff;
+}
+
+.task-plan-icon.is-skip {
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+}
+
+.cc-step-output.is-plan {
+  display: block;
+  padding: 6px 8px;
+}
+
 /* 内嵌极简审批 / 提问卡片 */
 .approval-dock {
   padding: 8px 14px 4px;
