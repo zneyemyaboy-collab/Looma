@@ -568,10 +568,11 @@ function ensureAgentCubeLoop() {
 }
 
 function renderAgentWorkingIndicator(phaseText) {
+  const clean = formatLivePhaseLabel(phaseText, state.activeThread?.provider);
   return `
     <div class="live-phase-row">
       <canvas class="agent-cube-canvas" width="44" height="44" aria-hidden="true"></canvas>
-      <span class="live-phase-text">${escapeHtml(phaseText)}</span>
+      <span class="live-phase-text agent-working-text">${escapeHtml(clean)}</span>
     </div>
   `;
 }
@@ -923,7 +924,6 @@ async function refreshQuotas({ force = false } = {}) {
 function renderQuotaTrigger() {
   const btn = $("quotaBtn");
   const dot = $("quotaAlertDot");
-  if (!btn || !dot) return;
   const percents = [];
   let hasLowBalance = false;
   for (const q of state.quotas) {
@@ -931,16 +931,47 @@ function renderQuotaTrigger() {
     if (typeof rem === "number" && Number.isFinite(rem)) percents.push(rem);
     if (q?.provider === "deepseek" && q?.statusTone === "low") hasLowBalance = true;
   }
-  btn.classList.remove("is-warn", "is-low");
-  const minPct = percents.length ? Math.min(...percents) : 100;
-  if (minPct <= 15 || hasLowBalance) {
-    btn.classList.add("is-low");
-    dot.hidden = false;
-  } else if (minPct <= 35) {
-    btn.classList.add("is-warn");
-    dot.hidden = false;
-  } else {
-    dot.hidden = true;
+  if (btn && dot) {
+    btn.classList.remove("is-warn", "is-low");
+    const minPct = percents.length ? Math.min(...percents) : 100;
+    if (minPct <= 15 || hasLowBalance) {
+      btn.classList.add("is-low");
+      dot.hidden = false;
+    } else if (minPct <= 35) {
+      btn.classList.add("is-warn");
+      dot.hidden = false;
+    } else {
+      dot.hidden = true;
+    }
+  }
+
+  // 同步更新对话页顶栏额度胶囊（优先展示当前会话所属引擎的实时剩余额度/余额）
+  const chatBtn = $("chatQuotaBtn");
+  const chatLabel = $("chatQuotaLabel");
+  const chatDot = $("chatQuotaAlertDot");
+  if (chatBtn && chatLabel && chatDot) {
+    const activeProv = state.activeThread?.provider || "";
+    const curQ = (activeProv && state.quotas.find((item) => item.provider === activeProv)) || state.quotas[0] || null;
+    let labelText = "额度";
+    let tone = "";
+    if (curQ?.credits?.formatted) {
+      labelText = String(curQ.credits.formatted).trim();
+      if (curQ.statusTone === "low") tone = "is-low";
+      else if (curQ.statusTone === "warn") tone = "is-warn";
+    } else if (typeof curQ?.primary?.remainingPercent === "number" && Number.isFinite(curQ.primary.remainingPercent)) {
+      const rem = Math.round(curQ.primary.remainingPercent);
+      labelText = `${rem}%`;
+      if (rem <= 15) tone = "is-low";
+      else if (rem <= 35) tone = "is-warn";
+    }
+    chatLabel.textContent = labelText;
+    chatBtn.classList.remove("is-warn", "is-low");
+    if (tone) {
+      chatBtn.classList.add(tone);
+      chatDot.hidden = false;
+    } else {
+      chatDot.hidden = true;
+    }
   }
 }
 
@@ -1101,8 +1132,35 @@ function extractMediaFromText(rawText, threadId) {
   return found;
 }
 
+function renderUserMediaGridHtml(mediaItems) {
+  if (!Array.isArray(mediaItems) || !mediaItems.length) return "";
+  const isSingle = mediaItems.length === 1;
+  const tiles = mediaItems.map((item) => {
+    const title = item.caption || item.name || (item.kind === "video" ? "视频" : "图片");
+    const safeName = escapeHtml(item.name || "download");
+    const safeTitle = escapeHtml(title);
+    const safePrev = escapeHtml(item.previewUrl || "");
+    const safeDl = escapeHtml(item.downloadUrl || item.previewUrl || "");
+    if (item.kind === "video") {
+      return `
+        <div class="user-media-video-tile">
+          <video class="user-media-video" controls playsinline preload="metadata" src="${safePrev}"></video>
+        </div>
+      `;
+    }
+    return `
+      <button type="button" class="user-media-thumb-btn ${isSingle ? "is-single" : ""}" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}" title="${safeTitle}" aria-label="查看图片 ${safeTitle}">
+        <img class="user-media-thumb" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
+      </button>
+    `;
+  });
+  return `<div class="user-media-grid ${isSingle ? "is-single" : ""}">${tiles.join("")}</div>`;
+}
+
 function renderMediaCardsHtml(mediaItems) {
   if (!Array.isArray(mediaItems) || !mediaItems.length) return "";
+  const allImages = mediaItems.every((it) => it.kind !== "video");
+  const isGrid = allImages && mediaItems.length >= 2;
   const cards = mediaItems.map((item) => {
     const title = item.caption || item.name || (item.kind === "video" ? "视频" : "图片");
     const safeName = escapeHtml(item.name || "download");
@@ -1121,7 +1179,7 @@ function renderMediaCardsHtml(mediaItems) {
       `;
     }
     return `
-      <div class="media-card">
+      <div class="media-card ${isGrid ? "is-compact" : ""}">
         <button type="button" class="media-img-btn" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}">
           <img class="media-img" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
         </button>
@@ -1132,7 +1190,7 @@ function renderMediaCardsHtml(mediaItems) {
       </div>
     `;
   });
-  return `<div class="media-stack">${cards.join("")}</div>`;
+  return `<div class="media-stack ${isGrid ? "is-grid" : ""}">${cards.join("")}</div>`;
 }
 
 function triggerMediaDownload(url, fileName) {
@@ -1381,7 +1439,92 @@ function summarizeCommand(rawCmd) {
   if (!single) return "执行命令";
   const stripped = single.replace(/^.*?(?:pwsh|powershell|cmd|bash|sh)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*/i, "").trim();
   const display = stripped || single;
-  return display.length > 48 ? `${display.slice(0, 48)}…` : display;
+  return display.length > 42 ? `${display.slice(0, 42)}…` : display;
+}
+
+function shortFileTarget(rawPath) {
+  let clean = String(rawPath || "").trim();
+  if (!clean) return "";
+  clean = clean.replace(/^file:\/+/i, "").replace(/^\/+(?=[A-Za-z]:[\\/])/, "").replace(/#L\d+(?:-L?\d+)?$/i, "").replace(/[\\/]+$/, "");
+  try {
+    clean = decodeURIComponent(clean);
+  } catch {}
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  if (!parts.length) return "";
+  const base = parts[parts.length - 1];
+  const parent = parts.length >= 2 ? parts[parts.length - 2] : "";
+  if (parent && parent.length <= 16 && (parent.length + base.length) <= 32) {
+    return `${parent}/${base}`;
+  }
+  return base.length > 34 ? `${base.slice(0, 34)}…` : base;
+}
+
+function cleanToolDisplayName(rawName) {
+  const s = String(rawName || "").trim();
+  if (!s) return "Tool";
+  if (/^read_file$|^view_file$|^view_code_item$/i.test(s)) return "Read";
+  if (/^edit_file$|^write_file$|^replace_file_content$|^multi_replace_file_content$|apply_edits$/i.test(s)) return "Edit";
+  if (/batch_search$|^grep_search$|^find_by_name$|^search_web$|quick_outline$|read_slices$/i.test(s)) return "Search";
+  if (/^run_command$|run_checks$/i.test(s)) return "Bash";
+  const stripped = s.replace(/^mcp_[a-z0-9_-]+?_(?:fast_)?/i, "").replace(/_/g, " ").trim();
+  return stripped.length > 22 ? `${stripped.slice(0, 22)}…` : (stripped || s);
+}
+
+function formatLivePhaseLabel(rawPhase, provider = "") {
+  let text = String(rawPhase || "").replace(/\s+/g, " ").trim();
+  if (!text) return provider ? `${providerName(provider)} 正在处理…` : "正在处理…";
+
+  // 去掉前缀引擎名以便统一提取动作（如 "Antigravity · File /C:/.../mobile.js"）
+  const stripped = text.replace(/^(?:Antigravity|Codex|DeepSeek)\s*[·:\-]\s*/i, "").trim();
+
+  // 1. 识别 "File /C:/..." 或 "Read /C:/..." 等 ACP 文件事件
+  const fileActMatch = stripped.match(/^(?:File|Read|View|Open|Inspect)\s+(.+)$/i);
+  if (fileActMatch) {
+    const f = shortFileTarget(fileActMatch[1]);
+    return f ? `Read · ${f}` : "正在查阅文件…";
+  }
+  const editActMatch = stripped.match(/^(?:Edit|Write|Patch|Modify|Update|Save)\s+(.+)$/i);
+  if (editActMatch) {
+    const f = shortFileTarget(editActMatch[1]);
+    return f ? `Edit · ${f}` : "正在修改代码…";
+  }
+  const bashActMatch = stripped.match(/^(?:Run|Exec|Bash|Shell|Terminal|Command|执行命令)\s*[·:\-]?\s*(.+)$/i);
+  if (bashActMatch && !/^[正在]+/.test(bashActMatch[1])) {
+    return `Bash · ${summarizeCommand(bashActMatch[1])}`;
+  }
+
+  // 2. 替换文本中任意裸露的绝对长路径为短文件名，彻底杜绝路径撑爆屏幕
+  let compact = stripped.replace(/(?:file:\/\/\/)?(?:\/?[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var|opt|etc)\/)[^\s"'<>|）\]】]+/g, (m) => shortFileTarget(m) || m);
+  // 3. 缩短冗长的 mcp_* 工具名
+  compact = compact.replace(/\bmcp_[a-z0-9_-]+\b/gi, (m) => cleanToolDisplayName(m));
+  compact = compact.replace(/\bread_file\b/gi, "Read")
+    .replace(/\bedit_file\b|\bwrite_file\b/gi, "Edit")
+    .replace(/\brun_command\b/gi, "Bash");
+
+  if (compact.length > 44) {
+    compact = `${compact.slice(0, 44)}…`;
+  }
+  return compact || `${providerName(provider)} 正在处理…`;
+}
+
+function isThinkingPhaseText(phaseText) {
+  const s = String(phaseText || "").trim();
+  if (!s) return true;
+  return /^(?:(?:Antigravity|Codex|DeepSeek)\s*)?(?:正在)?(?:思考|处理|执行|准备|连接|启动)|thinking|reasoning/i.test(s)
+    && !/(?:Read|Edit|Bash|Search|命令|修改|查阅|调用|工具|回复)/i.test(s);
+}
+
+function parseMaybeJson(val) {
+  if (!val) return null;
+  if (typeof val === "object") return val;
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return null;
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
 }
 
 function buildTraceItem(item) {
@@ -1391,17 +1534,29 @@ function buildTraceItem(item) {
       ? item.summary.join("\n")
       : String(item.summary || item.content || item.text || "").trim();
     if (!text) return null;
-    return { label: "思考过程", stateText: "", isFail: false, detail: text, isProse: true };
+    return {
+      kind: "thinking",
+      verb: "Thinking",
+      target: "",
+      meta: "",
+      status: "done",
+      isFail: false,
+      detail: text,
+      isProse: true,
+    };
   }
   if (type === "commandExecution") {
     const cmd = String(item.command || "").trim();
     const out = String(item.aggregatedOutput || item.output || "").trim();
-    const status = String(item.status || "").toLowerCase();
-    const stateText = status === "failed" ? "失败" : (status === "inprogress" || status === "running" ? "运行中" : "完成");
+    const rawSt = String(item.status || "").toLowerCase();
+    const status = rawSt === "failed" ? "failed" : (rawSt === "inprogress" || rawSt === "running" ? "running" : "done");
     const detail = [cmd ? `$ ${cmd}` : "", out].filter(Boolean).join("\n\n");
     return {
-      label: `命令 · ${summarizeCommand(cmd)}`,
-      stateText,
+      kind: "bash",
+      verb: "Bash",
+      target: summarizeCommand(cmd),
+      meta: "",
+      status,
       isFail: status === "failed",
       detail: detail || "无输出",
       isProse: false,
@@ -1409,38 +1564,138 @@ function buildTraceItem(item) {
   }
   if (type === "fileChange" || type === "patch") {
     const changes = Array.isArray(item.changes) ? item.changes : [];
-    const paths = changes.map((c) => shortDirName(c.path || c.filePath || "")).filter(Boolean);
-    const label = paths.length
-      ? `修改文件 · ${paths.slice(0, 2).join(", ")}${paths.length > 2 ? ` 等 ${paths.length} 个` : ""}`
-      : `修改文件 · ${shortDirName(item.path || item.filePath || "代码改动")}`;
+    const paths = changes.map((c) => shortFileTarget(c.path || c.filePath || "")).filter(Boolean);
+    const target = paths.length
+      ? `${paths.slice(0, 2).join(", ")}${paths.length > 2 ? ` +${paths.length - 2}` : ""}`
+      : shortFileTarget(item.path || item.filePath || "代码改动");
     const detail = changes.length
       ? changes.map((c) => `--- ${c.path || c.filePath || ""}\n${c.diff || c.patch || ""}`).join("\n\n")
       : String(item.diff || item.patch || item.text || "").trim();
+    const isFail = String(item.status || "").toLowerCase() === "failed";
     return {
-      label,
-      stateText: item.status === "failed" ? "失败" : "已改",
-      isFail: item.status === "failed",
+      kind: "edit",
+      verb: "Edit",
+      target,
+      meta: "",
+      status: isFail ? "failed" : "done",
+      isFail,
       detail: detail || "已更新文件",
       isProse: false,
     };
   }
   if (type === "mcpToolCall" || type === "toolCall" || type === "toolUse") {
-    const tool = String(item.tool || item.name || item.toolName || "工具").trim();
-    const status = String(item.status || "").toLowerCase();
-    const stateText = status === "failed" || item.error ? "失败" : (status === "inprogress" || status === "running" ? "运行中" : "完成");
+    const rawTool = String(item.tool || item.name || item.toolName || "Tool").trim();
+    const rawSt = String(item.status || "").toLowerCase();
+    const isFail = rawSt === "failed" || Boolean(item.error);
+    const status = isFail ? "failed" : (rawSt === "inprogress" || rawSt === "running" ? "running" : "done");
+    const argsObj = parseMaybeJson(item.arguments);
+    const verb = cleanToolDisplayName(rawTool);
+    let kind = "tool";
+    let target = "";
+    let meta = "";
+
+    if (verb === "Read") {
+      kind = "read";
+      const p = argsObj?.Path || argsObj?.path || argsObj?.filePath || argsObj?.AbsolutePath || "";
+      target = shortFileTarget(p) || "";
+      if (argsObj?.StartLine && argsObj?.EndLine) {
+        meta = `L${argsObj.StartLine}–${argsObj.EndLine}`;
+      }
+    } else if (verb === "Edit") {
+      kind = "edit";
+      if (Array.isArray(argsObj?.edits) && argsObj.edits.length) {
+        const names = argsObj.edits.map((e) => shortFileTarget(e?.path || "")).filter(Boolean);
+        target = names.length ? `${names.slice(0, 2).join(", ")}${names.length > 2 ? ` +${names.length - 2}` : ""}` : `${argsObj.edits.length} files`;
+      } else {
+        target = shortFileTarget(argsObj?.Path || argsObj?.path || argsObj?.TargetFile || "") || "";
+      }
+    } else if (verb === "Search") {
+      kind = "search";
+      if (Array.isArray(argsObj?.queries) && argsObj.queries.length) {
+        const firstPat = String(argsObj.queries[0]?.pattern || "").trim();
+        target = argsObj.queries.length > 1
+          ? `${firstPat.slice(0, 22)}${firstPat.length > 22 ? "…" : ""} (+${argsObj.queries.length - 1})`
+          : (firstPat.length > 34 ? `${firstPat.slice(0, 34)}…` : firstPat);
+      } else if (Array.isArray(argsObj?.paths) && argsObj.paths.length) {
+        target = `${shortFileTarget(argsObj.paths[0])}${argsObj.paths.length > 1 ? ` +${argsObj.paths.length - 1}` : ""}`;
+      } else {
+        const q = String(argsObj?.Query || argsObj?.query || argsObj?.pattern || argsObj?.toolSummary || "").trim();
+        target = q.length > 36 ? `${q.slice(0, 36)}…` : q;
+      }
+    } else if (verb === "Bash") {
+      kind = "bash";
+      const cmd = argsObj?.CommandLine || argsObj?.command || (Array.isArray(argsObj?.commands) ? argsObj.commands[0]?.command : "") || "";
+      target = cmd ? summarizeCommand(cmd) : (argsObj?.toolSummary || "");
+    } else {
+      const hint = argsObj?.toolSummary || argsObj?.path || argsObj?.Path || argsObj?.query || "";
+      target = typeof hint === "string" && hint.trim()
+        ? (/[\\/]/.test(hint) ? shortFileTarget(hint) : (hint.length > 32 ? `${hint.slice(0, 32)}…` : hint))
+        : "";
+    }
+
     const argStr = item.arguments ? (typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments, null, 2)) : "";
     const resStr = item.error
       ? `错误：${typeof item.error === "string" ? item.error : JSON.stringify(item.error)}`
       : (item.result ? (typeof item.result === "string" ? item.result : JSON.stringify(item.result, null, 2)).slice(0, 2000) : "");
     return {
-      label: `工具 · ${tool}`,
-      stateText,
-      isFail: status === "failed" || Boolean(item.error),
+      kind,
+      verb,
+      target,
+      meta,
+      status,
+      isFail,
       detail: [argStr ? `参数:\n${argStr.slice(0, 800)}` : "", resStr ? `结果:\n${resStr}` : ""].filter(Boolean).join("\n\n") || "已执行",
       isProse: false,
     };
   }
   return null;
+}
+
+function renderClaudeStepRowHtml(tr) {
+  const dotCls = tr.status === "running" ? "is-run" : (tr.isFail ? "is-fail" : "is-done");
+  return `
+    <details class="cc-step-item">
+      <summary>
+        <span class="cc-dot ${dotCls}" aria-hidden="true"></span>
+        <span class="cc-step-verb">${escapeHtml(tr.verb)}</span>
+        ${tr.target ? `<span class="cc-step-target">${escapeHtml(tr.target)}</span>` : ""}
+        ${tr.meta ? `<span class="cc-step-meta">${escapeHtml(tr.meta)}</span>` : ""}
+        ${tr.isFail ? `<span class="cc-step-badge is-fail">失败</span>` : ""}
+      </summary>
+      <div class="cc-step-output"><span class="cc-elbow" aria-hidden="true">⎿</span><pre class="cc-step-pre">${escapeHtml(tr.detail)}</pre></div>
+    </details>
+  `;
+}
+
+function summarizeStepKinds(steps) {
+  const counts = new Map();
+  for (const s of steps) {
+    const key = s.verb || "Tool";
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  return Array.from(counts.entries())
+    .slice(0, 3)
+    .map(([k, n]) => (n > 1 ? `${k} ×${n}` : k))
+    .join(" · ");
+}
+
+function renderClaudeThinkingHtml(text, { isLive = false, showCube = false, label = "思考过程" } = {}) {
+  const previewLine = String(text || "").replace(/\s+/g, " ").trim();
+  const shortPreview = previewLine.length > 42 ? `${previewLine.slice(0, 42)}…` : previewLine;
+  const iconHtml = showCube
+    ? `<canvas class="agent-cube-canvas is-inline" width="44" height="44" aria-hidden="true"></canvas>`
+    : `<span class="cc-think-glyph" aria-hidden="true">✦</span>`;
+  return `
+    <details class="cc-thinking ${isLive ? "is-live" : ""}">
+      <summary>
+        ${iconHtml}
+        <span class="cc-think-label ${showCube ? "live-phase-text" : ""}">${escapeHtml(label)}</span>
+        ${!showCube && shortPreview ? `<span class="cc-think-preview">${escapeHtml(shortPreview)}</span>` : ""}
+        <span class="cc-chevron" aria-hidden="true">▸</span>
+      </summary>
+      <div class="cc-thinking-body">${escapeHtml(text)}</div>
+    </details>
+  `;
 }
 
 function threadPendingCount(thread) {
@@ -1496,7 +1751,8 @@ function renderThreadList() {
   const renderRow = (t, bucket) => {
     const title = String(t.name || t.title || "未命名任务").trim();
     const dir = shortDirName(t.cwd);
-    const phase = state.livePhaseByThread.get(t.id) || "";
+    const rawPhase = state.livePhaseByThread.get(t.id) || "";
+    const phase = rawPhase ? formatLivePhaseLabel(rawPhase, t.provider) : "";
     const pendingCnt = threadPendingCount(t);
     const dotCls = bucket === "waiting"
       ? "is-waiting"
@@ -1613,6 +1869,7 @@ function renderChatHeader() {
 
   const stopBtn = $("stopBtn");
   if (stopBtn) stopBtn.hidden = !running;
+  renderQuotaTrigger();
   renderChatControlChips();
   updateComposerButtons();
 }
@@ -1634,24 +1891,28 @@ function countMatchingUserMessages(turns, normTarget, threadId) {
   return count;
 }
 
-function addPendingUserMessage(threadId, text, currentTurns = []) {
+function addPendingUserMessage(threadId, text, currentTurns = [], extra = {}) {
   const clean = String(text || "").trim();
   const norm = normalizeMsgText(clean);
-  if (!threadId || !norm) return null;
+  const media = Array.isArray(extra?.media) ? extra.media : [];
+  if (!threadId || (!norm && !media.length)) return null;
   const list = state.pendingUserMessages.get(threadId) || [];
   // 避免短时间内重复插入同一条待确认消息（如排队转正 + 手动发送重叠）
-  const dup = list.find((e) => e.normText === norm && (Date.now() - e.sentAt) < 1200);
+  const dup = norm ? list.find((e) => e.normText === norm && (Date.now() - e.sentAt) < 1200) : null;
   if (dup) return dup;
   const turns = Array.isArray(currentTurns) ? currentTurns : [];
-  const samePending = list.filter((e) => e.normText === norm).length;
+  const samePending = norm ? list.filter((e) => e.normText === norm).length : 0;
+  const displayText = typeof extra?.displayText === "string" ? extra.displayText.trim() : clean;
   const entry = {
     id: `pm_${++pendingMsgSeq}_${Date.now()}`,
     threadId,
     text: clean,
+    displayText,
+    media,
     normText: norm,
     sentAt: Date.now(),
     baseTurnCount: turns.length,
-    baseMatchCount: countMatchingUserMessages(turns, norm, threadId) + samePending,
+    baseMatchCount: norm ? (countMatchingUserMessages(turns, norm, threadId) + samePending) : 0,
   };
   list.push(entry);
   state.pendingUserMessages.set(threadId, list);
@@ -1704,7 +1965,12 @@ function reconcilePendingUserMessages(thread, turns) {
 }
 
 function renderOptimisticBubbleHtml(entry) {
-  return `<div class="msg-user-wrap is-optimistic" data-pending-id="${escapeHtml(entry.id)}"><div class="msg-user"><div class="msg-user-text">${escapeHtml(entry.text)}</div></div></div>`;
+  const mediaHtml = renderUserMediaGridHtml(entry.media || []);
+  const shownText = String(entry.displayText ?? entry.text ?? "").trim();
+  const bubbleHtml = shownText
+    ? `<div class="msg-user"><div class="msg-user-text">${escapeHtml(shownText)}</div></div>`
+    : "";
+  return `<div class="msg-user-wrap is-optimistic" data-pending-id="${escapeHtml(entry.id)}">${mediaHtml}${bubbleHtml}</div>`;
 }
 
 function setThreadCache(threadId, data) {
@@ -1762,16 +2028,59 @@ function renderChatStream({ forceDom = false } = {}) {
 
     const flushTraces = () => {
       if (!pendingTraces.length) return;
-      parts.push(`<div class="trace-group">${pendingTraces.map((tr) => `
-        <details class="trace-pill">
-          <summary>
-            <span class="trace-chevron">▸</span>
-            <span class="trace-label">${escapeHtml(tr.label)}</span>
-            ${tr.stateText ? `<span class="trace-state ${tr.isFail ? "is-fail" : ""}">${escapeHtml(tr.stateText)}</span>` : ""}
-          </summary>
-          <div class="trace-detail ${tr.isProse ? "is-prose" : ""}">${escapeHtml(tr.detail)}</div>
-        </details>
-      `).join("")}</div>`);
+      let stepBuf = [];
+      const flushSteps = () => {
+        if (!stepBuf.length) return;
+        const hasRunning = stepBuf.some((s) => s.status === "running");
+        if (stepBuf.length >= 2 && !hasRunning) {
+          const hasAnyFail = stepBuf.some((s) => s.isFail);
+          const breakdown = summarizeStepKinds(stepBuf);
+          parts.push(`
+            <details class="cc-steps-group">
+              <summary>
+                <span class="cc-dot ${hasAnyFail ? "is-fail" : "is-done"}" aria-hidden="true"></span>
+                <span class="cc-group-title">已执行 ${stepBuf.length} 步</span>
+                ${breakdown ? `<span class="cc-group-meta">${escapeHtml(breakdown)}</span>` : ""}
+                <span class="cc-chevron" aria-hidden="true">▸</span>
+              </summary>
+              <div class="cc-step-list">${stepBuf.map(renderClaudeStepRowHtml).join("")}</div>
+            </details>
+          `);
+        } else if (stepBuf.length >= 3 && hasRunning) {
+          const activeSteps = stepBuf.filter((s) => s.status === "running");
+          const doneSteps = stepBuf.filter((s) => s.status !== "running");
+          if (doneSteps.length) {
+            const breakdown = summarizeStepKinds(doneSteps);
+            parts.push(`
+              <details class="cc-steps-group">
+                <summary>
+                  <span class="cc-dot is-done" aria-hidden="true"></span>
+                  <span class="cc-group-title">已完成 ${doneSteps.length} 步</span>
+                  ${breakdown ? `<span class="cc-group-meta">${escapeHtml(breakdown)}</span>` : ""}
+                  <span class="cc-chevron" aria-hidden="true">▸</span>
+                </summary>
+                <div class="cc-step-list">${doneSteps.map(renderClaudeStepRowHtml).join("")}</div>
+              </details>
+            `);
+          }
+          if (activeSteps.length) {
+            parts.push(`<div class="cc-step-list is-flat">${activeSteps.map(renderClaudeStepRowHtml).join("")}</div>`);
+          }
+        } else {
+          parts.push(`<div class="cc-step-list is-flat">${stepBuf.map(renderClaudeStepRowHtml).join("")}</div>`);
+        }
+        stepBuf = [];
+      };
+
+      for (const tr of pendingTraces) {
+        if (tr.kind === "thinking") {
+          flushSteps();
+          parts.push(renderClaudeThinkingHtml(tr.detail, { isLive: false, showCube: false, label: "思考过程" }));
+        } else {
+          stepBuf.push(tr);
+        }
+      }
+      flushSteps();
       pendingTraces = [];
     };
 
@@ -1780,8 +2089,12 @@ function renderChatStream({ forceDom = false } = {}) {
         flushTraces();
         const { text: uText, media: uMedia } = extractUserMessageParts(item, t.id);
         if (uText || uMedia.length) {
-          const textHtml = uText ? `<div class="msg-user-text">${escapeHtml(uText)}</div>` : "";
-          parts.push(`<div class="msg-user-wrap"><div class="msg-user">${textHtml}${renderMediaCardsHtml(uMedia)}</div></div>`);
+          const isPlaceholderOnly = uMedia.length > 0 && /^(?:请查看我上传的图片。|请查看我上传的附件。)$/.test(uText.trim());
+          const mediaHtml = renderUserMediaGridHtml(uMedia);
+          const bubbleHtml = (!isPlaceholderOnly && uText)
+            ? `<div class="msg-user"><div class="msg-user-text">${escapeHtml(uText)}</div></div>`
+            : "";
+          parts.push(`<div class="msg-user-wrap">${mediaHtml}${bubbleHtml}</div>`);
         }
         continue;
       }
@@ -1851,48 +2164,84 @@ function renderLiveTurn() {
     return;
   }
   const running = isThreadRunning(t);
-  const phase = state.livePhaseByThread.get(t.id) || (running ? `${providerName(t.provider)} 正在处理…` : "");
+  const rawPhase = state.livePhaseByThread.get(t.id) || (running ? `${providerName(t.provider)} 正在处理…` : "");
+  const phase = formatLivePhaseLabel(rawPhase, t.provider);
   const thoughtTrim = state.streamingThought.trim();
   const textTrim = state.streamingText.trim();
-  const hasStream = Boolean(textTrim || thoughtTrim);
+
+  // 若最新 turn 已把同一段思考内容落盘到 #chatStream，避免再重复渲染一份
+  let thoughtAlreadyPersisted = false;
+  if (thoughtTrim) {
+    const turns = Array.isArray(t.turns) ? t.turns : [];
+    const lastTurn = turns.length ? turns[turns.length - 1] : null;
+    const lastItems = Array.isArray(lastTurn?.items) ? lastTurn.items : [];
+    for (let i = lastItems.length - 1; i >= 0; i -= 1) {
+      const it = lastItems[i];
+      if (it?.type === "reasoning") {
+        const persisted = Array.isArray(it.summary)
+          ? it.summary.join("\n").trim()
+          : String(it.summary || it.content || it.text || "").trim();
+        if (persisted && persisted === thoughtTrim) thoughtAlreadyPersisted = true;
+        break;
+      }
+    }
+  }
+  const showThought = Boolean(thoughtTrim && !thoughtAlreadyPersisted);
+  const hasStream = Boolean(textTrim || showThought);
 
   if (!running && !hasStream) {
     clearLiveTurnBox();
     return;
   }
 
-  let bodyEl = box.querySelector(":scope > .live-stream-body");
+  let thoughtSlot = box.querySelector(":scope > .live-thought-slot");
+  let textSlot = box.querySelector(":scope > .live-text-slot");
   let workEl = box.querySelector(":scope > .live-working-slot");
-  if (!bodyEl || !workEl) {
-    box.innerHTML = `<div class="live-stream-body"></div><div class="live-working-slot"></div>`;
-    bodyEl = box.querySelector(":scope > .live-stream-body");
+  if (!thoughtSlot || !textSlot || !workEl) {
+    box.innerHTML = `<div class="live-thought-slot"></div><div class="live-text-slot"></div><div class="live-working-slot"></div>`;
+    thoughtSlot = box.querySelector(":scope > .live-thought-slot");
+    textSlot = box.querySelector(":scope > .live-text-slot");
     workEl = box.querySelector(":scope > .live-working-slot");
     state.lastLiveBodyHtml = "";
   }
 
-  const bodyChunks = [];
-  if (thoughtTrim) {
-    bodyChunks.push(`
-      <details class="trace-pill">
-        <summary>
-          <span class="trace-chevron">▸</span>
-          <span class="trace-label">正在思考…</span>
-        </summary>
-        <div class="trace-detail is-prose">${escapeHtml(thoughtTrim)}</div>
-      </details>
-    `);
-  }
-  if (textTrim) {
-    const streamMedia = extractMediaFromText(state.streamingText, t.id);
-    bodyChunks.push(`<div class="msg-agent">${renderMarkdown(state.streamingText)}${renderMediaCardsHtml(streamMedia)}</div>`);
-  }
-  const nextBodyHtml = bodyChunks.join("");
-  if (nextBodyHtml !== state.lastLiveBodyHtml) {
-    bodyEl.innerHTML = nextBodyHtml;
-    state.lastLiveBodyHtml = nextBodyHtml;
+  // 合并「正在思考」与底部魔方状态：当模型处于思考态且尚无正文输出时，魔方直接嵌在思考栏，杜绝“两个正在思考”！
+  const mergeCubeIntoThinking = Boolean(running && showThought && !textTrim && isThinkingPhaseText(phase));
+
+  if (showThought) {
+    const existingDetails = thoughtSlot.querySelector("details.cc-thinking");
+    const wantLabel = mergeCubeIntoThinking ? "正在思考…" : "思考过程";
+    const hadCube = Boolean(existingDetails?.querySelector(".agent-cube-canvas"));
+    if (existingDetails && hadCube === mergeCubeIntoThinking) {
+      const lbl = existingDetails.querySelector(".cc-think-label");
+      const body = existingDetails.querySelector(".cc-thinking-body");
+      if (lbl && lbl.textContent !== wantLabel) lbl.textContent = wantLabel;
+      if (body && body.textContent !== thoughtTrim) body.textContent = thoughtTrim;
+    } else {
+      const wasOpen = Boolean(existingDetails?.open);
+      thoughtSlot.innerHTML = renderClaudeThinkingHtml(thoughtTrim, {
+        isLive: mergeCubeIntoThinking,
+        showCube: mergeCubeIntoThinking,
+        label: wantLabel,
+      });
+      const nextDetails = thoughtSlot.querySelector("details.cc-thinking");
+      if (nextDetails && wasOpen) nextDetails.open = true;
+      const c = thoughtSlot.querySelector(".agent-cube-canvas");
+      if (c) drawAgentCubeFrame(c, performance.now());
+    }
+  } else if (thoughtSlot.innerHTML) {
+    thoughtSlot.innerHTML = "";
   }
 
-  if (running) {
+  const nextTextHtml = textTrim
+    ? `<div class="msg-agent">${renderMarkdown(state.streamingText)}${renderMediaCardsHtml(extractMediaFromText(state.streamingText, t.id))}</div>`
+    : "";
+  if (nextTextHtml !== state.lastLiveBodyHtml) {
+    textSlot.innerHTML = nextTextHtml;
+    state.lastLiveBodyHtml = nextTextHtml;
+  }
+
+  if (running && !mergeCubeIntoThinking) {
     const existingCanvas = workEl.querySelector(".agent-cube-canvas");
     const existingLabel = workEl.querySelector(".agent-working-text");
     if (existingCanvas && existingLabel) {
@@ -1904,8 +2253,12 @@ function renderLiveTurn() {
     }
     box.hidden = false;
     ensureAgentCubeLoop();
+  } else if (running && mergeCubeIntoThinking) {
+    if (workEl.innerHTML) workEl.innerHTML = "";
+    box.hidden = false;
+    ensureAgentCubeLoop();
   } else {
-    workEl.innerHTML = "";
+    if (workEl.innerHTML) workEl.innerHTML = "";
     stopAgentCubeLoop();
     box.hidden = false;
   }
@@ -2141,13 +2494,18 @@ function renderAttachStrip(target) {
   strip.hidden = false;
   strip.innerHTML = list.map((item) => {
     const isImg = item.isImage && item.previewUrl;
+    if (isImg) {
+      return `
+        <div class="attach-chip is-image" data-attach-id="${escapeHtml(item.id)}" title="${escapeHtml(item.name)}">
+          <img class="attach-thumb-sq" src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.name)}" />
+          <button type="button" class="attach-remove" data-remove-attach="${escapeHtml(item.id)}" data-attach-target="${target}" aria-label="移除图片">×</button>
+        </div>
+      `;
+    }
     const icon = item.isVideo ? "🎬" : item.isAudio ? "🎵" : "📎";
-    const mediaHtml = isImg
-      ? `<img class="attach-thumb" src="${escapeHtml(item.previewUrl)}" alt="${escapeHtml(item.name)}" />`
-      : `<span class="attach-icon-box" aria-hidden="true">${icon}</span>`;
     return `
       <div class="attach-chip" data-attach-id="${escapeHtml(item.id)}">
-        ${mediaHtml}
+        <span class="attach-icon-box" aria-hidden="true">${icon}</span>
         <div class="attach-meta">
           <span class="attach-name">${escapeHtml(item.name)}</span>
           <span class="attach-size">${escapeHtml(formatAttachBytes(item.size))}</span>
@@ -2709,9 +3067,17 @@ async function handleSendPrompt() {
     const { images, extraText } = await uploadAndPrepareAttachments(thread.id, attachSnapshot);
     const baseText = rawText || (images.length && !extraText ? "请查看我上传的图片。" : "请查看我上传的附件。");
     const text = `${baseText}${extraText}`.trim();
-    const displayText = attachSnapshot.length
-      ? `${baseText}\n${attachSnapshot.map((a) => `[${a.isImage ? "图片" : a.isVideo ? "视频" : "附件"}: ${a.name}]`).join(" ")}`
-      : baseText;
+    const optimisticMedia = images.map((img) => ({
+      kind: "image",
+      previewUrl: img.dataUrl,
+      downloadUrl: img.dataUrl,
+      name: img.name || "image.jpg",
+    }));
+    const nonImgLabels = attachSnapshot
+      .filter((a) => !a.isImage)
+      .map((a) => `[${a.isVideo ? "视频" : a.isAudio ? "音频" : "附件"}: ${a.name}]`)
+      .join(" ");
+    const displayText = [rawText, nonImgLabels].filter(Boolean).join("\n");
 
     if (running) {
       // 运行中优先实时引导（steer: true），立即乐观上屏；若该智能体不支持实时引导则自动降级排队
@@ -2721,7 +3087,10 @@ async function handleSendPrompt() {
       resizeTextarea(input);
       clearAttachments("chat");
       state.autoScroll = true;
-      const pendingEntry = addPendingUserMessage(thread.id, displayText, thread.turns);
+      const pendingEntry = addPendingUserMessage(thread.id, baseText, thread.turns, {
+        displayText: displayText || (optimisticMedia.length ? "" : baseText),
+        media: optimisticMedia,
+      });
       const stream = $("chatStream");
       if (stream && pendingEntry && state.loadingThreadId !== thread.id) {
         stream.insertAdjacentHTML("beforeend", renderOptimisticBubbleHtml(pendingEntry));
@@ -2771,7 +3140,10 @@ async function handleSendPrompt() {
       resizeTextarea(input);
       clearAttachments("chat");
       state.autoScroll = true;
-      const pendingEntry = addPendingUserMessage(thread.id, displayText, thread.turns);
+      const pendingEntry = addPendingUserMessage(thread.id, baseText, thread.turns, {
+        displayText: displayText || (optimisticMedia.length ? "" : baseText),
+        media: optimisticMedia,
+      });
       state.livePhaseByThread.set(thread.id, `${providerName(thread.provider)} 正在处理…`);
       state.streamingText = "";
       state.streamingThought = "";
@@ -3100,7 +3472,8 @@ function startLiveActivityPolling() {
 
             if (act.live) {
               if (state.activeThread) state.activeThread.live = true;
-              const phaseText = String(act.activity?.phase || "").trim();
+              const rawPhaseText = String(act.activity?.phase || "").trim();
+              const phaseText = rawPhaseText ? formatLivePhaseLabel(rawPhaseText, state.activeThread?.provider) : "";
               if (phaseText) {
                 state.livePhaseByThread.set(targetId, phaseText);
               } else if (!state.livePhaseByThread.has(targetId)) {
@@ -3380,8 +3753,8 @@ function connectSse() {
         }
       }
     } else if (evt.type === "tool_use" || evt.type === "acp_tool_update") {
-      const label = evt.update?.title || evt.toolUse?.name || "执行工具中…";
-      state.livePhaseByThread.set(tid, `${pName} · ${label}`);
+      const rawLabel = evt.update?.title || evt.toolUse?.name || "执行工具中…";
+      state.livePhaseByThread.set(tid, formatLivePhaseLabel(rawLabel, evt.provider));
       if (isActive) {
         renderLiveTurn();
         scheduleActiveThreadReload(500, { force: false });
@@ -3488,11 +3861,11 @@ function bindEvents() {
   const handleMediaLoadError = (e) => {
     const target = e.target;
     if (!target || (target.tagName !== "IMG" && target.tagName !== "VIDEO")) return;
-    const card = target.closest?.(".media-card");
+    const card = target.closest?.(".media-card, .user-media-thumb-btn, .user-media-video-tile");
     if (!card) return;
     const stack = card.parentElement;
     card.remove();
-    if (stack && stack.classList.contains("media-stack") && !stack.children.length) {
+    if (stack && (stack.classList.contains("media-stack") || stack.classList.contains("user-media-grid")) && !stack.children.length) {
       stack.remove();
     }
   };
@@ -3525,8 +3898,9 @@ function bindEvents() {
     void applyPickerValue(opt.dataset.pickVal || "");
   });
 
-  // 额度抽屉
+  // 额度抽屉（首页 + 对话页顶栏共用）
   $("quotaBtn")?.addEventListener("click", openQuotaSheet);
+  $("chatQuotaBtn")?.addEventListener("click", openQuotaSheet);
   $("closeQuotaSheetBtn")?.addEventListener("click", closeQuotaSheet);
   $("quotaSheetBackdrop")?.addEventListener("click", (e) => {
     if (e.target === $("quotaSheetBackdrop")) closeQuotaSheet();

@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m19" />
-  <link rel="stylesheet" href="/mobile.css?v=20261208m23" />
+  <link rel="stylesheet" href="/mobile.css?v=20261208m24" />
 </head>
 <body>
   <div id="app" class="app">
@@ -81,7 +81,14 @@
           <div id="chatTitle" class="chat-title">任务详情</div>
           <div id="chatMeta" class="chat-meta"></div>
         </div>
-        <div id="chatStateBadge" class="chat-state-badge" hidden></div>
+        <div class="chat-header-right">
+          <div id="chatStateBadge" class="chat-state-badge" hidden></div>
+          <button type="button" id="chatQuotaBtn" class="chat-quota-btn" aria-label="额度与余额" title="额度与余额">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4-4"/><path d="M16 17h5M18.5 14.5v5"/></svg>
+            <span id="chatQuotaLabel" class="chat-quota-label">额度</span>
+            <span id="chatQuotaAlertDot" class="chat-quota-dot" hidden></span>
+          </button>
+        </div>
       </header>
 
       <main id="chatScroll" class="chat-scroll">
@@ -311,6 +318,6 @@
 
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="/mobile.js?v=20261208m23"></script>
+  <script type="module" src="/mobile.js?v=20261208m24"></script>
 </body>
 </html>
