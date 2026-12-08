@@ -2064,6 +2064,8 @@ function updateComposerButtons() {
   const input = $("promptInput");
   const sendBtn = $("sendBtn");
   if (!input || !sendBtn) return;
+  const running = isThreadRunning(state.activeThread);
+  input.placeholder = running ? "输入实时引导指令…" : "继续补充指令…";
   const hasContent = Boolean(input.value.trim()) || state.chatAttachments.length > 0;
   sendBtn.disabled = state.sending || !hasContent;
 }
@@ -2706,21 +2708,57 @@ async function handleSendPrompt() {
       : baseText;
 
     if (running) {
-      const res = await apiPost("/api/thread/queue", {
-        threadId: thread.id,
-        text,
-        images,
-        ...opts,
-      });
-      if (Array.isArray(res?.queuedTurns)) {
-        state.queuedTurns = res.queuedTurns;
-        renderQueuedStrip();
-      }
+      // 运行中优先实时引导（steer: true），立即乐观上屏；若该智能体不支持实时引导则自动降级排队
+      const turns = Array.isArray(thread.turns) ? thread.turns : [];
+      const activeTurn = turns.length ? turns[turns.length - 1] : null;
       input.value = "";
       resizeTextarea(input);
       clearAttachments("chat");
       state.autoScroll = true;
-      showToast("已加入追问队列");
+      const pendingEntry = addPendingUserMessage(thread.id, displayText, thread.turns);
+      const stream = $("chatStream");
+      if (stream && pendingEntry && state.loadingThreadId !== thread.id) {
+        stream.insertAdjacentHTML("beforeend", renderOptimisticBubbleHtml(pendingEntry));
+        state.lastRenderedStreamKey = "";
+        renderLiveTurn();
+      }
+      scrollChatToBottomIfAuto(true);
+
+      try {
+        await apiPost("/api/turn", {
+          threadId: thread.id,
+          cwd: stripWinLongPrefix(thread.cwd),
+          text,
+          images,
+          steer: true,
+          expectedTurnId: activeTurn?.id || state.streamingTurnId || "",
+          ...opts,
+        });
+        showToast("已发送实时引导");
+        scheduleActiveThreadReload(650, { force: true });
+      } catch (steerErr) {
+        if (pendingEntry) removePendingUserMessage(thread.id, pendingEntry.id);
+        // 若不支持实时引导，自动降级加入队列，不丢消息
+        try {
+          const res = await apiPost("/api/thread/queue", {
+            threadId: thread.id,
+            text,
+            images,
+            ...opts,
+          });
+          if (Array.isArray(res?.queuedTurns)) {
+            state.queuedTurns = res.queuedTurns;
+            renderQueuedStrip();
+          }
+          renderChatStream({ forceDom: true });
+          showToast("暂不支持实时引导，已自动加入队列", 2600);
+        } catch {
+          input.value = rawText;
+          resizeTextarea(input);
+          renderChatStream({ forceDom: true });
+          throw steerErr;
+        }
+      }
     } else {
       // 乐观立即上屏：直接把用户消息气泡增量追加到 #chatStream 底部（零重排、不重解析旧 Markdown），再展示 3D 魔方处理状态
       input.value = "";
