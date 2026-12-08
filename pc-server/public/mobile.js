@@ -104,6 +104,7 @@ const state = {
   streamingText: "",
   streamingThought: "",
   streamingTurnId: "",
+  activityCursor: "",
   pendingUserMessages: new Map(),
   threadCache: new Map(),
   prefetchInFlight: new Map(),
@@ -2453,6 +2454,9 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   }
   state.activeThread = threadObj;
   state.loadingThreadId = "";
+  if (typeof data.activityCursor === "string" && data.activityCursor) {
+    state.activityCursor = data.activityCursor;
+  }
   state.queuedTurns = Array.isArray(data.queuedTurns) ? data.queuedTurns : [];
   if (Array.isArray(data.pendingRequests)) {
     const others = state.pendingRequests.filter((r) => r.threadId !== threadId);
@@ -2482,6 +2486,7 @@ function showHomeView({ pushState = false } = {}) {
   state.streamingText = "";
   state.streamingThought = "";
   state.streamingTurnId = "";
+  state.activityCursor = "";
   state.lastRenderedStreamKey = "";
   state.lockConflict = null;
   clearLiveTurnBox();
@@ -2501,6 +2506,7 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   state.streamingText = "";
   state.streamingThought = "";
   state.streamingTurnId = "";
+  state.activityCursor = "";
   state.lastRenderedStreamKey = "";
   if (state.lockConflict?.threadId !== threadId) {
     state.lockConflict = null;
@@ -2620,9 +2626,9 @@ function scheduleActiveThreadReload(delayMs = 300, { force = false } = {}) {
   clearTimeout(reloadActiveTimer);
   let wait = delayMs;
   if (!force) {
-    // 活跃工具调用高频触发时合并节流，避免公网隧道并发拥堵
+    // 活跃工具调用高频触发时合并节流，兼顾实时同步与隧道吞吐
     const elapsed = Date.now() - state.lastThreadReloadAt;
-    const minInterval = 1100;
+    const minInterval = 700;
     if (elapsed < minInterval) wait = Math.max(delayMs, minInterval - elapsed);
   }
   reloadActiveTimer = setTimeout(() => {
@@ -3057,8 +3063,108 @@ function closeConnSheet() {
   $("connSheetBackdrop").hidden = true;
 }
 
+let sseReconnectTimer = null;
+let activityPollTimer = null;
+let activityPollInFlight = false;
+let activityPollTick = 0;
+
+/* 超轻量实时同步心跳：兜底 SSE 丢包/代理缓冲与电脑端直接执行时的进度同步 */
+function startLiveActivityPolling() {
+  if (activityPollTimer) return;
+  activityPollTimer = setInterval(async () => {
+    if (document.visibilityState === "hidden" || activityPollInFlight) return;
+    activityPollInFlight = true;
+    activityPollTick += 1;
+    try {
+      const targetId = state.activeThreadId;
+      if (targetId && !state.loadingThreadId) {
+        const wasRunning = isThreadRunning(state.activeThread);
+        const hasPending = Boolean(state.pendingUserMessages.get(targetId)?.length);
+        const hasQueued = (state.queuedTurns || []).length > 0;
+        const shouldPoll = wasRunning || hasPending || hasQueued || !state.sseConnected || (activityPollTick % 4 === 0);
+        if (shouldPoll) {
+          const cursorQs = state.activityCursor ? `&cursor=${encodeURIComponent(state.activityCursor)}` : "";
+          const act = await apiGet(`/api/thread/activity?id=${encodeURIComponent(targetId)}${cursorQs}`).catch(() => null);
+          if (act && state.activeThreadId === targetId) {
+            const prevLive = Boolean(state.activeThread?.live);
+            if (act.cursor) state.activityCursor = act.cursor;
+            if (Array.isArray(act.queuedTurns)) {
+              state.queuedTurns = act.queuedTurns;
+              renderQueuedStrip();
+            }
+
+            const pName = providerName(state.activeThread?.provider);
+            const pendingList = state.pendingUserMessages.get(targetId) || [];
+            const lastPending = pendingList.length ? pendingList[pendingList.length - 1] : null;
+            const hasVeryFreshPending = Boolean(lastPending && (Date.now() - lastPending.sentAt) < 6_000);
+
+            if (act.live) {
+              if (state.activeThread) state.activeThread.live = true;
+              const phaseText = String(act.activity?.phase || "").trim();
+              if (phaseText) {
+                state.livePhaseByThread.set(targetId, phaseText);
+              } else if (!state.livePhaseByThread.has(targetId)) {
+                state.livePhaseByThread.set(targetId, `${pName} 正在处理…`);
+              }
+
+              // 兜底流式文本/思考：即使 SSE 丢包或由电脑端直接发起，也能实时看到输出
+              const srvText = typeof act.streaming?.text === "string" ? act.streaming.text : "";
+              const srvThought = typeof act.streaming?.thought === "string" ? act.streaming.thought : "";
+              let streamUpdated = false;
+              if (srvText && srvText.length > state.streamingText.length) {
+                state.streamingText = srvText;
+                streamUpdated = true;
+              }
+              if (srvThought && srvThought.length > state.streamingThought.length) {
+                state.streamingThought = srvThought;
+                streamUpdated = true;
+              }
+              if (act.streaming?.turnId && act.streaming.turnId !== state.streamingTurnId) {
+                state.streamingTurnId = act.streaming.turnId;
+                if (srvText) state.streamingText = srvText;
+                if (srvThought) state.streamingThought = srvThought;
+                streamUpdated = true;
+              }
+              if (streamUpdated || phaseText) {
+                renderChatHeader();
+                renderLiveTurn();
+              }
+              if (act.changed || !prevLive) {
+                scheduleActiveThreadReload(120, { force: false });
+              }
+            } else if (!hasVeryFreshPending) {
+              // 后端明确已结束：立刻清除运行态并把最终完整回复拉满
+              if (wasRunning || prevLive || state.livePhaseByThread.has(targetId)) {
+                state.livePhaseByThread.delete(targetId);
+                state.streamingText = "";
+                state.streamingThought = "";
+                state.streamingTurnId = "";
+                if (state.activeThread) state.activeThread.live = false;
+                renderChatHeader();
+                renderLiveTurn();
+                scheduleActiveThreadReload(80, { force: true });
+                scheduleRefreshThreads(300);
+              } else if (act.changed) {
+                scheduleActiveThreadReload(120, { force: false });
+              }
+            }
+          }
+        }
+      } else if (!targetId && activityPollTick % 5 === 0) {
+        // 首页任务清单：静默保持列表最新状态
+        void refreshThreads();
+      }
+    } catch {
+      // 忽略单次心跳网络抖动
+    } finally {
+      activityPollInFlight = false;
+    }
+  }, 1200);
+}
+
 /* SSE 实时流监听 */
 function connectSse() {
+  clearTimeout(sseReconnectTimer);
   if (state.es) {
     try { state.es.close(); } catch {}
   }
@@ -3073,6 +3179,12 @@ function connectSse() {
   es.addEventListener("error", () => {
     state.sseConnected = false;
     setConnDot("error");
+    if (es.readyState === EventSource.CLOSED) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = setTimeout(() => {
+        if (document.visibilityState !== "hidden") connectSse();
+      }, 2500);
+    }
   });
 
   es.addEventListener("ready", (ev) => {
@@ -3087,6 +3199,9 @@ function connectSse() {
         renderChatHeader();
       }
     } catch {}
+    if (state.activeThreadId && !state.loadingThreadId) {
+      scheduleActiveThreadReload(150, { force: true });
+    }
   });
 
   es.addEventListener("host_offline", () => {
@@ -3819,6 +3934,7 @@ async function boot() {
   const hadCache = hydrateCachedThreads();
   if (!hadCache) ensureMobiusLoaderLoop();
   connectSse();
+  startLiveActivityPolling();
 
   const params = new URLSearchParams(window.location.search);
   const initialThread = params.get("thread");
