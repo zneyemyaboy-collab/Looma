@@ -1219,6 +1219,49 @@ function collectPendingAntigravityAsyncWork(steps) {
   };
 }
 
+export function extractAntigravityPlanEntries(raw, depth = 0) {
+  if (!raw || depth > 4) return [];
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      return extractAntigravityPlanEntries(parsed, depth + 1);
+    } catch {
+      return [];
+    }
+  }
+  if (Array.isArray(raw)) {
+    const out = [];
+    for (const item of raw) {
+      if (!item) continue;
+      if (typeof item === "string") {
+        const title = item.trim();
+        if (title) out.push({ title, content: title, status: "pending" });
+        continue;
+      }
+      if (typeof item !== "object") continue;
+      const title = String(item.title || item.content || item.step || item.text || "").replace(/\s+/g, " ").trim();
+      if (!title) continue;
+      out.push({
+        title,
+        content: title,
+        status: String(item.status || item.state || "pending"),
+      });
+      if (out.length >= 20) break;
+    }
+    return out;
+  }
+  if (typeof raw === "object") {
+    for (const candidate of [raw.steps, raw.todos, raw.plan, raw.entries, raw.items, raw.arguments, raw.input]) {
+      if (!candidate) continue;
+      const list = extractAntigravityPlanEntries(candidate, depth + 1);
+      if (list.length) return list;
+    }
+  }
+  return [];
+}
+
 export async function readAntigravityLiveActivity(appDataDir, rawId, {
   indexedThread = null,
   profileType = "desktop",
@@ -1245,6 +1288,7 @@ export async function readAntigravityLiveActivity(appDataDir, rawId, {
   let lastThought = "";
   let lastPlanner = null;
   let lastEffective = null;
+  let latestPlan = null;
   for (const step of steps) {
     if (!step || typeof step !== "object") continue;
     if (step.type === "USER_INPUT" && step.source && step.source !== "USER_EXPLICIT") continue;
@@ -1258,6 +1302,15 @@ export async function readAntigravityLiveActivity(appDataDir, rawId, {
       lastPlanner = step;
       if (typeof step.thinking === "string" && step.thinking.trim()) {
         lastThought = step.thinking.trim().slice(-800);
+      }
+      if (Array.isArray(step.tool_calls)) {
+        for (const tc of step.tool_calls) {
+          const tcName = String(tc?.name || "").trim();
+          if (/^(?:update_steps|update_plan|todo_write|todowrite|task_plan)$/i.test(tcName)) {
+            const entries = extractAntigravityPlanEntries(tc?.args ?? tc?.arguments ?? tc?.input);
+            if (entries.length) latestPlan = entries;
+          }
+        }
       }
     }
   }
@@ -1346,6 +1399,7 @@ export async function readAntigravityLiveActivity(appDataDir, rawId, {
     phase,
     detail,
     lastThought,
+    plan: latestPlan,
     nativeQueuedTurns,
   };
 }

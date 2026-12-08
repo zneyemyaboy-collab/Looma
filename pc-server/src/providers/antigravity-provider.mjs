@@ -18,6 +18,7 @@ import {
   normalizeAcpPermissionRequest,
 } from "./antigravity-acp-client.mjs";
 import {
+  extractAntigravityPlanEntries,
   extractPendingAskQuestionFromTurns,
   normalizeAntigravityAskQuestions,
   readAntigravityContextUsage,
@@ -327,6 +328,30 @@ export class AntigravityProvider {
             itemId: toolCallId || `agy-ask-${active.turnId}`,
             questions: parsedQuestions,
           };
+        }
+      }
+      if (
+        update.rawInput?.steps
+        || update.rawInput?.todos
+        || update.rawInput?.plan
+        || /(?:update_steps|update_plan|todo_write|todowrite|task_plan)/i.test(String(resolvedTitle || update.name || ""))
+      ) {
+        const toolPlanEntries = extractAntigravityPlanEntries(update.rawInput ?? update.arguments ?? update.input);
+        if (toolPlanEntries.length) {
+          if (active) {
+            active.planEntries = toolPlanEntries;
+            active.updatedAt = Math.floor(Date.now() / 1000);
+            active.seq = (active.seq || 0) + 1;
+          }
+          this.#onEvent({
+            type: "acp_plan_update",
+            provider: "antigravity",
+            profileId,
+            rawId,
+            threadId: compositeId,
+            turnId: active?.turnId || "",
+            entries: toolPlanEntries,
+          });
         }
       }
       if (active) {
@@ -742,7 +767,8 @@ export class AntigravityProvider {
       ? activeDetail
       : (diskLive?.detail || activeDetail || "");
     const updatedAt = Math.max(active?.updatedAt || 0, diskLive?.updatedAt || 0) || Math.floor(Date.now() / 1000);
-    const plan = Array.isArray(active?.planEntries) && active.planEntries.length ? active.planEntries : null;
+    const plan = (Array.isArray(active?.planEntries) && active.planEntries.length ? active.planEntries : null)
+      || (Array.isArray(diskLive?.plan) && diskLive.plan.length ? diskLive.plan : null);
     return {
       live: true,
       cursor,

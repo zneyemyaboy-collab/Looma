@@ -1763,19 +1763,22 @@ function formatLivePhaseLabel(rawPhase, provider = "") {
   const stripped = text.replace(/^(?:Antigravity|Codex|DeepSeek)\s*[·:\-]\s*/i, "").trim();
 
   // 1. 识别 "File /C:/..." 或 "Read /C:/..." 等 ACP 文件事件
-  const fileActMatch = stripped.match(/^(?:File|Read|View|Open|Inspect)\s+(.+)$/i);
+  const fileActMatch = stripped.match(/^(?:File|Read|View|Open|Inspect)\s*[·:\-]?\s*(.+)$/i);
   if (fileActMatch) {
-    const f = shortFileTarget(fileActMatch[1]);
+    const rawTarget = fileActMatch[1].replace(/^[·:\-\s]+/, "").trim();
+    const f = shortFileTarget(rawTarget);
     return f ? `Read · ${f}` : "正在查阅文件…";
   }
-  const editActMatch = stripped.match(/^(?:Edit|Write|Patch|Modify|Update|Save)\s+(.+)$/i);
+  const editActMatch = stripped.match(/^(?:Edit|Write|Patch|Modify|Update|Save)\s*[·:\-]?\s*(.+)$/i);
   if (editActMatch) {
-    const f = shortFileTarget(editActMatch[1]);
+    const rawTarget = editActMatch[1].replace(/^[·:\-\s]+/, "").trim();
+    const f = shortFileTarget(rawTarget);
     return f ? `Edit · ${f}` : "正在修改代码…";
   }
   const bashActMatch = stripped.match(/^(?:Run|Exec|Bash|Shell|Terminal|Command|执行命令)\s*[·:\-]?\s*(.+)$/i);
   if (bashActMatch && !/^[正在]+/.test(bashActMatch[1])) {
-    return `Bash · ${summarizeCommand(bashActMatch[1])}`;
+    const rawCmd = bashActMatch[1].replace(/^[·:\-\s]+/, "").trim();
+    return `Bash · ${summarizeCommand(rawCmd)}`;
   }
 
   // 2. 替换文本中任意裸露的绝对长路径为短文件名，彻底杜绝路径撑爆屏幕
@@ -1785,7 +1788,9 @@ function formatLivePhaseLabel(rawPhase, provider = "") {
   compact = compact.replace(/\bread_file\b/gi, "Read")
     .replace(/\bedit_file\b|\bwrite_file\b/gi, "Edit")
     .replace(/\brun_command\b/gi, "Bash")
-    .replace(/\b(?:update_steps|todowrite|todo_write|update_plan)\b/gi, "Plan · 更新任务进度");
+    .replace(/\b(?:update_steps|todowrite|todo_write|update_plan)\b/gi, "Plan · 更新任务进度")
+    .replace(/\s*·\s*(?:·\s*)+/g, " · ")
+    .trim();
 
   if (compact.length > 44) {
     compact = `${compact.slice(0, 44)}…`;
@@ -1975,50 +1980,136 @@ function buildTraceItem(item) {
   return null;
 }
 
-function renderClaudeStepRowHtml(tr) {
-  const dotCls = tr.status === "running" ? "is-run" : (tr.isFail ? "is-fail" : "is-done");
+function renderClaudeChevronSvg() {
+  return `<svg class="cc-chevron-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.2 4.2L10 8l-3.8 3.8"/></svg>`;
+}
+
+function renderClaudeStepIconSvg(tr) {
+  if (tr.status === "running") {
+    return `<svg class="cc-tl-icon is-spin" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.5" opacity="0.22"/><path d="M8 2.5A5.5 5.5 0 0 1 13.5 8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/></svg>`;
+  }
+  if (tr.isFail) {
+    return `<svg class="cc-tl-icon is-fail" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.9 5.9l4.2 4.2M10.1 5.9l-4.2 4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+  }
+  switch (tr.kind) {
+    case "read":
+      return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.2 2.4h5l2.6 2.6v8.6H4.2z"/><path d="M9.2 2.4v2.6h2.6"/><path d="M6 8h4M6 10.6h2.6"/></svg>`;
+    case "edit":
+      return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.2 2.8l2 2-7.2 7.2-2.6.6.6-2.6z"/><path d="M9.6 4.4l2 2"/></svg>`;
+    case "search":
+      return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.2"/><path d="M10.5 10.5L13.4 13.4"/></svg>`;
+    case "bash":
+      return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.2 5.2L6.4 8 3.2 10.8"/><path d="M8.2 11.2h4.6"/></svg>`;
+    case "plan":
+      return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.8l1.2 1.2 2.2-2.2M8.2 5h4.8"/><path d="M3 10.8l1.2 1.2 2.2-2.2M8.2 11h4.8"/></svg>`;
+    default:
+      return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2.8v1.6M8 11.6v1.6M2.8 8h1.6M11.6 8h1.6"/></svg>`;
+  }
+}
+
+function renderClaudeStepRowHtml(tr, { inTimeline = false } = {}) {
   const bodyHtml = tr.kind === "plan" && Array.isArray(tr.planSteps) && tr.planSteps.length
     ? `<div class="cc-step-output is-plan"><span class="cc-elbow" aria-hidden="true">⎿</span>${renderTaskPlanChecklistHtml(tr.planSteps, { compact: true })}</div>`
     : `<div class="cc-step-output"><span class="cc-elbow" aria-hidden="true">⎿</span><pre class="cc-step-pre">${escapeHtml(tr.detail)}</pre></div>`;
-  return `
+  const inner = `
     <details class="cc-step-item">
       <summary>
-        <span class="cc-dot ${dotCls}" aria-hidden="true"></span>
+        ${inTimeline ? "" : `<span class="cc-step-icon-wrap">${renderClaudeStepIconSvg(tr)}</span>`}
         <span class="cc-step-verb">${escapeHtml(tr.verb)}</span>
         ${tr.target ? `<span class="cc-step-target">${escapeHtml(tr.target)}</span>` : ""}
         ${tr.meta ? `<span class="cc-step-meta">${escapeHtml(tr.meta)}</span>` : ""}
         ${tr.isFail ? `<span class="cc-step-badge is-fail">失败</span>` : ""}
+        ${renderClaudeChevronSvg()}
       </summary>
       ${bodyHtml}
     </details>
   `;
+  if (!inTimeline) return inner;
+  return `
+    <div class="cc-tl-node is-step ${tr.status === "running" ? "is-running" : ""}">
+      <div class="cc-tl-rail" aria-hidden="true">${renderClaudeStepIconSvg(tr)}</div>
+      <div class="cc-tl-content">${inner}</div>
+    </div>
+  `;
 }
 
-function summarizeStepKinds(steps) {
-  const counts = new Map();
-  for (const s of steps) {
-    const key = s.verb || "Tool";
-    counts.set(key, (counts.get(key) || 0) + 1);
+function buildClaudeTraceSummary(traces) {
+  const list = Array.isArray(traces) ? traces : [];
+  const stepItems = list.filter((x) => x.kind !== "thinking");
+  const thoughtItems = list.filter((x) => x.kind === "thinking");
+  if (!stepItems.length) {
+    return thoughtItems.length > 1 ? `思考过程（${thoughtItems.length} 段）` : "思考过程";
   }
-  return Array.from(counts.entries())
-    .slice(0, 3)
-    .map(([k, n]) => (n > 1 ? `${k} ×${n}` : k))
-    .join(" · ");
+  const counts = { read: 0, search: 0, edit: 0, bash: 0, plan: 0, tool: 0 };
+  for (const s of stepItems) {
+    if (s.kind in counts) counts[s.kind] += 1;
+    else counts.tool += 1;
+  }
+  const clauses = [];
+  if (counts.read) clauses.push(counts.read > 1 ? `查看了 ${counts.read} 个文件` : "查看了文件");
+  if (counts.search) clauses.push(counts.search > 1 ? `搜索了 ${counts.search} 次` : "搜索了代码");
+  if (counts.edit) clauses.push(counts.edit > 1 ? `修改了 ${counts.edit} 个文件` : "修改了文件");
+  if (counts.bash) clauses.push(counts.bash > 1 ? `运行了 ${counts.bash} 条命令` : "运行了命令");
+  if (counts.plan) clauses.push("更新了任务计划");
+  if (counts.tool) clauses.push(counts.tool > 1 ? `调用了 ${counts.tool} 个工具` : "调用了工具");
+  if (clauses.length) return clauses.slice(0, 3).join("，");
+  return `完成了 ${stepItems.length} 项操作`;
+}
+
+function renderClaudeTraceGroupHtml(traces) {
+  const list = Array.isArray(traces) ? traces : [];
+  if (!list.length) return "";
+  // 纯单段思考：使用极简 Claude 思考折叠行
+  if (list.length === 1 && list[0].kind === "thinking") {
+    return renderClaudeThinkingHtml(list[0].detail, { isLive: false, showCube: false, label: "思考过程" });
+  }
+  const hasRunning = list.some((tr) => tr.status === "running");
+  const hasAnyFail = list.some((tr) => tr.isFail);
+  const summaryLabel = buildClaudeTraceSummary(list);
+  const nodesHtml = list.map((tr) => {
+    if (tr.kind === "thinking") {
+      return `
+        <div class="cc-tl-node is-thought">
+          <div class="cc-tl-rail" aria-hidden="true"><span class="cc-tl-dot"></span></div>
+          <div class="cc-tl-content"><div class="cc-tl-thought-body">${escapeHtml(tr.detail)}</div></div>
+        </div>
+      `;
+    }
+    return renderClaudeStepRowHtml(tr, { inTimeline: true });
+  }).join("");
+  const doneCapHtml = !hasRunning
+    ? `
+      <div class="cc-tl-node is-done-cap ${hasAnyFail ? "is-fail" : ""}">
+        <div class="cc-tl-rail" aria-hidden="true">
+          ${hasAnyFail
+            ? `<svg class="cc-tl-icon is-fail" viewBox="0 0 16 16" width="14" height="14" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.4"/><path d="M5.9 5.9l4.2 4.2M10.1 5.9l-4.2 4.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>`
+            : `<svg class="cc-tl-icon is-done" viewBox="0 0 16 16" width="14" height="14" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.35"/><path d="M5.4 8.2l1.8 1.8 3.5-3.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`}
+        </div>
+        <div class="cc-tl-content"><span class="cc-tl-done-text">${hasAnyFail ? "执行存在异常" : "完成"}</span></div>
+      </div>
+    `
+    : "";
+  return `
+    <details class="cc-trace-group">
+      <summary>
+        <span class="cc-trace-summary-text">${escapeHtml(summaryLabel)}</span>
+        ${renderClaudeChevronSvg()}
+      </summary>
+      <div class="cc-timeline">${nodesHtml}${doneCapHtml}</div>
+    </details>
+  `;
 }
 
 function renderClaudeThinkingHtml(text, { isLive = false, showCube = false, label = "思考过程" } = {}) {
-  const previewLine = String(text || "").replace(/\s+/g, " ").trim();
-  const shortPreview = previewLine.length > 42 ? `${previewLine.slice(0, 42)}…` : previewLine;
   const iconHtml = showCube
     ? `<canvas class="agent-cube-canvas is-inline" width="44" height="44" aria-hidden="true"></canvas>`
-    : `<span class="cc-think-glyph" aria-hidden="true">✦</span>`;
+    : "";
   return `
     <details class="cc-thinking ${isLive ? "is-live" : ""}">
       <summary>
         ${iconHtml}
         <span class="cc-think-label ${showCube ? "live-phase-text" : ""}">${escapeHtml(label)}</span>
-        ${!showCube && shortPreview ? `<span class="cc-think-preview">${escapeHtml(shortPreview)}</span>` : ""}
-        <span class="cc-chevron" aria-hidden="true">▸</span>
+        ${renderClaudeChevronSvg()}
       </summary>
       <div class="cc-thinking-body">${escapeHtml(text)}</div>
     </details>
@@ -2355,59 +2446,14 @@ function renderChatStream({ forceDom = false } = {}) {
 
     const flushTraces = () => {
       if (!pendingTraces.length) return;
-      let stepBuf = [];
-      const flushSteps = () => {
-        if (!stepBuf.length) return;
-        const hasRunning = stepBuf.some((s) => s.status === "running");
-        if (stepBuf.length >= 2 && !hasRunning) {
-          const hasAnyFail = stepBuf.some((s) => s.isFail);
-          const breakdown = summarizeStepKinds(stepBuf);
-          parts.push(`
-            <details class="cc-steps-group">
-              <summary>
-                <span class="cc-dot ${hasAnyFail ? "is-fail" : "is-done"}" aria-hidden="true"></span>
-                <span class="cc-group-title">已执行 ${stepBuf.length} 步</span>
-                ${breakdown ? `<span class="cc-group-meta">${escapeHtml(breakdown)}</span>` : ""}
-                <span class="cc-chevron" aria-hidden="true">▸</span>
-              </summary>
-              <div class="cc-step-list">${stepBuf.map(renderClaudeStepRowHtml).join("")}</div>
-            </details>
-          `);
-        } else if (stepBuf.length >= 3 && hasRunning) {
-          const activeSteps = stepBuf.filter((s) => s.status === "running");
-          const doneSteps = stepBuf.filter((s) => s.status !== "running");
-          if (doneSteps.length) {
-            const breakdown = summarizeStepKinds(doneSteps);
-            parts.push(`
-              <details class="cc-steps-group">
-                <summary>
-                  <span class="cc-dot is-done" aria-hidden="true"></span>
-                  <span class="cc-group-title">已完成 ${doneSteps.length} 步</span>
-                  ${breakdown ? `<span class="cc-group-meta">${escapeHtml(breakdown)}</span>` : ""}
-                  <span class="cc-chevron" aria-hidden="true">▸</span>
-                </summary>
-                <div class="cc-step-list">${doneSteps.map(renderClaudeStepRowHtml).join("")}</div>
-              </details>
-            `);
-          }
-          if (activeSteps.length) {
-            parts.push(`<div class="cc-step-list is-flat">${activeSteps.map(renderClaudeStepRowHtml).join("")}</div>`);
-          }
-        } else {
-          parts.push(`<div class="cc-step-list is-flat">${stepBuf.map(renderClaudeStepRowHtml).join("")}</div>`);
-        }
-        stepBuf = [];
-      };
-
-      for (const tr of pendingTraces) {
-        if (tr.kind === "thinking") {
-          flushSteps();
-          parts.push(renderClaudeThinkingHtml(tr.detail, { isLive: false, showCube: false, label: "思考过程" }));
-        } else {
-          stepBuf.push(tr);
-        }
+      const activeSteps = pendingTraces.filter((tr) => tr.status === "running");
+      const settledTraces = pendingTraces.filter((tr) => tr.status !== "running");
+      if (settledTraces.length) {
+        parts.push(renderClaudeTraceGroupHtml(settledTraces));
       }
-      flushSteps();
+      if (activeSteps.length) {
+        parts.push(`<div class="cc-step-list is-flat">${activeSteps.map((tr) => renderClaudeStepRowHtml(tr, { inTimeline: false })).join("")}</div>`);
+      }
       pendingTraces = [];
     };
 
@@ -2496,12 +2542,13 @@ function renderLiveTurn() {
   const thoughtTrim = state.streamingThought.trim();
   const textTrim = state.streamingText.trim();
 
-  // 若最新 turn 已把同一段思考内容落盘到 #chatStream，避免再重复渲染一份
+  // 若最新 turn 已把同一段思考内容或过渡回复落盘到 #chatStream，避免在 #liveTurnBox 再重复渲染一遍
+  const turns = Array.isArray(t.turns) ? t.turns : [];
+  const lastTurn = turns.length ? turns[turns.length - 1] : null;
+  const lastItems = Array.isArray(lastTurn?.items) ? lastTurn.items : [];
+
   let thoughtAlreadyPersisted = false;
   if (thoughtTrim) {
-    const turns = Array.isArray(t.turns) ? t.turns : [];
-    const lastTurn = turns.length ? turns[turns.length - 1] : null;
-    const lastItems = Array.isArray(lastTurn?.items) ? lastTurn.items : [];
     for (let i = lastItems.length - 1; i >= 0; i -= 1) {
       const it = lastItems[i];
       if (it?.type === "reasoning") {
@@ -2513,8 +2560,31 @@ function renderLiveTurn() {
       }
     }
   }
+
+  let textAlreadyPersisted = false;
+  if (textTrim) {
+    const normStream = textTrim.replace(/\s+/g, " ");
+    for (let i = lastItems.length - 1; i >= 0; i -= 1) {
+      const it = lastItems[i];
+      if (it?.type === "agentMessage") {
+        const persisted = String(it.text || "").trim();
+        if (!persisted) continue;
+        const normPersisted = persisted.replace(/\s+/g, " ");
+        if (
+          normPersisted === normStream
+          || (normStream.length >= 10 && normPersisted.endsWith(normStream))
+          || (normPersisted.length >= 10 && normStream.endsWith(normPersisted) && normPersisted.length >= normStream.length * 0.9)
+        ) {
+          textAlreadyPersisted = true;
+          break;
+        }
+      }
+    }
+  }
+
   const showThought = Boolean(thoughtTrim && !thoughtAlreadyPersisted);
-  const hasStream = Boolean(textTrim || showThought);
+  const showText = Boolean(textTrim && !textAlreadyPersisted);
+  const hasStream = Boolean(showText || showThought);
 
   if (!running && !hasStream) {
     clearLiveTurnBox();
@@ -2533,7 +2603,7 @@ function renderLiveTurn() {
   }
 
   // 合并「正在思考」与底部魔方状态：当模型处于思考态且尚无正文输出时，魔方直接嵌在思考栏，杜绝“两个正在思考”！
-  const mergeCubeIntoThinking = Boolean(running && showThought && !textTrim && isThinkingPhaseText(phase));
+  const mergeCubeIntoThinking = Boolean(running && showThought && !showText && isThinkingPhaseText(phase));
 
   if (showThought) {
     const existingDetails = thoughtSlot.querySelector("details.cc-thinking");
@@ -2560,7 +2630,7 @@ function renderLiveTurn() {
     thoughtSlot.innerHTML = "";
   }
 
-  const nextTextHtml = textTrim
+  const nextTextHtml = showText
     ? `<div class="msg-agent">${renderMarkdown(state.streamingText)}${renderMediaCardsHtml(extractMediaFromText(state.streamingText, t.id))}</div>`
     : "";
   if (nextTextHtml !== state.lastLiveBodyHtml) {
@@ -3150,7 +3220,7 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (data.streaming && typeof data.streaming.text === "string" && data.streaming.text && !state.streamingText) {
     state.streamingText = data.streaming.text;
   }
-  if (Array.isArray(data.plan) && data.plan.length) {
+  if (data.plan) {
     updateLivePlanForThread(threadId, data.plan, data.streaming?.turnId || "");
   }
   renderChatHeader();
@@ -3833,7 +3903,7 @@ function startLiveActivityPolling() {
                 if (srvThought) state.streamingThought = srvThought;
                 streamUpdated = true;
               }
-              if (Array.isArray(act.plan) && act.plan.length) {
+              if (act.plan) {
                 if (updateLivePlanForThread(targetId, act.plan, act.streaming?.turnId || "")) {
                   renderTaskPlanDock();
                 }

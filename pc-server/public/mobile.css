@@ -751,113 +751,168 @@ button, input, textarea, select {
   padding: 0;
 }
 
-/* Claude Code 风格极简思考块 & 无边框步骤时间线 */
+/* Claude App / Claude Code 1:1 极简思考块 & 统一纵向时间线 */
+.cc-trace-group,
 .cc-thinking {
   margin: 0;
 }
 
+.cc-trace-group > summary,
 .cc-thinking > summary {
   list-style: none;
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 3px 0;
-  font-size: 13px;
+  gap: 5px;
+  max-width: 100%;
+  padding: 4px 2px 4px 0;
+  font-size: 13.5px;
+  line-height: 1.4;
   color: var(--text-muted);
   cursor: pointer;
   user-select: none;
-  min-width: 0;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 0.14s ease;
 }
 
+.cc-trace-group > summary:hover,
+.cc-thinking > summary:hover,
+.cc-trace-group[open] > summary,
+.cc-thinking[open] > summary {
+  color: var(--text-secondary);
+}
+
+.cc-trace-group > summary::-webkit-details-marker,
 .cc-thinking > summary::-webkit-details-marker {
   display: none;
 }
 
-.cc-think-glyph {
-  font-size: 12px;
-  color: var(--accent);
-  opacity: 0.85;
-  flex-shrink: 0;
-}
-
+.cc-trace-summary-text,
 .cc-think-label {
-  font-weight: 500;
-  color: var(--text-secondary);
-  flex-shrink: 0;
-}
-
-.cc-think-preview {
-  flex: 1;
+  font-weight: 450;
+  color: inherit;
   min-width: 0;
-  font-size: 12.5px;
-  color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.cc-chevron {
-  font-size: 10.5px;
-  color: var(--text-muted);
-  transition: transform 0.15s ease;
+.cc-chevron-svg {
   flex-shrink: 0;
-  margin-left: 2px;
+  color: var(--text-muted);
+  opacity: 0.78;
+  transition: transform 0.16s ease, opacity 0.16s ease;
 }
 
-.cc-thinking[open] > summary .cc-chevron,
-.cc-steps-group[open] > summary .cc-chevron {
+.cc-trace-group[open] > summary > .cc-chevron-svg,
+.cc-thinking[open] > summary > .cc-chevron-svg,
+.cc-step-item[open] > summary > .cc-chevron-svg {
   transform: rotate(90deg);
+  opacity: 1;
 }
 
 .cc-thinking-body {
-  margin: 4px 0 4px 7px;
-  padding: 2px 0 2px 12px;
-  border-left: 2px solid var(--border);
+  margin: 4px 0 6px 6px;
+  padding: 2px 0 2px 14px;
+  border-left: 1.5px solid var(--border);
   font-size: 13px;
-  line-height: 1.6;
+  line-height: 1.65;
   color: var(--text-secondary);
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 240px;
-  overflow-y: auto;
 }
 
-.cc-steps-group {
-  margin: 0;
+/* Claude 统一纵向时间线（思考段落 + 工具步骤 + 完成收尾） */
+.cc-timeline {
+  display: flex;
+  flex-direction: column;
+  margin: 4px 0 6px 2px;
+  padding: 2px 0;
 }
 
-.cc-steps-group > summary {
-  list-style: none;
+.cc-tl-node {
+  position: relative;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding-bottom: 10px;
+}
+
+.cc-tl-node:last-child {
+  padding-bottom: 2px;
+}
+
+.cc-tl-node:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 8.5px;
+  top: 20px;
+  bottom: 0;
+  width: 1px;
+  background: var(--border);
+}
+
+.cc-tl-rail {
+  width: 18px;
+  height: 20px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 4px 0;
-  font-size: 13px;
-  color: var(--text-secondary);
-  cursor: pointer;
-  user-select: none;
-  min-width: 0;
-}
-
-.cc-steps-group > summary::-webkit-details-marker {
-  display: none;
-}
-
-.cc-group-title {
-  font-weight: 500;
-  color: var(--text-secondary);
+  justify-content: center;
   flex-shrink: 0;
+  color: var(--text-muted);
 }
 
-.cc-group-meta {
+.cc-tl-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1.4px solid var(--text-muted);
+  background: var(--bg);
+  opacity: 0.75;
+}
+
+.cc-tl-icon {
+  display: block;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.cc-tl-icon.is-spin {
+  color: var(--accent);
+  animation: taskPlanSpin 0.9s linear infinite;
+}
+
+.cc-tl-icon.is-done {
+  color: var(--text-muted);
+  opacity: 0.85;
+}
+
+.cc-tl-icon.is-fail {
+  color: var(--status-wait);
+}
+
+.cc-tl-content {
   flex: 1;
   min-width: 0;
-  font-family: var(--font-mono);
-  font-size: 12px;
+}
+
+.cc-tl-thought-body {
+  font-size: 13px;
+  line-height: 1.64;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  padding-top: 1px;
+}
+
+.cc-tl-done-text {
+  display: inline-block;
+  font-size: 12.5px;
+  line-height: 20px;
   color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+}
+
+.cc-tl-node.is-done-cap.is-fail .cc-tl-done-text {
+  color: var(--status-wait);
 }
 
 .cc-step-list {
@@ -866,7 +921,7 @@ button, input, textarea, select {
   gap: 2px;
   margin: 4px 0 2px 4px;
   padding-left: 11px;
-  border-left: 1.5px solid var(--border);
+  border-left: 1px solid var(--border);
 }
 
 .cc-step-list.is-flat {
@@ -879,8 +934,9 @@ button, input, textarea, select {
   list-style: none;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 3px 0;
+  gap: 6px;
+  min-height: 20px;
+  padding: 0;
   font-size: 13px;
   color: var(--text-secondary);
   cursor: pointer;
@@ -892,41 +948,26 @@ button, input, textarea, select {
   display: none;
 }
 
-.cc-dot {
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: 50%;
-  background: var(--text-muted);
-  opacity: 0.65;
+.cc-step-icon-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
   flex-shrink: 0;
 }
 
-.cc-dot.is-done {
-  background: var(--status-ok);
-  opacity: 0.72;
-}
-
-.cc-dot.is-run {
-  background: var(--accent);
-  opacity: 1;
-  box-shadow: 0 0 0 3px var(--accent-soft);
-  animation: ccDotPulse 1.4s ease-in-out infinite;
-}
-
-.cc-dot.is-fail {
-  background: var(--status-wait);
-  opacity: 0.95;
-}
-
-@keyframes ccDotPulse {
-  0%, 100% { opacity: 1; transform: scale(1); }
-  50% { opacity: 0.45; transform: scale(0.84); }
+.cc-step-item > summary > .cc-chevron-svg {
+  width: 12px;
+  height: 12px;
+  margin-left: auto;
+  opacity: 0.45;
 }
 
 .cc-step-verb {
   font-family: var(--font-mono);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 500;
   color: var(--text);
   flex-shrink: 0;
 }
