@@ -2426,14 +2426,28 @@ async function applyPickerValue(value) {
 function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   if (!data || threadId !== state.activeThreadId) return;
   const threadObj = data.thread || data;
-  // 若该会话刚刚发过乐观消息或 SSE 已标记为运行中，防止旧快照瞬间把 live 覆盖回 false
-  const hasPending = Boolean(state.pendingUserMessages.get(threadId)?.length);
-  const sseLive = state.livePhaseByThread.has(threadId);
-  if ((hasPending || sseLive) && threadObj && !threadObj.live) {
-    const lastPending = (state.pendingUserMessages.get(threadId) || []).slice(-1)[0];
-    if (sseLive || (lastPending && (Date.now() - lastPending.sentAt) < 12_000)) {
-      threadObj.live = true;
+  const turns = Array.isArray(threadObj?.turns) ? threadObj.turns : [];
+  const lastTurn = turns.length ? turns[turns.length - 1] : null;
+  const serverRunning = Boolean(threadObj?.live) || lastTurn?.status === "inProgress";
+
+  // 先核对乐观消息是否已落盘，再决定是否需要保留“正在处理”保护
+  const remainingPending = reconcilePendingUserMessages(threadId, turns);
+  const lastPending = remainingPending.length ? remainingPending[remainingPending.length - 1] : null;
+  const hasFreshPending = Boolean(lastPending && (Date.now() - lastPending.sentAt) < 10_000);
+
+  if (serverRunning) {
+    threadObj.live = true;
+  } else if (hasFreshPending) {
+    // 刚发出的消息还在落盘路上，短时间保持运行态防闪烁
+    threadObj.live = true;
+  } else {
+    // 服务端已明确结束且无未落盘的新消息：清除残留的乐观/SSE运行态，避免回复完成后仍卡在“正在处理…”
+    if (state.livePhaseByThread.has(threadId)) {
+      state.livePhaseByThread.delete(threadId);
     }
+    state.streamingText = "";
+    state.streamingThought = "";
+    state.streamingTurnId = "";
   }
   state.activeThread = threadObj;
   state.loadingThreadId = "";
