@@ -6343,11 +6343,12 @@ function parseWeChatTextClient(rawText = "") {
     if (!current) return;
     const body = current.lines.join("\n").replace(/\n{3,}/g, "\n\n").trim();
     if (body) messages.push({ sender: current.sender, time: current.time, body });
+    else if (current.sender) messages.push({ sender: "", time: current.time, body: current.sender });
     current = null;
   };
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
     if (!trimmed) {
       if (current && current.lines.length && current.lines[current.lines.length - 1] !== "") {
         current.lines.push("");
@@ -6362,12 +6363,26 @@ function parseWeChatTextClient(rawText = "") {
     }
     const hm = trimmed.match(WX_HEADER_RE);
     if (hm) {
-      flush();
-      const sender = hm[1].trim();
+      let nextNonEmpty = "";
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const cand = lines[j].trim();
+        if (cand) { nextNonEmpty = cand; break; }
+      }
+      const headText = hm[1].trim();
       const rawTime = hm[2].trim();
       const time = currentDate && !/\d{4}/.test(rawTime) ? `${currentDate} ${rawTime}` : rawTime;
-      senderSet.add(sender);
-      current = { sender, time, lines: [] };
+      const looksLikeInlineMsg = !nextNonEmpty
+        || WX_HEADER_RE.test(nextNonEmpty)
+        || WX_DATE_SEP_RE.test(nextNonEmpty)
+        || /[，。！？?!,]|^(?:聊天记录|【嵌套记录|【\/嵌套记录】)/.test(headText)
+        || headText.length > 18;
+      flush();
+      if (looksLikeInlineMsg) {
+        messages.push({ sender: "", time, body: headText });
+      } else {
+        senderSet.add(headText);
+        current = { sender: headText, time, lines: [] };
+      }
       continue;
     }
     const cm = trimmed.match(WX_COLON_HEADER_RE);
@@ -6384,21 +6399,24 @@ function parseWeChatTextClient(rawText = "") {
   flush();
 
   const structured = messages.filter((m) => m.sender);
+  const timedInlineCount = messages.filter((m) => !m.sender && m.time).length;
   const isStructured = structured.length >= 2 || (structured.length === 1 && Boolean(structured[0].time));
   const formatted = isStructured
     ? messages.map((m) => {
-      if (!m.sender) return m.body;
+      if (!m.sender) return m.time ? `（${m.time}）${m.body}` : m.body;
       const head = m.time ? `**${m.sender}**（${m.time}）` : `**${m.sender}**`;
       return m.body.includes("\n") ? `${head}：\n${m.body}` : `${head}：${m.body}`;
     }).join("\n\n")
-    : normalized.replace(/\n{3,}/g, "\n\n");
+    : (timedInlineCount >= 2
+      ? messages.map((m) => (m.time ? `（${m.time}）${m.body}` : m.body)).join("\n")
+      : normalized.replace(/\n{3,}/g, "\n\n"));
 
   return {
     formatted,
     senders: [...senderSet],
     mediaCount,
-    messageCount: isStructured ? structured.length : lines.filter((l) => l.trim()).length,
-    isStructured,
+    messageCount: isStructured ? structured.length : (timedInlineCount >= 2 ? messages.length : lines.filter((l) => l.trim()).length),
+    isStructured: isStructured || timedInlineCount >= 2,
   };
 }
 
@@ -6694,14 +6712,64 @@ async function handleWxAddLocalFiles(fileList) {
   }
 }
 
+let wxProgressCreepTimer = null;
+let wxProgressHideTimer = null;
+let wxCurrentProgressPct = 0;
+
+function stopWxProgressTimers() {
+  clearInterval(wxProgressCreepTimer);
+  clearTimeout(wxProgressHideTimer);
+  wxProgressCreepTimer = null;
+  wxProgressHideTimer = null;
+}
+
+function renderWxProgressBar(pct, label = "", { error = false, monotonic = false } = {}) {
+  const wrap = $("wxProgressWrap");
+  const fill = $("wxProgressFill");
+  const pctEl = $("wxProgressPct");
+  const lblEl = $("wxProgressLabel");
+  if (!wrap || !fill || !pctEl || !lblEl) return;
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct || 0))));
+  const nextPct = monotonic ? Math.max(wxCurrentProgressPct, clamped) : clamped;
+  wxCurrentProgressPct = nextPct;
+  wrap.hidden = false;
+  wrap.classList.toggle("is-error", Boolean(error));
+  wrap.setAttribute("aria-valuenow", String(nextPct));
+  fill.style.width = `${nextPct}%`;
+  pctEl.textContent = `${nextPct}%`;
+  if (label) lblEl.textContent = label;
+}
+
+function startWxProgressBar(initialLabel = "正在启动「文件传输助手」采集…") {
+  stopWxProgressTimers();
+  wxCurrentProgressPct = 0;
+  renderWxProgressBar(8, initialLabel, { error: false, monotonic: false });
+  wxProgressCreepTimer = setInterval(() => {
+    if (wxCurrentProgressPct >= 90) return;
+    const step = wxCurrentProgressPct < 45 ? 4 : (wxCurrentProgressPct < 75 ? 2 : 1);
+    renderWxProgressBar(Math.min(90, wxCurrentProgressPct + step), "", { monotonic: true });
+  }, 650);
+}
+
+function finishWxProgressBar({ ok = true, label = "" } = {}) {
+  stopWxProgressTimers();
+  renderWxProgressBar(ok ? 100 : Math.max(12, wxCurrentProgressPct), label || (ok ? "抓取完成" : "抓取未完成"), { error: !ok, monotonic: false });
+  wxProgressHideTimer = setTimeout(() => {
+    const wrap = $("wxProgressWrap");
+    if (wrap) wrap.hidden = true;
+    wxCurrentProgressPct = 0;
+  }, ok ? 1400 : 2800);
+}
+
 async function triggerPcWeChatCapture() {
   const trBtn = $("wxCaptureTransferBtn");
   const origTrLabel = trBtn?.textContent || "一键抓取「文件传输助手」最新记录";
   if (trBtn) {
     trBtn.disabled = true;
-    trBtn.textContent = "正在自动唤起微信并翻页抓取…";
+    trBtn.textContent = "正在自动抓取…";
   }
-  setWxCaptureStatus("正在无人值守定位电脑微信「文件传输助手」（若为合并转发将自动点开并翻页读取）…");
+  startWxProgressBar("正在连接电脑并唤起微信…");
+  setWxCaptureStatus("");
   try {
     const res = await apiPost("/api/wechat/capture", {
       mode: "transfer",
@@ -6735,14 +6803,17 @@ async function triggerPcWeChatCapture() {
       if (docs) fBits.push(`${docs} 个文件`);
       parts.push(`附 ${fBits.join(" + ")}`);
     }
+    const hasData = Boolean(incomingText || incomingFiles.length);
+    finishWxProgressBar({ ok: hasData, label: hasData ? "抓取完成" : "未获取到新内容" });
     if (res?.warning) {
-      setWxCaptureStatus(parts.length ? `${parts.join(" · ")}。${res.warning}` : res.warning, incomingText || incomingFiles.length ? "ok" : "warn");
+      setWxCaptureStatus(parts.length ? `${parts.join(" · ")}。${res.warning}` : res.warning, hasData ? "ok" : "warn");
     } else if (parts.length) {
       setWxCaptureStatus(parts.join(" · "), "ok");
     } else {
       setWxCaptureStatus("未获取到新内容，请先在手机微信转发到「文件传输助手」后再试。", "warn");
     }
   } catch (err) {
+    finishWxProgressBar({ ok: false, label: "抓取失败" });
     if (Number(err?.status) === 404) {
       setWxCaptureStatus("电脑端守护服务尚未加载微信采集接口，重启服务（install-daemon.bat -Restart）后生效。", "warn");
     } else {
@@ -7122,6 +7193,15 @@ function connectSse() {
       if (config) {
         state.wxConfig = { ...state.wxConfig, ...config };
         renderWxConfigUi();
+      }
+    } catch {}
+  });
+
+  es.addEventListener("wechat_capture_progress", (ev) => {
+    try {
+      const prog = JSON.parse(ev.data || "{}");
+      if (prog?.active) {
+        renderWxProgressBar(prog.pct, prog.label || "正在抓取…", { error: false, monotonic: true });
       }
     } catch {}
   });

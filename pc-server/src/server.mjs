@@ -459,6 +459,7 @@ export async function createAgentControlServer({
 
   const wechatImportService = new WeChatImportService({
     dataDir,
+    onProgress: (progress) => broadcastSse("wechat_capture_progress", progress),
     onNewItem: (item) => {
       broadcastSse("wechat_inbox_item", {
         item,

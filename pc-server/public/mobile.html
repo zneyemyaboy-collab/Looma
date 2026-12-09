@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m19" />
-  <link rel="stylesheet" href="/mobile.css?v=20261209m44" />
+  <link rel="stylesheet" href="/mobile.css?v=20261209m45" />
 </head>
 <body>
   <div id="app" class="app">
@@ -437,6 +437,15 @@
             <span class="wx-capture-sub">自动翻页读合并记录、含图截屏并匹配附件，不碰加密库</span>
           </div>
           <button type="button" id="wxCaptureTransferBtn" class="primary-full-btn wx-transfer-btn">一键抓取「文件传输助手」最新记录</button>
+          <div id="wxProgressWrap" class="wx-progress-wrap" hidden role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <div class="wx-progress-head">
+              <span id="wxProgressLabel" class="wx-progress-label">准备抓取…</span>
+              <span id="wxProgressPct" class="wx-progress-pct">0%</span>
+            </div>
+            <div class="wx-progress-track">
+              <div id="wxProgressFill" class="wx-progress-fill" style="width:0%"></div>
+            </div>
+          </div>
           <div class="wx-watch-row">
             <div class="wx-watch-copy">
               <div class="wx-watch-title">自动监听新转发</div>
@@ -573,6 +582,6 @@
 
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="/mobile.js?v=20261209m44"></script>
+  <script type="module" src="/mobile.js?v=20261209m45"></script>
 </body>
 </html>

@@ -33,3 +33,20 @@ test("parseWeChatChatText leaves unstructured plain notes intact", () => {
   assert.equal(formatByteSize(1536), "1.5 KB");
   assert.equal(formatByteSize(2 * 1024 * 1024), "2.0 MB");
 });
+
+test("parseWeChatChatText preserves Weixin 4.2 single-line inline-timestamp messages without dropping lines", () => {
+  const sample = [
+    "聊天记录某联系人A的聊天记录某联系人A: 字体有点小",
+    "某联系人A: 字体最小能稍微在24号吗 2026年12月9日 17:33",
+    "有答题的页面呀 2026年12月9日 17:37",
+    "选择题的 2026年12月9日 17:37",
+    "字儿太小 2026年12月9日 17:37",
+    "👌 2026年12月9日 17:39",
+  ].join("\n");
+  const parsed = parseWeChatChatText(sample);
+  assert.match(parsed.formatted, /有答题的页面呀/);
+  assert.match(parsed.formatted, /选择题的/);
+  assert.match(parsed.formatted, /字儿太小/);
+  assert.match(parsed.formatted, /👌/);
+  assert.match(parsed.formatted, /24号吗/);
+});

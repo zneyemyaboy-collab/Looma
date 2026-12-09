@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, resolve, sep } from "node:path";
@@ -11,7 +11,8 @@ const DEFAULT_SCRIPT_PATH = resolve(REPO_ROOT, "scripts", "capture-wechat-record
 const MAX_CAPTURED_FILES = 10;
 const MAX_SINGLE_FILE_BYTES = 45 * 1024 * 1024;
 const MAX_INBOX_ITEMS = 20;
-const CAPTURE_TIMEOUT_MS = 34_000;
+const CAPTURE_TIMEOUT_MS = 55_000;
+const PROGRESS_LINE_PREFIX = "@@PROGRESS@@ ";
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
 const BATCH_ID_RE = /^[0-9T_-]{10,36}$/;
 
@@ -106,12 +107,19 @@ export function parseWeChatChatText(rawText = "") {
         time: current.time,
         body,
       });
+    } else if (current.sender) {
+      // 严禁丢弃微信 4.2 单行带时间戳的消息正文（如「有答题的页面呀 2026年12月9日 17:37」）
+      messages.push({
+        sender: "",
+        time: current.time,
+        body: current.sender,
+      });
     }
     current = null;
   };
 
-  for (const rawLine of lines) {
-    const trimmed = rawLine.trim();
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim();
     if (!trimmed) {
       if (current && current.lines.length && current.lines[current.lines.length - 1] !== "") {
         current.lines.push("");
@@ -131,12 +139,26 @@ export function parseWeChatChatText(rawText = "") {
 
     const hm = trimmed.match(WECHAT_HEADER_RE);
     if (hm) {
-      pushCurrent();
-      const sender = hm[1].trim();
+      let nextNonEmpty = "";
+      for (let j = i + 1; j < lines.length; j += 1) {
+        const cand = lines[j].trim();
+        if (cand) { nextNonEmpty = cand; break; }
+      }
+      const headText = hm[1].trim();
       const rawTime = hm[2].trim();
       const time = currentDate && !/\d{4}/.test(rawTime) ? `${currentDate} ${rawTime}` : rawTime;
-      senderSet.add(sender);
-      current = { sender, time, lines: [] };
+      const looksLikeInlineMsg = !nextNonEmpty
+        || WECHAT_HEADER_RE.test(nextNonEmpty)
+        || WECHAT_DATE_SEP_RE.test(nextNonEmpty)
+        || /[，。！？?!,]|^(?:聊天记录|【嵌套记录|【\/嵌套记录】)/.test(headText)
+        || headText.length > 18;
+      pushCurrent();
+      if (looksLikeInlineMsg) {
+        messages.push({ sender: "", time, body: headText });
+      } else {
+        senderSet.add(headText);
+        current = { sender: headText, time, lines: [] };
+      }
       continue;
     }
 
@@ -158,25 +180,28 @@ export function parseWeChatChatText(rawText = "") {
   pushCurrent();
 
   const structuredMessages = messages.filter((m) => m.sender);
+  const timedInlineCount = messages.filter((m) => !m.sender && m.time).length;
   const isStructured = structuredMessages.length >= 2 || (structuredMessages.length === 1 && Boolean(structuredMessages[0].time));
 
   const formatted = isStructured
     ? messages.map((m) => {
-      if (!m.sender) return m.body;
+      if (!m.sender) return m.time ? `（${m.time}）${m.body}` : m.body;
       const head = m.time ? `**${m.sender}**（${m.time}）` : `**${m.sender}**`;
       return m.body.includes("\n")
         ? `${head}：\n${m.body}`
         : `${head}：${m.body}`;
     }).join("\n\n")
-    : normalized.replace(/\n{3,}/g, "\n\n");
+    : (timedInlineCount >= 2
+      ? messages.map((m) => (m.time ? `（${m.time}）${m.body}` : m.body)).join("\n")
+      : normalized.replace(/\n{3,}/g, "\n\n"));
 
   return {
     messages,
     senders: [...senderSet],
     mediaMentions,
     formatted,
-    messageCount: isStructured ? structuredMessages.length : lines.filter((l) => l.trim()).length,
-    isStructured,
+    messageCount: isStructured ? structuredMessages.length : (timedInlineCount >= 2 ? messages.length : lines.filter((l) => l.trim()).length),
+    isStructured: isStructured || timedInlineCount >= 2,
   };
 }
 
@@ -187,6 +212,7 @@ function runPowerShellCapture({
   recentCount = 6,
   captureScreenshots = true,
   skipIfUserActiveSec = 0,
+  onProgress = () => {},
 }) {
   return new Promise((resolvePromise, rejectPromise) => {
     const args = [
@@ -207,31 +233,76 @@ function runPowerShellCapture({
     if (skipIfUserActiveSec > 0) {
       args.push("-SkipIfUserActiveSec", String(skipIfUserActiveSec));
     }
-    execFile(
-      "powershell.exe",
-      args,
-      {
-        windowsHide: true,
-        timeout: CAPTURE_TIMEOUT_MS,
-        maxBuffer: 8 * 1024 * 1024,
-        encoding: "utf8",
-      },
-      (err, stdout, stderr) => {
-        const cleanOut = String(stdout || "").replace(/^\uFEFF/, "").trim();
-        const jsonStart = cleanOut.indexOf("{");
-        if (jsonStart >= 0) {
-          try {
-            const parsed = JSON.parse(cleanOut.slice(jsonStart));
-            resolvePromise(parsed);
-            return;
-          } catch {
-            // Fall through below.
+    const child = spawn("powershell.exe", args, {
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let lineBuf = "";
+    const payloadLines = [];
+    let stderrBuf = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      rejectPromise(Object.assign(new Error("电脑微信采集超时（请确认微信未被弹窗阻塞）"), { status: 504 }));
+    }, CAPTURE_TIMEOUT_MS);
+
+    const handleLine = (rawLine) => {
+      const line = String(rawLine || "").replace(/^\uFEFF/, "").trim();
+      if (!line) return;
+      if (line.startsWith(PROGRESS_LINE_PREFIX)) {
+        try {
+          const prog = JSON.parse(line.slice(PROGRESS_LINE_PREFIX.length));
+          if (typeof prog?.pct === "number" || prog?.label) {
+            onProgress({
+              active: true,
+              pct: Math.max(0, Math.min(100, Math.round(Number(prog.pct || 0)))),
+              label: String(prog.label || "").trim(),
+            });
           }
-        }
-        const detail = String(stderr || err?.message || cleanOut || "采集脚本无输出").trim().slice(0, 260);
-        rejectPromise(Object.assign(new Error(`电脑微信采集失败：${detail}`), { status: 500 }));
-      },
-    );
+        } catch {}
+        return;
+      }
+      payloadLines.push(line);
+    };
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      lineBuf += chunk;
+      let nl;
+      while ((nl = lineBuf.indexOf("\n")) >= 0) {
+        handleLine(lineBuf.slice(0, nl));
+        lineBuf = lineBuf.slice(nl + 1);
+      }
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      if (stderrBuf.length < 4000) stderrBuf += chunk;
+    });
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      rejectPromise(Object.assign(new Error(`无法启动微信采集脚本：${err.message}`), { status: 500 }));
+    });
+    child.on("close", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (lineBuf.trim()) handleLine(lineBuf);
+      for (let i = payloadLines.length - 1; i >= 0; i -= 1) {
+        const s = payloadLines[i];
+        const j = s.indexOf("{");
+        if (j < 0) continue;
+        try {
+          resolvePromise(JSON.parse(s.slice(j)));
+          return;
+        } catch {}
+      }
+      const detail = String(stderrBuf || payloadLines.join(" ") || "采集脚本无输出").trim().slice(0, 260);
+      rejectPromise(Object.assign(new Error(`电脑微信采集失败：${detail}`), { status: 500 }));
+    });
   });
 }
 
@@ -240,6 +311,7 @@ export class WeChatImportService {
   #scriptPath;
   #platform;
   #onNewItem;
+  #onProgress;
   #config = { ...DEFAULT_CONFIG };
   #items = [];
   #lastSeenSignature = "";
@@ -254,11 +326,13 @@ export class WeChatImportService {
     scriptPath = DEFAULT_SCRIPT_PATH,
     platform = process.platform,
     onNewItem = () => {},
+    onProgress = () => {},
   } = {}) {
     this.#dataDir = String(dataDir || "").trim();
     this.#scriptPath = scriptPath;
     this.#platform = platform;
     this.#onNewItem = onNewItem;
+    this.#onProgress = onProgress;
   }
 
   getInboxRoot() {
@@ -429,14 +503,27 @@ export class WeChatImportService {
     const batchDir = resolve(this.getInboxRoot(), batchId);
     await mkdir(batchDir, { recursive: true });
 
-    const raw = await runPowerShellCapture({
-      scriptPath: this.#scriptPath,
-      mode: cleanMode,
-      inboxDir: batchDir,
-      recentCount,
-      captureScreenshots,
-      skipIfUserActiveSec,
-    });
+    const emitProg = (prog) => {
+      if (fromWatcher) return;
+      try { this.#onProgress({ ...prog, mode: cleanMode, at: Date.now() }); } catch {}
+    };
+    emitProg({ active: true, pct: 6, label: "正在启动「文件传输助手」采集…" });
+    let raw;
+    try {
+      raw = await runPowerShellCapture({
+        scriptPath: this.#scriptPath,
+        mode: cleanMode,
+        inboxDir: batchDir,
+        recentCount,
+        captureScreenshots,
+        skipIfUserActiveSec,
+        onProgress: emitProg,
+      });
+    } catch (err) {
+      emitProg({ active: false, pct: 0, label: err.message || "采集失败", error: true });
+      throw err;
+    }
+    emitProg({ active: true, pct: 96, label: "正在整理聊天文本与附件…" });
 
     this.#lastPollAt = new Date().toISOString();
     if (raw?.skipped) {
@@ -543,6 +630,7 @@ export class WeChatImportService {
       this.#lastPollNote = entry.warning.slice(0, 64);
     }
 
+    emitProg({ active: false, pct: 100, label: hasContent ? "抓取完成" : "未获取到新内容" });
     return {
       ...entry,
       config: this.getPublicConfig(),
