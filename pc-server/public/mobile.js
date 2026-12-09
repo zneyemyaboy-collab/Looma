@@ -6,7 +6,7 @@ const AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|ogg|flac|aac|opus)$/i;
 const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif|mp4|m4v|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|aac|opus)$/i;
 const DELIVERABLE_BARE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif|mp4|m4v|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|aac|opus|pdf|pptx?|docx?|xlsx?|wps|et|dps|key|pages|numbers|odt|ods|odp|epub|csv|tsv|html?|zip|rar|7z|tar|gz|tgz|bz2|xz|apk|hap|ipa|exe|msi|dmg|deb|rpm|plecs|stl|step|stp|dxf|dwg|psd|ai|sketch|fig|kicad_pcb|kicad_sch|epro|slx)$/i;
 const BLOCKED_LOCAL_FILE_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|auth\.json|dshgo-auth\.json|tunnel-auth\.json|relay-auth\.json|relay-app-shares\.json|id_rsa(?:\..*)?|id_ed25519(?:\..*)?|.*\.(?:pem|key))$/i;
-const UPLOAD_NOTE_LINE_RE = /^\[(?:附件(?:文件|视频|音频|图片)?|电脑微信采集(?:文件|截屏|图片)?)\]\s+(.+?)\s*\(([^)\n]+)\)\s*->\s*(.+)$/;
+const UPLOAD_NOTE_LINE_RE = /^\[(?:附件(?:文件|视频|音频|图片)?|电脑微信采集(?:文件|截屏|图片|视频|音频)?)\]\s+(.+?)\s*\(([^)\n]+)\)\s*->\s*(.+)$/;
 
 const PERMISSION_OPTIONS = [
   { id: "safe", short: "只读安全", label: "只读安全 (Safe)", desc: "只允许读取，修改文件或执行命令前会弹窗确认" },
@@ -6433,7 +6433,7 @@ function renderWxParseMeta() {
   } else {
     bits.push(`共 ${parsed.messageCount} 行文本`);
   }
-  if (parsed.mediaCount > 0) bits.push(`提及 ${parsed.mediaCount} 处图片/文件（可一并在下方补充原图或长图）`);
+  if (parsed.mediaCount > 0) bits.push(`提及 ${parsed.mediaCount} 处图片/文件`);
   metaEl.hidden = false;
   metaEl.textContent = bits.join(" · ");
 }
@@ -6548,18 +6548,29 @@ function loadWeChatInboxEntry(itemId) {
   }
 }
 
+function syncWxMediaFieldVisibility() {
+  const field = $("wxMediaField");
+  if (!field) return;
+  field.hidden = !state.wxAttachments.length && !state.wxCapturedFiles.length;
+}
+
 function renderWxCapturedFiles() {
   const listEl = $("wxCapturedFilesList");
   if (!listEl) return;
   if (!state.wxCapturedFiles.length) {
     listEl.hidden = true;
     listEl.innerHTML = "";
+    syncWxMediaFieldVisibility();
     return;
   }
   listEl.hidden = false;
   listEl.innerHTML = state.wxCapturedFiles.map((f, idx) => {
     const isImg = Boolean(f.isImage || f.kind === "screenshot");
-    const kindLabel = f.kind === "screenshot" ? "自动视窗截屏" : "电脑微信原文件";
+    const isVid = /\.(?:mp4|mov|mkv|avi|webm|m4v)$/i.test(f.name || "");
+    const isAud = /\.(?:mp3|m4a|wav|aac|flac|ogg)$/i.test(f.name || "");
+    const kindLabel = f.kind === "screenshot"
+      ? "记录内嵌截屏"
+      : (isImg ? "微信图片原件" : (isVid ? "微信视频原件" : (isAud ? "微信音频原件" : "微信文件原件")));
     const thumbHtml = isImg && f.previewUrl
       ? `<img class="wx-captured-thumb" src="${escapeHtml(f.previewUrl)}" alt="${escapeHtml(f.name || "截屏")}" data-preview-wx-img="${idx}" />`
       : "";
@@ -6576,6 +6587,7 @@ function renderWxCapturedFiles() {
       </div>
     `;
   }).join("");
+  syncWxMediaFieldVisibility();
 }
 
 function renderWxImportControls() {
@@ -6639,8 +6651,13 @@ function buildWeChatComposedPrompt() {
   }
   if (state.wxCapturedFiles.length) {
     const lines = state.wxCapturedFiles.map((f) => {
-      const tag = (f.kind === "screenshot" || f.isImage) ? "电脑微信采集图片" : "电脑微信采集文件";
-      return `[${tag}] ${f.name} (${f.sizeLabel || formatAttachBytes(f.size || 0)}) -> ${f.path}`;
+      const nm = f.name || "";
+      const tag = (f.kind === "screenshot" || f.isImage)
+        ? "电脑微信采集图片"
+        : (/\.(?:mp4|mov|mkv|avi|webm|m4v)$/i.test(nm)
+          ? "电脑微信采集视频"
+          : (/\.(?:mp3|m4a|wav|aac|flac|ogg)$/i.test(nm) ? "电脑微信采集音频" : "电脑微信采集文件"));
+      return `[${tag}] ${nm} (${f.sizeLabel || formatAttachBytes(f.size || 0)}) -> ${f.path}`;
     });
     sections.push(lines.join("\n"));
   }
@@ -6677,25 +6694,17 @@ async function handleWxAddLocalFiles(fileList) {
   }
 }
 
-async function triggerPcWeChatCapture(mode = "transfer") {
+async function triggerPcWeChatCapture() {
   const trBtn = $("wxCaptureTransferBtn");
-  const winBtn = $("wxCaptureWindowBtn");
-  const clipBtn = $("wxCaptureClipBtn");
   const origTrLabel = trBtn?.textContent || "一键抓取「文件传输助手」最新记录";
   if (trBtn) {
     trBtn.disabled = true;
-    if (mode === "transfer") trBtn.textContent = "正在自动唤起微信并翻页抓取…";
+    trBtn.textContent = "正在自动唤起微信并翻页抓取…";
   }
-  if (winBtn) winBtn.disabled = true;
-  if (clipBtn) clipBtn.disabled = true;
-  setWxCaptureStatus(
-    mode === "transfer"
-      ? "正在无人值守定位电脑微信「文件传输助手」（若为合并转发将自动点开并翻页读取）…"
-      : (mode === "clipboard" ? "正在读取电脑剪贴板…" : "正在采集电脑微信当前窗口…"),
-  );
+  setWxCaptureStatus("正在无人值守定位电脑微信「文件传输助手」（若为合并转发将自动点开并翻页读取）…");
   try {
     const res = await apiPost("/api/wechat/capture", {
-      mode,
+      mode: "transfer",
       captureScreenshots: state.wxConfig?.captureScreenshots !== false,
     });
     if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
@@ -6706,20 +6715,11 @@ async function triggerPcWeChatCapture(mode = "transfer") {
     const incomingText = String(res?.text || "").trim();
     const textarea = $("wxRawTextInput");
     if (incomingText && textarea) {
-      textarea.value = mode === "transfer"
-        ? incomingText
-        : (textarea.value.trim() && textarea.value.trim() !== incomingText ? `${textarea.value.trim()}\n\n${incomingText}` : incomingText);
+      textarea.value = incomingText;
     }
     const incomingFiles = Array.isArray(res?.files) ? res.files : [];
-    if (mode === "transfer" && (incomingText || incomingFiles.length)) {
+    if (incomingText || incomingFiles.length) {
       state.wxCapturedFiles = incomingFiles.slice(0, 10);
-    } else {
-      for (const f of incomingFiles) {
-        if (!f?.path) continue;
-        if (state.wxCapturedFiles.some((x) => x.path === f.path)) continue;
-        if (state.wxCapturedFiles.length >= 10) break;
-        state.wxCapturedFiles.push(f);
-      }
     }
     renderWxCapturedFiles();
     renderWxParseMeta();
@@ -6753,8 +6753,6 @@ async function triggerPcWeChatCapture(mode = "transfer") {
       trBtn.disabled = false;
       trBtn.textContent = origTrLabel;
     }
-    if (winBtn) winBtn.disabled = false;
-    if (clipBtn) clipBtn.disabled = false;
   }
 }
 
@@ -6777,7 +6775,7 @@ function transferWxAttachmentsTo(target) {
 async function applyWeChatImport({ autoSend = true } = {}) {
   const composed = buildWeChatComposedPrompt();
   if (!composed && !state.wxAttachments.length) {
-    showToast("请先粘贴聊天记录、采集电脑微信或添加文件");
+    showToast("请先点上方抓取「文件传输助手」或输入内容");
     return;
   }
   const target = (state.wxTarget === "chat" && state.activeThreadId) ? "chat" : "new";
@@ -6894,6 +6892,7 @@ async function consumeNativeSharedPayload() {
   }
   if (reconstructed.length) {
     await handleWxAddLocalFiles(reconstructed);
+    syncWxMediaFieldVisibility();
   }
   openWechatImportSheet();
   const summary = [];
@@ -8254,9 +8253,7 @@ function bindEvents() {
   $("wechatImportBackdrop")?.addEventListener("click", (e) => {
     if (e.target === $("wechatImportBackdrop")) closeWechatImportSheet();
   });
-  $("wxCaptureTransferBtn")?.addEventListener("click", () => void triggerPcWeChatCapture("transfer"));
-  $("wxCaptureWindowBtn")?.addEventListener("click", () => void triggerPcWeChatCapture("window"));
-  $("wxCaptureClipBtn")?.addEventListener("click", () => void triggerPcWeChatCapture("clipboard"));
+  $("wxCaptureTransferBtn")?.addEventListener("click", () => void triggerPcWeChatCapture());
   $("wxAutoWatchSwitch")?.addEventListener("change", async (e) => {
     const enabled = Boolean(e.target?.checked);
     const ok = await updateWeChatWatchConfig({ autoWatch: enabled });
@@ -8295,17 +8292,12 @@ function bindEvents() {
     renderWxCapturedFiles();
     renderWxParseMeta();
   });
-  $("wxAddFilesBtn")?.addEventListener("click", () => $("wxFileInput")?.click());
-  $("wxFileInput")?.addEventListener("change", async (e) => {
-    const input = e.currentTarget;
-    if (input?.files?.length) {
-      await handleWxAddLocalFiles(input.files);
-      input.value = "";
-    }
-  });
   $("wxAttachStrip")?.addEventListener("click", (e) => {
     const rm = e.target.closest("[data-remove-attach]");
-    if (rm) removeAttachment("wx", rm.dataset.removeAttach);
+    if (rm) {
+      removeAttachment("wx", rm.dataset.removeAttach);
+      syncWxMediaFieldVisibility();
+    }
   });
   $("wxCapturedFilesList")?.addEventListener("click", (e) => {
     const thumb = e.target.closest("[data-preview-wx-img]");

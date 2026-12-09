@@ -4222,12 +4222,6 @@ button, input, textarea, select {
   color: var(--text-muted);
 }
 
-.wx-capture-actions {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
-}
-
 .wx-transfer-btn {
   min-height: 40px;
   font-size: 13.5px;
@@ -4446,26 +4440,6 @@ button, input, textarea, select {
   border-radius: 7px;
   cursor: pointer;
   flex-shrink: 0;
-}
-
-.wx-tip-box {
-  margin-top: 4px;
-  border-radius: 11px;
-  border: 1px dashed var(--border);
-  padding: 8px 11px;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--text-muted);
-}
-
-.wx-tip-box summary {
-  cursor: pointer;
-  color: var(--text-secondary);
-  font-weight: 500;
-}
-
-.wx-tip-box p {
-  margin: 6px 0 0;
 }
 
 .wx-submit-row {

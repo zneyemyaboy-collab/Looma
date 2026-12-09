@@ -3409,10 +3409,8 @@ export async function createAgentControlServer({
 
       if (pathname === "/api/wechat/capture" && request.method === "POST") {
         const body = await readJsonBody(request).catch(() => ({}));
-        const rawMode = String(body?.mode || "transfer").trim().toLowerCase();
-        const mode = rawMode === "clipboard" ? "clipboard" : (rawMode === "window" ? "window" : "transfer");
         const result = await wechatImportService.captureFromDesktop({
-          mode,
+          mode: "transfer",
           captureScreenshots: body?.captureScreenshots,
           recentCount: body?.recentCount,
         });

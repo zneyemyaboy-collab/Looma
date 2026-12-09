@@ -424,7 +424,7 @@ export class WeChatImportService {
     if (this.#platform !== "win32") {
       throw Object.assign(new Error("电脑微信合规采集当前仅支持 Windows 桌面端"), { status: 400 });
     }
-    const cleanMode = mode === "clipboard" ? "clipboard" : (mode === "window" ? "window" : "transfer");
+    const cleanMode = "transfer";
     const batchId = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}_${randomUUID().slice(0, 4)}`;
     const batchDir = resolve(this.getInboxRoot(), batchId);
     await mkdir(batchDir, { recursive: true });
@@ -535,7 +535,7 @@ export class WeChatImportService {
     }
 
     if (hasContent) {
-      if (cleanMode === "transfer") this.#lastSeenSignature = signature;
+      this.#lastSeenSignature = signature;
       this.#items = [entry, ...this.#items.filter((it) => it.signature !== signature)].slice(0, MAX_INBOX_ITEMS);
       this.#lastPollNote = `手动抓回：${recordTitle || entry.sourceWindow || "新内容"}`;
       await this.#saveState();

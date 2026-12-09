@@ -1,5 +1,5 @@
 ﻿param(
-  [ValidateSet('transfer', 'window', 'clipboard')]
+  [ValidateSet('transfer')]
   [string]$Mode = 'transfer',
   [string]$InboxDir = '',
   [int]$RecentCount = 6,
@@ -192,58 +192,6 @@ function Add-CapturedFile {
   }) | Out-Null
 }
 
-function Strip-HtmlFragment {
-  param([string]$Html)
-  if ([string]::IsNullOrWhiteSpace($Html)) { return '' }
-  $body = $Html
-  $si = $body.IndexOf('<!--StartFragment-->')
-  $ei = $body.IndexOf('<!--EndFragment-->')
-  if ($si -ge 0 -and $ei -gt $si) {
-    $body = $body.Substring($si + 20, $ei - $si - 20)
-  }
-  $body = [regex]::Replace($body, '<br\s*/?>', "`n", 'IgnoreCase')
-  $body = [regex]::Replace($body, '</(?:p|div|li|tr|h[1-6])>', "`n", 'IgnoreCase')
-  $body = [regex]::Replace($body, '<[^>]+>', '')
-  $body = [System.Net.WebUtility]::HtmlDecode($body)
-  $body = [regex]::Replace($body, "`r`n?", "`n")
-  $body = [regex]::Replace($body, "`n{3,}", "`n`n")
-  return $body.Trim()
-}
-
-function Read-ClipboardData {
-  $clipText = ''
-  try {
-    if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
-      foreach ($p in [System.Windows.Forms.Clipboard]::GetFileDropList()) {
-        Add-CapturedFile -Path ([string]$p) -Kind 'file'
-      }
-    }
-  } catch {}
-  try {
-    if ([System.Windows.Forms.Clipboard]::ContainsImage() -and (Ensure-InboxDir)) {
-      $img = [System.Windows.Forms.Clipboard]::GetImage()
-      if ($null -ne $img) {
-        try {
-          $ts = (Get-Date).ToString('yyyyMMdd-HHmmss')
-          $imgPath = Join-Path $InboxDir "wechat-clip-$ts.png"
-          $img.Save($imgPath, [System.Drawing.Imaging.ImageFormat]::Png)
-          Add-CapturedFile -Path $imgPath -Kind 'screenshot'
-        } finally {
-          $img.Dispose()
-        }
-      }
-    }
-  } catch {}
-  try {
-    if ([System.Windows.Forms.Clipboard]::ContainsText([System.Windows.Forms.TextDataFormat]::UnicodeText)) {
-      $clipText = [string][System.Windows.Forms.Clipboard]::GetText([System.Windows.Forms.TextDataFormat]::UnicodeText)
-    } elseif ([System.Windows.Forms.Clipboard]::ContainsText([System.Windows.Forms.TextDataFormat]::Html)) {
-      $clipText = Strip-HtmlFragment -Html ([string][System.Windows.Forms.Clipboard]::GetText([System.Windows.Forms.TextDataFormat]::Html))
-    }
-  } catch {}
-  return $clipText.Trim()
-}
-
 function Get-WeChatProcesses {
   return @(Get-Process -Name 'Weixin', 'WeChat' -ErrorAction SilentlyContinue)
 }
@@ -286,19 +234,6 @@ function Get-WeChatTopWindows {
     } catch {}
   }
   return $out.ToArray()
-}
-
-function Score-WeChatWindow {
-  param($Win)
-  $score = 10
-  $cls = [string]$Win.ClassName
-  $title = [string]$Win.Title
-  if ($cls -match 'ChatRecord|RecordWnd|MsgRecord|RecordDetail') { $score += 95 }
-  if ($title -match '聊天记录|Chat History|群聊的聊天记录') { $score += 85 }
-  if ($title -match '文件传输助手|File Transfer') { $score += 65 }
-  if ($title -notin @('', '微信', 'WeChat', 'Weixin', '微信窗口')) { $score += 25 }
-  if ($cls -match 'WeChatMainWndForPC|WeixinMainWndForPC|MainWindow') { $score += 20 }
-  return $score
 }
 
 function Ensure-WeChatMainWindow {
@@ -689,37 +624,6 @@ function Save-WindowScreenshot {
   return $outPath
 }
 
-function Save-RegionScreenshot {
-  param([double]$Left, [double]$Top, [double]$Width, [double]$Height, [string]$FileName)
-  if ($MaxScreenshots -le 0) { return '' }
-  if (-not (Ensure-InboxDir)) { return '' }
-  $x = [int][Math]::Max(0, [Math]::Round($Left))
-  $y = [int][Math]::Max(0, [Math]::Round($Top))
-  $w = [int][Math]::Round($Width)
-  $h = [int][Math]::Round($Height)
-  if ($w -lt 100 -or $h -lt 80) { return '' }
-  $vScreen = [System.Windows.Forms.SystemInformation]::VirtualScreen
-  if ($x + $w -gt $vScreen.Right) { $w = $vScreen.Right - $x }
-  if ($y + $h -gt $vScreen.Bottom) { $h = $vScreen.Bottom - $y }
-  if ($w -lt 100 -or $h -lt 80) { return '' }
-
-  $outPath = Join-Path $InboxDir $FileName
-  $bmp = New-Object System.Drawing.Bitmap($w, $h)
-  try {
-    $g = [System.Drawing.Graphics]::FromImage($bmp)
-    try {
-      $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
-    } finally {
-      $g.Dispose()
-    }
-    $bmp.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
-  } finally {
-    $bmp.Dispose()
-  }
-  Add-CapturedFile -Path $outPath -Kind 'screenshot'
-  return $outPath
-}
-
 function Get-WeChatReceivedFileDirs {
   $dirs = New-Object System.Collections.Generic.List[string]
   $roots = New-Object System.Collections.Generic.List[string]
@@ -762,16 +666,21 @@ function Collect-MatchingReceivedFiles {
   $dirs = Get-WeChatReceivedFileDirs
   if ($dirs.Count -eq 0) { return }
   $mentioned = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-  $fileMatches = [regex]::Matches([string]$CapturedText, '([^\r\n\[\]<>:"/\\|?*]{1,100}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|csv|txt|md|html?|mp4|mov|mp3|m4a|wav|png|jpe?g|webp))', 'IgnoreCase')
+  $fileMatches = [regex]::Matches([string]$CapturedText, '([^\r\n\[\]<>:"/\\|?*]{1,100}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|tar|gz|csv|txt|md|json|xml|html?|mp4|mov|mkv|avi|webm|m4v|mp3|m4a|wav|aac|flac|ogg|png|jpe?g|webp|gif|bmp|svg))', 'IgnoreCase')
   foreach ($m in $fileMatches) {
     $fn = $m.Groups[1].Value.Trim()
     if ($fn.Length -ge 3) { [void]$mentioned.Add($fn) }
   }
   $cutoff = (Get-Date).AddMinutes(-$RecentFileMinutes)
+  $recentWindow = (Get-Date).AddMinutes(-15)
   $candidates = New-Object System.Collections.Generic.List[object]
   foreach ($d in $dirs) {
+    $isVideoDir = ($d -match '(?:msg|FileStorage)\\video$')
     Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
-      $isMentioned = $mentioned.Contains($_.Name)
+      $name = $_.Name
+      if ($name -match '\.(?:tmp|part|crdownload|downloading|dat|db|db-wal|db-shm|bak|ini|lnk)$') { return }
+      if ($isVideoDir -and $name -match '\.(?:jpe?g|png|webp)$') { return }
+      $isMentioned = $mentioned.Contains($name)
       if ($isMentioned -or $_.LastWriteTime -ge $cutoff) {
         $candidates.Add([pscustomobject]@{
           File = $_
@@ -783,7 +692,7 @@ function Collect-MatchingReceivedFiles {
   $ordered = $candidates | Sort-Object @{ Expression = 'Priority'; Descending = $true }, @{ Expression = { $_.File.LastWriteTime }; Descending = $true }
   foreach ($c in $ordered) {
     if ($capturedFiles.Count -ge 10) { break }
-    if ($c.Priority -eq 1 -or ($c.File.LastWriteTime -ge (Get-Date).AddMinutes(-10))) {
+    if ($c.Priority -eq 1 -or ($c.File.LastWriteTime -ge $recentWindow)) {
       Add-CapturedFile -Path $c.File.FullName -Kind 'file'
     }
   }
@@ -860,20 +769,6 @@ function Capture-RecordWindowAllPages {
   return ($allLines -join "`n").Trim()
 }
 
-if ($Mode -eq 'clipboard') {
-  $clipText = Read-ClipboardData
-  $result.sourceWindow = '电脑剪贴板'
-  $result.text = $clipText
-  $result.files = $capturedFiles.ToArray()
-  if ($clipText.Length -gt 0 -or $capturedFiles.Count -gt 0) {
-    $result.ok = $true
-  } else {
-    $result.warning = '电脑剪贴板目前为空。请先在电脑微信复制聊天记录文字、截图或文件后再试。'
-  }
-  $result | ConvertTo-Json -Depth 4 -Compress
-  exit 0
-}
-
 if ([WxNative]::IsDesktopLocked()) {
   $result.warning = '实验室电脑当前处于锁屏状态，Windows 已暂停界面自动化。请解锁电脑后再试（消息仍安全保留在微信文件传输助手里）。'
   $result | ConvertTo-Json -Depth 4 -Compress
@@ -889,46 +784,6 @@ if ($SkipIfUserActiveSec -gt 0) {
     $result | ConvertTo-Json -Depth 4 -Compress
     exit 0
   }
-}
-
-if ($Mode -eq 'window') {
-  $clipText = Read-ClipboardData
-  $wins = Get-WeChatTopWindows
-  $best = $wins | Sort-Object { Score-WeChatWindow $_ } -Descending | Select-Object -First 1
-  if ($null -eq $best) {
-    $result.text = $clipText
-    $result.files = $capturedFiles.ToArray()
-    if ($clipText.Length -gt 0 -or $capturedFiles.Count -gt 0) {
-      $result.ok = $true
-      $result.sourceWindow = '电脑剪贴板（兜底）'
-      $result.warning = '未检测到展开的电脑微信窗口，已自动回落读取电脑剪贴板内容。'
-    } else {
-      $result.warning = '未检测到展开的电脑微信窗口，请直接点「抓文件传输助手」。'
-    }
-  } else {
-    $result.sourceWindow = $best.Title
-    $score = Score-WeChatWindow $best
-    $lines = if ($score -ge 60) {
-      Extract-ElementLines -RootElement $best.Element
-    } else {
-      Extract-ElementLines -RootElement $best.Element -MinLeft ($best.Rect.Left + $best.Rect.Width * 0.27)
-    }
-    $winText = ($lines -join "`n").Trim()
-    if ($winText.Length -gt 0) {
-      $result.text = $winText
-      $result.ok = $true
-      Collect-MatchingReceivedFiles -CapturedText $winText
-    } elseif ($clipText.Length -gt 0 -or $capturedFiles.Count -gt 0) {
-      $result.text = $clipText
-      $result.ok = $true
-      $result.sourceWindow = "$($best.Title) · 剪贴板回落"
-    } else {
-      $result.warning = "已定位微信窗口「$($best.Title)」，但未提取到可读文字。"
-    }
-    $result.files = $capturedFiles.ToArray()
-  }
-  $result | ConvertTo-Json -Depth 4 -Compress
-  exit 0
 }
 
 $prevFg = [WxNative]::GetForegroundWindow()

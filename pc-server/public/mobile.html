@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m19" />
-  <link rel="stylesheet" href="/mobile.css?v=20261209m42" />
+  <link rel="stylesheet" href="/mobile.css?v=20261209m44" />
 </head>
 <body>
   <div id="app" class="app">
@@ -437,10 +437,6 @@
             <span class="wx-capture-sub">自动翻页读合并记录、含图截屏并匹配附件，不碰加密库</span>
           </div>
           <button type="button" id="wxCaptureTransferBtn" class="primary-full-btn wx-transfer-btn">一键抓取「文件传输助手」最新记录</button>
-          <div class="wx-capture-actions">
-            <button type="button" id="wxCaptureWindowBtn" class="secondary-full-btn">抓当前微信窗</button>
-            <button type="button" id="wxCaptureClipBtn" class="secondary-full-btn">读电脑剪贴板</button>
-          </div>
           <div class="wx-watch-row">
             <div class="wx-watch-copy">
               <div class="wx-watch-title">自动监听新转发</div>
@@ -451,7 +447,7 @@
               <span class="switch-slider"></span>
             </label>
           </div>
-          <div class="wx-watch-opts">
+  <div class="wx-watch-opts">
             <div class="dir-chips" id="wxIntervalChips">
               <button type="button" class="dir-chip" data-wx-interval="30">30 秒</button>
               <button type="button" class="dir-chip is-active" data-wx-interval="45">45 秒</button>
@@ -478,23 +474,14 @@
               <button type="button" id="wxClearBtn" class="inline-accent-btn">清空</button>
             </div>
           </div>
-          <textarea id="wxRawTextInput" class="sheet-textarea wx-textarea" rows="6" placeholder="粘贴微信「多选 → 复制」的聊天记录，或点上方直接抓取电脑微信已打开的合并聊天记录…"></textarea>
+          <textarea id="wxRawTextInput" class="sheet-textarea wx-textarea" rows="5" placeholder="转发到微信「文件传输助手」后点上方一键抓取，内容会自动填入这里…"></textarea>
           <div id="wxParseMeta" class="wx-parse-meta" hidden></div>
         </div>
 
-        <div class="sheet-field">
-          <div class="field-label-row">
-            <label class="field-label">合并记录长图 / 原图 / 文档</label>
-            <button type="button" id="wxAddFilesBtn" class="inline-accent-btn">+ 批量选择文件</button>
-          </div>
-          <input type="file" id="wxFileInput" multiple hidden />
+        <div id="wxMediaField" class="sheet-field" hidden>
+          <label class="field-label">已抓回的图片与文件</label>
           <div id="wxAttachStrip" class="attach-strip is-sheet" hidden></div>
           <div id="wxCapturedFilesList" class="wx-captured-list" hidden></div>
-          <details class="wx-tip-box">
-            <summary>鸿蒙手机使用说明（合并聊天记录 / 图片 / 文档）</summary>
-            <p>① <b>全程不碰电脑（推荐）</b>：手机微信把客户的合并转发聊天记录 1 秒转给「文件传输助手」→ 回到 Looma 点上方 <b>「一键抓取『文件传输助手』最新记录」</b>（或打开「自动监听新转发」，抓到后自动通知你）。需实验室电脑保持未锁屏且桌面微信已登录；常收 Word/PDF/PPT 建议在电脑微信「设置 → 文件管理」开启自动下载。</p>
-            <p>② <b>电脑锁屏时备选</b>：鸿蒙原生微信暂不支持笔记导出长图，可直接用华为系统 <b>截屏后点「滚动截屏」</b>（或单指关节画 S）保存长图后在这里上传；单个文档可在微信点右上角「…」→ <b>「用其他应用打开 → Looma」</b>。</p>
-          </details>
         </div>
 
         <div class="sheet-field">
@@ -586,6 +573,6 @@
 
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="/mobile.js?v=20261209m43"></script>
+  <script type="module" src="/mobile.js?v=20261209m44"></script>
 </body>
 </html>
