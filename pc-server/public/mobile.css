@@ -1263,39 +1263,6 @@ button, input, textarea, select {
   color: var(--text);
 }
 
-/* Claude 风格极简消息底部操作条 */
-.msg-agent-footer {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 8px;
-}
-
-.msg-copy-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  height: 26px;
-  padding: 0 7px;
-  margin-left: -7px;
-  border: none;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 12px;
-  cursor: pointer;
-  transition: color 0.14s ease, background 0.14s ease;
-}
-
-.msg-copy-btn:active {
-  background: var(--surface-subtle);
-  color: var(--text);
-}
-
-.msg-copy-btn.is-copied {
-  color: var(--status-ok);
-}
-
 /* Claude App / Claude Code 1:1 极简思考块 & 统一纵向时间线 */
 .cc-trace-group,
 .cc-thinking {

@@ -93,7 +93,6 @@ const state = {
   quotas: [],
   quotasUpdatedAt: 0,
   modelsByProvider: new Map(),
-  renderedAgentTexts: [],
   workspacesInfo: null,
   selectedWsParent: "",
   pendingRequests: [],
@@ -3056,7 +3055,6 @@ function renderChatStream({ forceDom = false } = {}) {
   }
 
   const parts = [];
-  const nextAgentTexts = [];
   for (const turn of turns) {
     const items = Array.isArray(turn.items) ? turn.items : [];
     let pendingTraces = [];
@@ -3103,12 +3101,7 @@ function renderChatStream({ forceDom = false } = {}) {
           if (renderedMd || mediaItems.length) {
             flushTraces();
             lastAgentNorm = aNorm;
-            const msgIdx = nextAgentTexts.length;
-            nextAgentTexts.push(aText);
-            const footerHtml = (renderedMd && aText.length >= 24)
-              ? `<div class="msg-agent-footer"><button type="button" class="msg-copy-btn" data-copy-msg="${msgIdx}" aria-label="复制回复" title="复制回复">${MD_COPY_ICON_SVG}<span>复制</span></button></div>`
-              : "";
-            parts.push(`<div class="msg-agent"><div class="msg-agent-body">${renderedMd}</div>${renderMediaCardsHtml(mediaItems)}${footerHtml}</div>`);
+            parts.push(`<div class="msg-agent"><div class="msg-agent-body">${renderedMd}</div>${renderMediaCardsHtml(mediaItems)}</div>`);
           }
         }
         continue;
@@ -3131,7 +3124,6 @@ function renderChatStream({ forceDom = false } = {}) {
     parts.push(renderOptimisticBubbleHtml(entry));
   }
 
-  state.renderedAgentTexts = nextAgentTexts;
   const nextHtml = parts.join("");
   const nextKey = `${t.id}::${nextHtml}`;
   if (forceDom || state.lastRenderedStreamKey !== nextKey) {
@@ -4955,21 +4947,6 @@ function bindEvents() {
         .then(() => {
           flashCopyLabel(copyTableBtn, "已复制");
           showToast("表格已复制");
-        })
-        .catch(() => showToast("复制失败"));
-      return;
-    }
-    const copyMsgBtn = e.target.closest("[data-copy-msg]");
-    if (copyMsgBtn) {
-      const idx = Number(copyMsgBtn.dataset.copyMsg);
-      const rawText = Number.isInteger(idx) && state.renderedAgentTexts[idx]
-        ? state.renderedAgentTexts[idx]
-        : (copyMsgBtn.closest(".msg-agent")?.querySelector(".msg-agent-body")?.innerText || "");
-      if (!rawText) return;
-      navigator.clipboard?.writeText(rawText)
-        .then(() => {
-          flashCopyLabel(copyMsgBtn, "已复制");
-          showToast("回复已复制");
         })
         .catch(() => showToast("复制失败"));
       return;
