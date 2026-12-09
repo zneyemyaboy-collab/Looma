@@ -1120,6 +1120,24 @@ function getFileTypeMeta(filePath = "") {
   return { kind: "file", ext, badge: extUpper, label: ext ? `${extUpper} 附件` : "附件文件", tone: "slate" };
 }
 
+const MD_LINK_RE = /(!?)\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|((?:\([^()\n]*\)|(?!\]\()[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)/g;
+const BARE_FILE_URI_WITH_EXT_RE = /\bfile:\/\/\/[^\r\n"'<>|*?)）\]】，。；！？、]+?\.(?:7z|[A-Za-z][A-Za-z0-9_-]{0,11})(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?(?=$|[\s)）\]】"'>，。；！？、,;])/gi;
+const BARE_FILE_URI_RE = /\bfile:\/\/\/[^\s)）\]】"'>]+/gi;
+
+function isPlausibleMdLinkTarget(target, { fromAngle = false } = {}) {
+  const s = String(target || "").trim();
+  if (!s) return false;
+  if (fromAngle) return true;
+  if (/^(?:https?:\/\/|mailto:|tel:)/i.test(s)) return !/\s/.test(s);
+  if (/^(?:file:\/\/|data:|javascript:|vbscript:)/i.test(s)) return true;
+  if (/^(?:\\\\\?\\|\\\\|[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var|opt|etc)\/|\.{1,2}[\\/])/.test(s)) return true;
+  if (/\s/.test(s)) {
+    if (/[。；！？]/.test(s)) return false;
+    return isLikelyLocalFileRef(s);
+  }
+  return /[\\/.:#]/.test(s);
+}
+
 function isLikelyLocalFileRef(rawTarget) {
   const { cleanTarget } = splitLocalFileAnchor(rawTarget);
   if (!cleanTarget) return false;
@@ -1235,36 +1253,40 @@ function extractMediaFromText(rawText, threadId) {
   }
   let prose = nonUploadLines.join("\n");
 
-  // 1. Markdown 图片、媒体或本地文件链接 ![alt](target) / [label](target)
-  const mdLinkRe = /!?\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)/g;
-  prose = prose.replace(mdLinkRe, (_, label = "", angleTarget = "", plainTarget = "") => {
-    const target = angleTarget || plainTarget || "";
+  // 1. Markdown 图片、媒体或本地文件链接 ![alt](target) / [label](target)（支持含空格与括号的路径）
+  prose = prose.replace(MD_LINK_RE, (full, _bang = "", label = "", angleTarget = "", plainTarget = "") => {
+    const target = String(angleTarget || plainTarget || "").trim();
+    if (!isPlausibleMdLinkTarget(target, { fromAngle: Boolean(angleTarget) })) {
+      return full;
+    }
+    const cleanLabel = String(label || "").trim().replace(/^`([^`]+)`$/, "$1");
     const cleanNoQuery = target.split(/[?#]/)[0];
     const isMedia = MEDIA_EXT_RE.test(cleanNoQuery) || /^data:image\//i.test(target);
     if (isMedia) {
-      push(target, { label });
+      push(target, { label: cleanLabel });
       return " ";
     }
-    if (/^(?:打开|查看|定位|进入|浏览).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(label.trim())) {
+    if (/^(?:打开|查看|定位|进入|浏览).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(cleanLabel)) {
       return " ";
     }
     const { lineAnchor } = splitLocalFileAnchor(target);
     if (!lineAnchor && isLikelyLocalFileRef(target)) {
-      push(target, { label });
+      push(target, { label: cleanLabel });
     }
     return " ";
   });
 
-  // 2. 裸露 file:///... 本地文件/媒体链接
-  const fileUriRe = /\bfile:\/\/\/[^\s)）\]】"'>]+/gi;
-  prose = prose.replace(fileUriRe, (rawUri) => {
+  // 2. 裸露 file:///... 本地文件/媒体链接（优先支持含空格文件名，再兜底无空格 URI）
+  const handleBareFileUri = (rawUri) => {
     const isMedia = MEDIA_EXT_RE.test(rawUri.split(/[?#]/)[0]);
     const { lineAnchor } = splitLocalFileAnchor(rawUri);
     if (isMedia || (!lineAnchor && isLikelyLocalFileRef(rawUri))) {
       push(rawUri);
     }
     return " ";
-  });
+  };
+  prose = prose.replace(BARE_FILE_URI_WITH_EXT_RE, handleBareFileUri);
+  prose = prose.replace(BARE_FILE_URI_RE, handleBareFileUri);
 
   // 3. 反引号内的本地绝对路径（支持含空格文件名）、工作区相对路径或可交付文件名
   const codeRefRe = /`([^`\n]{2,360})`/g;
@@ -1876,25 +1898,13 @@ function closeFilePreviewModal() {
   state.filePreview = null;
 }
 
-/* 判断一行文本是否属于仅电脑端可打开的目录链接或已被卡片替代的纯图片语法 */
+/* 判断一行文本是否属于已被下方卡片替代的纯图片 Markdown 语法 */
 function isMobileUnpreviewableLine(line) {
   const t = String(line || "").trim();
   if (!t) return false;
-  // 整行是纯桌面端目录/文件夹链接，例如 [打开全套素材目录](<C:/dir/>)
-  const soleLink = t.match(/^(?:[-*•]\s+)?\[([^\]]+)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)$/);
-  if (soleLink) {
-    const label = String(soleLink[1] || "").trim();
-    const target = String(soleLink[2] || soleLink[3] || "").trim();
-    const isRemoteHttp = /^https?:\/\//i.test(target);
-    if (!isRemoteHttp && /^(?:打开|查看|浏览|定位|进入).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(label)) {
-      return true;
-    }
-    if (!isRemoteHttp && !MEDIA_EXT_RE.test(target.split(/[?#]/)[0]) && !isLikelyLocalFileRef(target)) {
-      return true;
-    }
-  }
   // 整行是纯 Markdown 图片标签（下方媒体卡片已直接预览，无需再留一行文字占位）
-  if (/^(?:[-*•]\s+)?!\[[^\]]*\]\(\s*(?:<[^>\n]+>|[^)\s]+)\s*\)$/.test(t)) {
+  const imgMatch = t.match(/^(?:[-*•]\s+)?!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:\([^()\n]*\)|(?!\]\()[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)$/);
+  if (imgMatch && isPlausibleMdLinkTarget(imgMatch[1] || imgMatch[2] || "", { fromAngle: Boolean(imgMatch[1]) })) {
     return true;
   }
   return false;
@@ -1902,6 +1912,7 @@ function isMobileUnpreviewableLine(line) {
 
 /* Claude 手机端风格 GFM Markdown 渲染器（表格/卡片双视图、分割线、嵌套列表、任务清单、引用、Alerts、代码块折叠、安全过滤本地路径） */
 const MD_FILE_CHIP_SVG = `<svg class="md-file-chip-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2Z"/><path d="M9.5 2v3.5H13"/></svg>`;
+const MD_FOLDER_CHIP_SVG = `<svg class="md-file-chip-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.2A1.2 1.2 0 0 1 3.2 3h2.9l1.4 1.5h5.3A1.2 1.2 0 0 1 14 5.7v6.1a1.2 1.2 0 0 1-1.2 1.2H3.2A1.2 1.2 0 0 1 2 11.8Z"/></svg>`;
 const MD_COPY_ICON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6"/></svg>`;
 const MD_CHECK_ICON_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.6 11.5 12.5 4.5"/></svg>`;
 const MD_CARD_ICON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.5" width="11.6" height="4.4" rx="1.3"/><rect x="2.2" y="9.1" width="11.6" height="4.4" rx="1.3"/></svg>`;
@@ -1920,18 +1931,22 @@ const MD_ALERT_META = {
   caution: { label: "警告", cls: "is-caution" },
 };
 
-function renderMdFileChip(label, rawTarget = "") {
+function renderMdFileChip(label, rawTarget = "", { isDir = false } = {}) {
   const text = String(label || "").trim();
   if (!text) return "";
   const { cleanTarget, lineAnchor } = splitLocalFileAnchor(rawTarget);
   const localPath = cleanTarget && !/^(?:https?:|mailto:|tel:|data:|javascript:|#)/i.test(cleanTarget)
     ? normalizeLocalMediaPath(cleanTarget)
     : "";
+  const dirMode = Boolean(isDir || (localPath && (/[\\/]$/.test(cleanTarget) || !isLikelyLocalFileRef(cleanTarget))));
+  const iconSvg = dirMode ? MD_FOLDER_CHIP_SVG : MD_FILE_CHIP_SVG;
+  const dirCls = dirMode ? " is-dir" : "";
   if (localPath && !BLOCKED_LOCAL_FILE_RE.test(localPath)) {
     const fileName = shortenLocalPathLabel(localPath) || text;
-    return `<button type="button" class="md-file-chip is-clickable" data-file-preview-path="${escapeHtml(localPath)}" data-file-preview-name="${escapeHtml(fileName)}"${lineAnchor ? ` data-file-preview-line="${lineAnchor}"` : ""} title="预览或下载 ${escapeHtml(fileName)}">${MD_FILE_CHIP_SVG}<span>${escapeHtml(text)}</span></button>`;
+    const hint = dirMode ? `浏览文件夹 ${fileName}` : `预览或下载 ${fileName}`;
+    return `<button type="button" class="md-file-chip is-clickable${dirCls}" data-file-preview-path="${escapeHtml(localPath)}" data-file-preview-name="${escapeHtml(fileName)}"${lineAnchor ? ` data-file-preview-line="${lineAnchor}"` : ""} title="${escapeHtml(hint)}">${iconSvg}<span>${escapeHtml(text)}</span></button>`;
   }
-  return `<span class="md-file-chip">${MD_FILE_CHIP_SVG}<span>${escapeHtml(text)}</span></span>`;
+  return `<span class="md-file-chip${dirCls}">${iconSvg}<span>${escapeHtml(text)}</span></span>`;
 }
 
 function applyInlineEmphasis(escaped) {
@@ -1961,44 +1976,53 @@ function renderInlineMarkdown(text) {
     return `\u0000MDT${idx}\u0000`;
   };
 
-  // 1. 移除已渲染为内联卡片的 Markdown 图片标签（支持 <含空格路径> 与普通路径）
-  raw = raw.replace(/!\[[^\]]*\]\(\s*(?:<[^>\n]+>|[^)\s]+)\s*\)/g, "");
-
-  // 2. 先保护行内代码 `...`，防止内部链接/星号/下划线被误解析
+  // 1. 先保护行内代码 `...`，防止内部链接/星号/下划线被误解析
   raw = raw.replace(/`([^`\n]+)`/g, (_, code) => {
     const trimmed = code.trim();
-    const isLongWinPath = /^(?:\\\\\?\\)?[A-Za-z]:[\\/][^\s]+/.test(trimmed) && trimmed.length > 28;
-    const isLongUnixPath = /^\/(?:Users|home|opt|var|etc)\/[^\s]+/.test(trimmed) && trimmed.length > 28;
+    const isLongWinPath = /^(?:\\\\\?\\)?[A-Za-z]:[\\/][^\r\n]+/.test(trimmed) && !/\s--?[A-Za-z]/.test(trimmed) && trimmed.length > 28;
+    const isLongUnixPath = /^\/(?:Users|home|opt|var|etc)\/[^\r\n]+/.test(trimmed) && !/\s--?[A-Za-z]/.test(trimmed) && trimmed.length > 28;
     const display = (isLongWinPath || isLongUnixPath) ? shortenLocalPathLabel(trimmed) : code;
     return stash(`<code>${escapeHtml(display)}</code>`);
   });
 
-  // 3. Markdown 链接：http(s) 保留为外链；本地文件转为可点击预览/下载的文件胶囊
-  raw = raw.replace(/\[([^\]]+)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)/g, (_, label, angleTarget, plainTarget) => {
+  // 2 & 3. Markdown 图片与链接：图片移除（下方卡片直接预览）；http(s) 保留外链；本地文件/文件夹转为可点击胶囊（支持含空格与括号路径）
+  raw = raw.replace(MD_LINK_RE, (full, bang, label, angleTarget, plainTarget) => {
     const target = String(angleTarget || plainTarget || "").trim();
-    const cleanLabel = String(label || "").trim();
+    if (!isPlausibleMdLinkTarget(target, { fromAngle: Boolean(angleTarget) })) {
+      return full;
+    }
+    if (bang === "!") {
+      return "";
+    }
+    const rawLabel = String(label || "").trim();
     if (/^https?:\/\//i.test(target)) {
-      const labelHtml = applyInlineEmphasis(escapeHtml(cleanLabel || target))
+      const labelHtml = applyInlineEmphasis(escapeHtml(rawLabel || target))
         .replace(/\u0000MDT(\d+)\u0000/g, (__, idx) => tokens[Number(idx)] || "");
       return stash(`<a class="md-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`);
     }
     if (/^(?:javascript|vbscript):/i.test(target)) {
-      return cleanLabel ? escapeHtml(cleanLabel) : "";
+      return rawLabel ? escapeHtml(rawLabel) : "";
     }
-    if (/^(?:打开|查看|定位|进入|浏览).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(cleanLabel)) {
-      return "";
-    }
-    const display = /^[A-Za-z]:[\\/]|^\/(?:Users|home|var|tmp)\//i.test(cleanLabel)
-      ? shortenLocalPathLabel(cleanLabel)
-      : cleanLabel;
-    return display ? stash(renderMdFileChip(display, target)) : "";
+    const unwrappedLabel = rawLabel.replace(/\u0000MDT(\d+)\u0000/g, (__, idx) => (
+      String(tokens[Number(idx)] || "").replace(/<[^>]+>/g, "")
+    )).trim();
+    const isDirActionLabel = /^(?:打开|查看|定位|进入|浏览).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(unwrappedLabel);
+    const isDirTarget = !isLikelyLocalFileRef(target) && (/^file:\/\//i.test(target) || /^[A-Za-z]:[\\/]|^\/(?:Users|home|var|tmp|opt|etc)\/|^\.{1,2}[\\/]|[\\/]$/.test(target));
+    const display = isDirActionLabel
+      ? (shortenLocalPathLabel(target) || unwrappedLabel)
+      : (/^[A-Za-z]:[\\/]|^\/(?:Users|home|var|tmp)\//i.test(unwrappedLabel)
+        ? shortenLocalPathLabel(unwrappedLabel)
+        : (unwrappedLabel || shortenLocalPathLabel(target)));
+    return display ? stash(renderMdFileChip(display, target, { isDir: isDirActionLabel || isDirTarget })) : "";
   });
 
-  // 4. 处理裸露的 file:///... 本地链接（图片/视频/音频下方已有卡片，其余文件转为可点击胶囊）
-  raw = raw.replace(/\bfile:\/\/\/[^\s)）\]】"'>]+/gi, (m) => {
+  // 4. 处理裸露的 file:///... 本地链接（图片/视频/音频下方已有卡片，其余文件/目录转为可点击胶囊，支持含空格文件名）
+  const replaceBareFileUri = (m) => {
     if (MEDIA_EXT_RE.test(m.split(/[?#]/)[0])) return "";
     return stash(renderMdFileChip(shortenLocalPathLabel(m), m));
-  });
+  };
+  raw = raw.replace(BARE_FILE_URI_WITH_EXT_RE, replaceBareFileUri);
+  raw = raw.replace(BARE_FILE_URI_RE, replaceBareFileUri);
 
   // 5. 自动识别裸露的 https:// / http:// 链接（智能剥离尾部标点）
   raw = raw.replace(/https?:\/\/[^\s<>"{}|\\^`[\]（）【】《》，。；！？、]+/gi, (rawMatch) => {
@@ -2022,9 +2046,9 @@ function renderInlineMarkdown(text) {
     return stash(`<a class="md-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`) + suffix;
   });
 
-  // 6. 缩短正文里残留的冗长 Windows 绝对路径
+  // 6. 缩短正文里残留的冗长 Windows 绝对路径（点击可直接预览/下载）
   raw = raw.replace(/(?<![A-Za-z])(?:[A-Za-z]:(?:\\|\/)[^\s,，。；;：:()（）<>「」"']+)/g, (m) => (
-    m.length > 28 ? stash(renderMdFileChip(shortenLocalPathLabel(m))) : m
+    m.length > 28 ? stash(renderMdFileChip(shortenLocalPathLabel(m), m)) : m
   ));
 
   let out = applyInlineEmphasis(escapeHtml(raw));

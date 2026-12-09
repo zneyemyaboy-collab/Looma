@@ -155,3 +155,38 @@ test("mobile extracts and renders all-format attachments (PPTX, PDF, DOCX, ZIP, 
   assert.equal(csvRows.length, 3);
   assert.deepEqual(Array.from(csvRows[1]), ["A,1", "12", '带"引号"']);
 });
+
+test("mobile handles unencoded spaces, CJK punctuation, underscores, parentheses, and folder links in Markdown file URLs", () => {
+  const { renderMarkdown, extractMediaFromText, renderMediaCardsHtml } = loadMobileMarkdownHelpers();
+  const tid = "antigravity:desktop:ppt-thread";
+  const reply = [
+    "无水印可编辑的 PPT 原件已为你准备好：",
+    "",
+    "- **20 页无水印终版 PPTX（26.24 MB）**：[《Wonderful Nature in Shandong：探秘黄河三角洲》20页完整示范课件_无水印终版.pptx](file:///C:/Users/demo/Desktop/ppt作品集/2026-12_探秘黄河三角洲_小学英语单元教学/内部底稿_无水印/《Wonderful Nature in Shandong：探秘黄河三角洲》20页完整示范课件_无水印终版.pptx)",
+    "- **所在目录（可直接打开文件夹取件）**：[打开文件夹](file:///C:/Users/demo/Desktop/ppt作品集/2026-12_探秘黄河三角洲_小学英语单元教学/内部底稿_无水印)",
+    "",
+    "同目录内一并存放的其他无水印原件：",
+    "- 单元整体教学设计 Word 原稿（0.68 MB）：[《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.docx](file:///C:/Users/demo/Desktop/ppt作品集/2026-12_探秘黄河三角洲_小学英语单元教学/内部底稿_无水印/《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.docx)",
+    "- 单元整体教学设计无水印 PDF（1.33 MB）：[《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.pdf](file:///C:/Users/demo/Desktop/ppt作品集/2026-12_探秘黄河三角洲_小学英语单元教学/内部底稿_无水印/《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.pdf)",
+    "- 含括号文件名：[演示稿 (终版 v2).pptx](file:///C:/Users/demo/My Projects/演示稿 (终版 v2).pptx) 与非链接文本 [注](暂不推荐)。",
+  ].join("\n");
+
+  const items = extractMediaFromText(reply, tid);
+  const names = items.map((it) => it.name);
+  assert.ok(names.includes("《Wonderful Nature in Shandong：探秘黄河三角洲》20页完整示范课件_无水印终版.pptx"), "extracts pptx with unencoded spaces");
+  assert.ok(names.includes("《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.docx"), "extracts docx with unencoded spaces");
+  assert.ok(names.includes("《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.pdf"), "extracts pdf with unencoded spaces");
+  assert.ok(names.includes("演示稿 (终版 v2).pptx"), "extracts pptx with spaces and parentheses");
+  assert.equal(items.length, 4, "does not create bogus card for directory or prose bracket");
+
+  const cardsHtml = renderMediaCardsHtml(items);
+  assert.ok(cardsHtml.includes("PPTX") && cardsHtml.includes("DOCX") && cardsHtml.includes("PDF"), "renders all attachment cards");
+
+  const mdHtml = renderMarkdown(reply, { isStreaming: false });
+  assert.ok(!mdHtml.includes(".pptx](") && !mdHtml.includes(".docx](") && !mdHtml.includes(".pdf]("), "no broken raw markdown file link syntax");
+  assert.ok(!mdHtml.includes("file:///"), "no raw file URI leaked into rendered text");
+  assert.ok(!mdHtml.includes("<em>"), "underscores in filenames do not trigger stray italics");
+  assert.ok(mdHtml.includes('class="md-file-chip is-clickable is-dir"'), "folder link renders as clickable folder chip instead of dangling blank");
+  assert.ok(mdHtml.includes("内部底稿_无水印"), "folder chip displays folder name");
+  assert.ok(mdHtml.includes("[注](暂不推荐)"), "non-link prose brackets stay untouched");
+});

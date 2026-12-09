@@ -966,19 +966,36 @@ button, input, textarea, select {
 .msg-agent .md-file-chip {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   max-width: 100%;
-  padding: 1px 7px 1px 6px;
-  margin: 0 1px;
+  padding: 2px 8px 2px 6px;
+  margin: 1px 1px;
   border-radius: 7px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 0.82em;
-  line-height: 1.5;
+  line-height: 1.48;
   vertical-align: baseline;
   overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.msg-agent .md-file-chip > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.msg-agent .md-file-chip.is-dir {
+  border-color: rgba(217, 119, 6, 0.28);
+  background: rgba(217, 119, 6, 0.06);
+}
+
+:root[data-theme="dark"] .msg-agent .md-file-chip.is-dir {
+  border-color: rgba(251, 191, 36, 0.25);
+  background: rgba(251, 191, 36, 0.08);
 }
 
 .msg-agent button.md-file-chip.is-clickable {

@@ -172,13 +172,18 @@ function extractFileRefsFromMarkdownText(text = "") {
   const raw = String(text || "");
   if (!raw) return refs;
 
-  const linkRe = /!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:\([^()\s]*\)|[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)/g;
+  const linkRe = /!?\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:\([^()\n]*\)|(?!\]\()[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)/g;
   let m;
   while ((m = linkRe.exec(raw)) !== null) {
     const target = String(m[1] || m[2] || "").trim();
     if (target && !/^(?:https?:|mailto:|data:|#)/i.test(target)) {
       refs.push(target);
     }
+  }
+
+  const fileUriWithExtRe = /\bfile:\/\/\/[^\r\n"'<>|*?)）\]】，。；！？、]+?\.(?:7z|[A-Za-z][A-Za-z0-9_-]{0,11})(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?(?=$|[\s)）\]】"'>，。；！？、,;])/gi;
+  while ((m = fileUriWithExtRe.exec(raw)) !== null) {
+    refs.push(m[0]);
   }
 
   const fileUriRe = /\bfile:\/\/\/[^\s)）\]】"'>]+/gi;
