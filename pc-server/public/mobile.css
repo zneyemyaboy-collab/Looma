@@ -3,6 +3,7 @@
   --surface: #ffffff;
   --surface-subtle: #f3f1ea;
   --surface-pill: #eeebe2;
+  --inline-code-bg: rgba(31, 30, 28, 0.065);
   --text: #1f1e1c;
   --text-secondary: #6b6860;
   --text-muted: #938f86;
@@ -35,6 +36,7 @@
   --surface: #1d1c1a;
   --surface-subtle: #242320;
   --surface-pill: #2a2825;
+  --inline-code-bg: rgba(236, 234, 228, 0.095);
   --text: #eceae4;
   --text-secondary: #a19d94;
   --text-muted: #76726a;
@@ -593,14 +595,17 @@ button, input, textarea, select {
   border-radius: 18px 18px 6px 18px;
   background: var(--user-bubble);
   color: var(--user-bubble-text);
-  font-size: 15.5px;
-  line-height: 1.55;
-  word-break: break-word;
+  font-size: 15px;
+  line-height: 1.56;
+  overflow-wrap: break-word;
+  word-break: normal;
+  text-wrap: pretty;
 }
 
 .msg-user-text {
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+  word-break: normal;
 }
 
 /* Claude 风格用户上传图片紧凑缩略阵列 */
@@ -702,16 +707,19 @@ button, input, textarea, select {
   color: var(--text-muted);
 }
 
-/* Claude 手机端 1:1 排印体系（暖米纸阅读感、清晰标题层级、高颜值表格/卡片双视图、克制微动作） */
+/* Claude 手机端 1:1 排印体系（暖米纸阅读感、紧凑中英混排、轻盈行内代码、智能语义断行、无多余留白） */
 .msg-agent {
   min-width: 0;
   max-width: 100%;
   color: var(--text);
-  font-size: 15.5px;
-  line-height: 1.72;
-  letter-spacing: 0.008em;
+  font-size: 15px;
+  line-height: 1.66;
+  letter-spacing: 0;
+  font-kerning: normal;
+  text-spacing-trim: normal;
   overflow-wrap: break-word;
-  word-break: break-word;
+  word-break: normal;
+  line-break: normal;
 }
 
 .msg-agent-body {
@@ -728,7 +736,8 @@ button, input, textarea, select {
 }
 
 .msg-agent p {
-  margin: 0 0 13px;
+  margin: 0 0 12px;
+  text-wrap: pretty;
 }
 
 .msg-agent p:last-child {
@@ -757,32 +766,33 @@ button, input, textarea, select {
 .msg-agent h6 {
   color: var(--text);
   font-weight: 650;
-  line-height: 1.38;
+  line-height: 1.4;
   letter-spacing: -0.01em;
+  text-wrap: balance;
 }
 
 .msg-agent h1 {
-  font-size: 19px;
-  margin: 22px 0 10px;
-}
-
-.msg-agent h2 {
-  font-size: 17.2px;
+  font-size: 18.5px;
   margin: 20px 0 9px;
 }
 
-.msg-agent h3 {
-  font-size: 16px;
+.msg-agent h2 {
+  font-size: 16.8px;
   margin: 18px 0 8px;
+}
+
+.msg-agent h3 {
+  font-size: 15.6px;
+  margin: 16px 0 7px;
 }
 
 .msg-agent h4,
 .msg-agent h5,
 .msg-agent h6 {
-  font-size: 15px;
+  font-size: 14.8px;
   font-weight: 600;
   color: var(--text-secondary);
-  margin: 15px 0 6px;
+  margin: 14px 0 6px;
 }
 
 .msg-agent .md-hr {
@@ -794,22 +804,23 @@ button, input, textarea, select {
 
 .msg-agent ul,
 .msg-agent ol {
-  margin: 8px 0 14px;
-  padding-left: 22px;
+  margin: 8px 0 13px;
+  padding-left: 19px;
 }
 
 .msg-agent ul ul,
 .msg-agent ol ul,
 .msg-agent ul ol,
 .msg-agent ol ol {
-  margin: 6px 0 4px;
-  padding-left: 19px;
+  margin: 5px 0 4px;
+  padding-left: 17px;
 }
 
 .msg-agent li {
-  margin: 6px 0;
-  padding-left: 2px;
-  line-height: 1.68;
+  margin: 5.5px 0;
+  padding-left: 0;
+  line-height: 1.66;
+  text-wrap: pretty;
 }
 
 .msg-agent li::marker {
@@ -946,46 +957,51 @@ button, input, textarea, select {
   text-decoration-color: rgba(217, 119, 87, 0.36);
   text-underline-offset: 3px;
   overflow-wrap: anywhere;
+  word-break: normal;
 }
 
-.msg-agent code {
+.msg-agent a.md-link.is-breakable {
+  word-break: break-all;
+}
+
+.msg-agent code:not(pre code) {
   font-family: var(--font-mono);
-  font-size: 0.855em;
-  padding: 1.5px 5.5px;
-  border-radius: 6px;
-  background: var(--surface-pill);
-  border: 1px solid rgba(31, 30, 28, 0.06);
+  font-size: 0.825em;
+  padding: 0.5px 4px;
+  border-radius: 4.5px;
+  background: var(--inline-code-bg);
+  border: none;
   color: var(--text);
   overflow-wrap: anywhere;
+  word-break: normal;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
-:root[data-theme="dark"] .msg-agent code {
-  border-color: rgba(255, 255, 255, 0.07);
+.msg-agent code.is-breakable:not(pre code) {
+  word-break: break-all;
 }
 
 .msg-agent .md-file-chip {
-  display: inline-flex;
-  align-items: flex-start;
-  gap: 5px;
-  max-width: 100%;
-  padding: 2px 8px 2px 6px;
-  margin: 1px 1px;
-  border-radius: 7px;
+  display: inline;
+  padding: 1px 5.5px 1px 4.5px;
+  margin: 0 1px;
+  border-radius: 5px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 0.82em;
-  line-height: 1.48;
-  vertical-align: baseline;
+  line-height: 1.5;
   overflow-wrap: anywhere;
-  word-break: break-word;
+  word-break: normal;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .msg-agent .md-file-chip > span {
-  min-width: 0;
   overflow-wrap: anywhere;
-  word-break: break-word;
+  word-break: normal;
 }
 
 .msg-agent .md-file-chip.is-card-ref {
@@ -1013,22 +1029,23 @@ button, input, textarea, select {
   background: rgba(251, 191, 36, 0.08);
 }
 
-.msg-agent button.md-file-chip.is-clickable {
+.msg-agent .md-file-chip.is-clickable {
   cursor: pointer;
-  appearance: none;
-  text-align: left;
   transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
 
-.msg-agent button.md-file-chip.is-clickable:active {
+.msg-agent .md-file-chip.is-clickable:active {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--accent);
 }
 
 .msg-agent .md-file-chip-icon {
-  flex-shrink: 0;
-  margin-top: 3px;
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  vertical-align: -0.14em;
+  margin-right: 3px;
   opacity: 0.72;
 }
 

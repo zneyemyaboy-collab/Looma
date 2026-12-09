@@ -16,7 +16,7 @@ function loadMobileMarkdownHelpers() {
     src.slice(0, constEnd),
     "const state = { fileProbeCache: new Map(), fileProbeInFlight: new Set(), filePreview: null };",
     src.slice(start, end),
-    "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, buildPromotedMediaPathSet, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
+    "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, formatBreakableCodeHtml, hasLongUnbrokenToken, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, buildPromotedMediaPathSet, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
   ].join("\n");
 
   const sandbox = { globalThis: {} };
@@ -232,4 +232,39 @@ test("mobile does not auto-promote source code files to bottom cards and dedupli
   assert.ok(!mdHtml.includes("单元整体教学设计_底稿.docx"), "hides redundant standalone docx link bullet");
   assert.ok(!mdHtml.includes("单元整体教学设计_底稿.pdf"), "hides redundant standalone pdf link bullet");
   assert.ok(mdHtml.includes("is-card-ref"), "styles inline promoted file references subtly instead of heavy duplicate boxes");
+});
+
+test("mobile typography injects semantic <wbr> soft breaks for inline code, URLs, prose compounds, and true-inline file chips", () => {
+  const { renderMarkdown, formatBreakableCodeHtml, hasLongUnbrokenToken } = loadMobileMarkdownHelpers();
+
+  // 1. 行内代码按语义分隔符软断行，避免前一行出现大块空白
+  assert.equal(formatBreakableCodeHtml("[📄 ...pptx/.docx/.pdf]"), "[📄 ...pptx/<wbr>.docx/<wbr>.pdf]");
+  assert.equal(formatBreakableCodeHtml("origin/main"), "origin/<wbr>main");
+  assert.equal(formatBreakableCodeHtml("litter.catbox.moe"), "litter<wbr>.catbox<wbr>.moe");
+  assert.equal(formatBreakableCodeHtml("shouldAutoPromoteFileCard"), "should<wbr>Auto<wbr>Promote<wbr>File<wbr>Card");
+  assert.equal(formatBreakableCodeHtml("v5.2 / 26.24 MB"), "v5.2 /<wbr> 26.24 MB");
+  assert.equal(formatBreakableCodeHtml("内部底稿_无水印"), "内部底稿_无水印");
+  assert.ok(formatBreakableCodeHtml("YellowRiverDelta_TeachingDesign_17p.docx").includes("<wbr>.docx"), "breaks cleanly before .docx");
+
+  // 2. 仅超长无分隔符串启用 break-all，短哈希与短链接 ID 不硬截断
+  assert.equal(hasLongUnbrokenToken("7b09b13", 14), false);
+  assert.equal(hasLongUnbrokenToken("https://gofile.io/d/pK9GcmZR", 16), false);
+  assert.equal(hasLongUnbrokenToken("abcdef0123456789", 14), true);
+
+  // 3. 文件引用采用真正行内 span[role=button]，正文斜杠复合词支持软断行，链接 href 保持原样
+  const md = [
+    "支持 PPTX/DOCX/PDF 与 Android/HarmonyOS，已改 [mobile.js](file:///C:/repo/pc-server/public/mobile.js#L10)，",
+    "提交 `origin/main` `7b09b13` `abcdef0123456789`，地址 https://gofile.io/d/pK9GcmZR。",
+  ].join("");
+  const html = renderMarkdown(md, { isStreaming: false });
+  assert.ok(html.includes("PPTX/<wbr>DOCX/<wbr>PDF"), "prose slash compound gets soft breaks");
+  assert.ok(html.includes("Android/<wbr>HarmonyOS"), "prose Latin slash compound gets soft breaks");
+  assert.ok(html.includes('<span role="button" tabindex="0" class="md-file-chip is-clickable"'), "file chip renders as true inline span");
+  assert.ok(!html.includes('<button type="button" class="md-file-chip'), "no unbreakable inline-flex button file chip");
+  assert.ok(html.includes("<code>origin/<wbr>main</code>"), "short slash code breaks cleanly without is-breakable");
+  assert.ok(html.includes("<code>7b09b13</code>"), "short commit hash stays intact");
+  assert.ok(html.includes('<code class="is-breakable">abcdef0123456789</code>'), "long opaque token gets is-breakable");
+  assert.ok(html.includes('href="https://gofile.io/d/pK9GcmZR"'), "URL href remains untouched");
+  assert.ok(html.includes(">https://<wbr>gofile<wbr>.io/<wbr>d/<wbr>pK9GcmZR</a>"), "URL visible text gets semantic soft breaks");
+  assert.ok(!html.includes('class="md-link is-breakable"'), "short URL slug does not force mid-token break");
 });

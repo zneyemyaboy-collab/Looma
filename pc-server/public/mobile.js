@@ -2005,6 +2005,67 @@ const MD_ALERT_META = {
   caution: { label: "警告", cls: "is-caution" },
 };
 
+const WBR_SENTINEL = "\u0001WBR\u0001";
+
+function insertCodeSoftBreakSentinels(rawText) {
+  let out = String(rawText ?? "");
+  if (!out || out.length < 4) return out;
+  // 1. 协议分隔符 :// 后允许断行（不拆开 : 与 //）
+  out = out.replace(/:\/\//g, `://${WBR_SENTINEL}`);
+  // 2. 路径/URL/参数分隔符后允许断行（排除 // 与 \\）
+  out = out.replace(/(^|[^:])\/(?!\/)/g, `$1/${WBR_SENTINEL}`);
+  out = out.replace(/(^|[^\\])\\(?!\\)/g, `$1\\${WBR_SENTINEL}`);
+  out = out.replace(/([=?&;+|])(?=\S)/g, `$1${WBR_SENTINEL}`);
+  out = out.replace(/([^\s:]):(?=[^\s/:])/g, `$1:${WBR_SENTINEL}`);
+  // 3. 扩展名与域名点号前允许断行（如 mobile.js、litter.catbox.moe；跳过省略号 ... 与小数点 26.24）
+  out = out.replace(/([A-Za-z0-9_\-\u4e00-\u9fff])\.(?=[A-Za-z])/g, `$1${WBR_SENTINEL}.`);
+  // 4. 仅在较长 ASCII/数字标识符的 _ 与 - 后插入断行点（不拆短中文字段如 内部底稿_无水印）
+  out = out.replace(/[A-Za-z0-9][A-Za-z0-9_.\-]{9,}/g, (seg) => (
+    seg.replace(/([A-Za-z0-9])([_-])(?=[A-Za-z0-9])/g, `$1$2${WBR_SENTINEL}`)
+  ));
+  // 5. 较长驼峰标识符（>= 12 字符）在大小写边界插入软断点
+  out = out.replace(/[A-Za-z][A-Za-z0-9]{11,}/g, (ident) => (
+    ident
+      .replace(/([a-z0-9])([A-Z])/g, `$1${WBR_SENTINEL}$2`)
+      .replace(/([A-Z]+)([A-Z][a-z])/g, `$1${WBR_SENTINEL}$2`)
+  ));
+  out = out.replace(/(?:\u0001WBR\u0001){2,}/g, WBR_SENTINEL);
+  out = out.replace(/^\u0001WBR\u0001|\u0001WBR\u0001$/g, "");
+  return out;
+}
+
+function hasLongUnbrokenToken(rawText, minLen = 14) {
+  const s = String(rawText ?? "");
+  if (s.length < minLen) return false;
+  const marked = insertCodeSoftBreakSentinels(s);
+  return marked
+    .split(WBR_SENTINEL)
+    .some((seg) => seg.split(/\s+/).some((part) => /^[A-Za-z0-9]+$/.test(part) && part.length >= minLen));
+}
+
+function formatBreakableCodeHtml(rawText) {
+  const marked = insertCodeSoftBreakSentinels(rawText);
+  return escapeHtml(marked).replace(/\u0001WBR\u0001/g, "<wbr>");
+}
+
+function insertProseSoftBreaks(htmlChunk) {
+  const src = String(htmlChunk ?? "");
+  if (!src) return src;
+  return src
+    .split(/(<[^>]+>|\u0000MDT\d+\u0000)/g)
+    .map((part) => {
+      if (!part || part.startsWith("<") || part.startsWith("\u0000MDT")) return part;
+      let next = part.replace(/([A-Za-z0-9\u4e00-\u9fff])\/(?=[A-Za-z0-9.\u4e00-\u9fff])/g, "$1/<wbr>");
+      next = next.replace(/[A-Za-z0-9][A-Za-z0-9_.\-]{13,}/g, (tok) => (
+        tok
+          .replace(/([A-Za-z0-9])([_-])(?=[A-Za-z0-9])/g, "$1$2<wbr>")
+          .replace(/([A-Za-z0-9_-])\.(?=[A-Za-z])/g, "$1<wbr>.")
+      ));
+      return next;
+    })
+    .join("");
+}
+
 function renderMdFileChip(label, rawTarget = "", { isDir = false, promotedPaths = null } = {}) {
   const text = String(label || "").trim();
   if (!text) return "";
@@ -2022,12 +2083,13 @@ function renderMdFileChip(label, rawTarget = "", { isDir = false, promotedPaths 
   );
   const iconSvg = dirMode ? MD_FOLDER_CHIP_SVG : MD_FILE_CHIP_SVG;
   const extraCls = `${dirMode ? " is-dir" : ""}${isCardRef ? " is-card-ref" : ""}`;
+  const labelHtml = formatBreakableCodeHtml(text);
   if (localPath && !BLOCKED_LOCAL_FILE_RE.test(localPath)) {
     const fileName = shortenLocalPathLabel(localPath) || text;
     const hint = dirMode ? `浏览文件夹 ${fileName}` : `预览或下载 ${fileName}`;
-    return `<button type="button" class="md-file-chip is-clickable${extraCls}" data-file-preview-path="${escapeHtml(localPath)}" data-file-preview-name="${escapeHtml(fileName)}"${lineAnchor ? ` data-file-preview-line="${lineAnchor}"` : ""} title="${escapeHtml(hint)}">${iconSvg}<span>${escapeHtml(text)}</span></button>`;
+    return `<span role="button" tabindex="0" class="md-file-chip is-clickable${extraCls}" data-file-preview-path="${escapeHtml(localPath)}" data-file-preview-name="${escapeHtml(fileName)}"${lineAnchor ? ` data-file-preview-line="${lineAnchor}"` : ""} title="${escapeHtml(hint)}">${iconSvg}<span>${labelHtml}</span></span>`;
   }
-  return `<span class="md-file-chip${extraCls}">${iconSvg}<span>${escapeHtml(text)}</span></span>`;
+  return `<span class="md-file-chip${extraCls}">${iconSvg}<span>${labelHtml}</span></span>`;
 }
 
 function applyInlineEmphasis(escaped) {
@@ -2058,13 +2120,14 @@ function renderInlineMarkdown(text, opts = {}) {
     return `\u0000MDT${idx}\u0000`;
   };
 
-  // 1. 先保护行内代码 `...`，防止内部链接/星号/下划线被误解析
+  // 1. 先保护行内代码 `...`，防止内部链接/星号/下划线被误解析，并注入语义软断点
   raw = raw.replace(/`([^`\n]+)`/g, (_, code) => {
     const trimmed = code.trim();
     const isLongWinPath = /^(?:\\\\\?\\)?[A-Za-z]:[\\/][^\r\n]+/.test(trimmed) && !/\s--?[A-Za-z]/.test(trimmed) && trimmed.length > 28;
     const isLongUnixPath = /^\/(?:Users|home|opt|var|etc)\/[^\r\n]+/.test(trimmed) && !/\s--?[A-Za-z]/.test(trimmed) && trimmed.length > 28;
     const display = (isLongWinPath || isLongUnixPath) ? shortenLocalPathLabel(trimmed) : code;
-    return stash(`<code>${escapeHtml(display)}</code>`);
+    const breakCls = hasLongUnbrokenToken(display, 14) ? ' class="is-breakable"' : "";
+    return stash(`<code${breakCls}>${formatBreakableCodeHtml(display)}</code>`);
   });
 
   // 2 & 3. Markdown 图片与链接：图片移除（下方卡片直接预览）；http(s) 保留外链；本地文件/文件夹转为可点击胶囊（支持含空格与括号路径）
@@ -2078,9 +2141,13 @@ function renderInlineMarkdown(text, opts = {}) {
     }
     const rawLabel = String(label || "").trim();
     if (/^https?:\/\//i.test(target)) {
-      const labelHtml = applyInlineEmphasis(escapeHtml(rawLabel || target))
-        .replace(/\u0000MDT(\d+)\u0000/g, (__, idx) => tokens[Number(idx)] || "");
-      return stash(`<a class="md-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`);
+      const urlLikeLabel = !rawLabel || /^https?:\/\//i.test(rawLabel);
+      const labelHtml = urlLikeLabel
+        ? formatBreakableCodeHtml(rawLabel || target)
+        : applyInlineEmphasis(escapeHtml(rawLabel))
+          .replace(/\u0000MDT(\d+)\u0000/g, (__, idx) => tokens[Number(idx)] || "");
+      const linkCls = urlLikeLabel && hasLongUnbrokenToken(rawLabel || target, 16) ? "md-link is-breakable" : "md-link";
+      return stash(`<a class="${linkCls}" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`);
     }
     if (/^(?:javascript|vbscript):/i.test(target)) {
       return rawLabel ? escapeHtml(rawLabel) : "";
@@ -2125,7 +2192,8 @@ function renderInlineMarkdown(text, opts = {}) {
       break;
     }
     if (url.length <= 8) return rawMatch;
-    return stash(`<a class="md-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`) + suffix;
+    const linkCls = hasLongUnbrokenToken(url, 16) ? "md-link is-breakable" : "md-link";
+    return stash(`<a class="${linkCls}" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${formatBreakableCodeHtml(url)}</a>`) + suffix;
   });
 
   // 6. 缩短正文里残留的冗长 Windows 绝对路径（点击可直接预览/下载）
@@ -2133,7 +2201,7 @@ function renderInlineMarkdown(text, opts = {}) {
     m.length > 28 ? stash(renderMdFileChip(shortenLocalPathLabel(m), m, { promotedPaths })) : m
   ));
 
-  let out = applyInlineEmphasis(escapeHtml(raw));
+  let out = insertProseSoftBreaks(applyInlineEmphasis(escapeHtml(raw)));
   out = out.replace(/\u0000MDT(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
   return out.trim();
 }
@@ -5772,8 +5840,18 @@ function bindEvents() {
       openLightbox(lbBtn.dataset.lightboxSrc, lbBtn.dataset.lightboxDl, lbBtn.dataset.lightboxName);
     }
   };
+  const handleInlineChipKeydown = (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const chip = e.target.closest?.('[role="button"][data-file-preview-path]');
+    if (!chip) return;
+    e.preventDefault();
+    handleMediaOrCodeClick(e);
+  };
   $("chatStream")?.addEventListener("click", handleMediaOrCodeClick);
+  $("chatStream")?.addEventListener("keydown", handleInlineChipKeydown);
   $("liveTurnBox")?.addEventListener("click", handleMediaOrCodeClick);
+  $("liveTurnBox")?.addEventListener("keydown", handleInlineChipKeydown);
+  $("filePreviewBody")?.addEventListener("keydown", handleInlineChipKeydown);
   $("filePreviewBody")?.addEventListener("click", (e) => {
     const loadFullHtmlBtn = e.target.closest("[data-load-full-html]");
     if (loadFullHtmlBtn && state.filePreview?.rawUrl) {
