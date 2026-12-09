@@ -556,6 +556,7 @@ button, input, textarea, select {
 .chat-scroll {
   flex: 1;
   overflow-y: auto;
+  overflow-x: hidden;
   -webkit-overflow-scrolling: touch;
   padding: 16px 16px 24px;
   background-color: var(--chat-bg);
@@ -574,7 +575,9 @@ button, input, textarea, select {
 .chat-stream {
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 20px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .msg-user-wrap {
@@ -656,64 +659,494 @@ button, input, textarea, select {
   object-fit: cover;
 }
 
+/* Claude 手机端 1:1 排印体系（暖米纸阅读感、清晰标题层级、高颜值表格/卡片双视图、克制微动作） */
 .msg-agent {
+  min-width: 0;
+  max-width: 100%;
   color: var(--text);
   font-size: 15.5px;
-  line-height: 1.68;
+  line-height: 1.72;
+  letter-spacing: 0.008em;
+  overflow-wrap: break-word;
   word-break: break-word;
 }
 
+.msg-agent-body {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.msg-agent-body > :first-child {
+  margin-top: 0;
+}
+
+.msg-agent-body > :last-child {
+  margin-bottom: 0;
+}
+
 .msg-agent p {
-  margin: 0 0 10px;
+  margin: 0 0 13px;
 }
 
 .msg-agent p:last-child {
   margin-bottom: 0;
 }
 
-.msg-agent h1, .msg-agent h2, .msg-agent h3 {
-  margin: 14px 0 8px;
-  font-weight: 600;
-  line-height: 1.35;
+.msg-agent strong {
+  font-weight: 650;
+  color: var(--text);
 }
 
-.msg-agent h1 { font-size: 18px; }
-.msg-agent h2 { font-size: 16.5px; }
-.msg-agent h3 { font-size: 15.5px; }
+.msg-agent em {
+  font-style: italic;
+}
 
-.msg-agent ul, .msg-agent ol {
-  margin: 6px 0 10px;
-  padding-left: 20px;
+.msg-agent del {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.msg-agent h1,
+.msg-agent h2,
+.msg-agent h3,
+.msg-agent h4,
+.msg-agent h5,
+.msg-agent h6 {
+  color: var(--text);
+  font-weight: 650;
+  line-height: 1.38;
+  letter-spacing: -0.01em;
+}
+
+.msg-agent h1 {
+  font-size: 19px;
+  margin: 22px 0 10px;
+}
+
+.msg-agent h2 {
+  font-size: 17.2px;
+  margin: 20px 0 9px;
+}
+
+.msg-agent h3 {
+  font-size: 16px;
+  margin: 18px 0 8px;
+}
+
+.msg-agent h4,
+.msg-agent h5,
+.msg-agent h6 {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  margin: 15px 0 6px;
+}
+
+.msg-agent .md-hr {
+  border: 0;
+  border-top: 1px solid var(--border);
+  margin: 18px 0;
+  opacity: 0.92;
+}
+
+.msg-agent ul,
+.msg-agent ol {
+  margin: 8px 0 14px;
+  padding-left: 22px;
+}
+
+.msg-agent ul ul,
+.msg-agent ol ul,
+.msg-agent ul ol,
+.msg-agent ol ol {
+  margin: 6px 0 4px;
+  padding-left: 19px;
 }
 
 .msg-agent li {
-  margin: 4px 0;
+  margin: 6px 0;
+  padding-left: 2px;
+  line-height: 1.68;
+}
+
+.msg-agent li::marker {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.msg-agent ul.md-task-list {
+  list-style: none;
+  padding-left: 2px;
+}
+
+.msg-agent li.md-task-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding-left: 0;
+}
+
+.msg-agent .md-checkbox {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  margin-top: 4px;
+  border-radius: 5px;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.msg-agent .md-checkbox.is-checked {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.msg-agent li.md-task-item.is-checked .md-task-body {
+  color: var(--text-secondary);
+  text-decoration: line-through;
+  text-decoration-color: var(--border);
 }
 
 .msg-agent blockquote {
-  margin: 8px 0;
-  padding: 4px 12px;
-  border-left: 3px solid var(--border);
+  margin: 12px 0;
+  padding: 10px 14px;
+  border-left: 3px solid var(--accent);
+  border-radius: 0 10px 10px 0;
+  background: var(--surface-subtle);
   color: var(--text-secondary);
 }
 
-.msg-agent a {
+.msg-agent blockquote p {
+  margin: 0 0 8px;
+}
+
+.msg-agent blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.msg-agent .md-alert {
+  margin: 13px 0;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--surface-subtle);
+}
+
+.msg-agent .md-alert.is-tip { border-left-color: var(--status-ok); }
+.msg-agent .md-alert.is-warning { border-left-color: var(--status-run); }
+.msg-agent .md-alert.is-caution { border-left-color: var(--status-wait); }
+.msg-agent .md-alert.is-important { border-left-color: var(--accent); }
+
+.msg-agent .md-alert-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  color: var(--text);
+  margin-bottom: 5px;
+}
+
+.msg-agent .md-alert-body {
+  font-size: 14.5px;
+  line-height: 1.64;
+  color: var(--text-secondary);
+}
+
+.msg-agent .md-alert-body > :last-child {
+  margin-bottom: 0;
+}
+
+.msg-agent .md-details {
+  margin: 12px 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.msg-agent .md-details > summary {
+  padding: 10px 13px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.msg-agent .md-details-body {
+  padding: 0 13px 12px;
+  border-top: 1px solid var(--border);
+  font-size: 14.5px;
+}
+
+.msg-agent .md-math-block {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  line-height: 1.6;
+  overflow-x: auto;
+  text-align: center;
+}
+
+.msg-agent a,
+.msg-agent a.md-link {
   color: var(--accent);
-  text-decoration: none;
+  text-decoration: underline;
+  text-decoration-color: rgba(217, 119, 87, 0.36);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
 }
 
 .msg-agent code {
   font-family: var(--font-mono);
-  font-size: 13.5px;
-  padding: 2px 5px;
+  font-size: 0.855em;
+  padding: 1.5px 5.5px;
   border-radius: 6px;
   background: var(--surface-pill);
+  border: 1px solid rgba(31, 30, 28, 0.06);
+  color: var(--text);
+  overflow-wrap: anywhere;
 }
 
-.code-block {
-  margin: 10px 0;
+:root[data-theme="dark"] .msg-agent code {
+  border-color: rgba(255, 255, 255, 0.07);
+}
+
+.msg-agent .md-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 1px 7px 1px 6px;
+  margin: 0 1px;
+  border-radius: 7px;
   border: 1px solid var(--border);
-  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  line-height: 1.5;
+  vertical-align: baseline;
+  overflow-wrap: anywhere;
+}
+
+.msg-agent .md-file-chip-icon {
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
+/* Claude 手机端风格圆角表格卡（默认工整横向滚动，支持一键切换竖排对比卡） */
+.md-table-card {
+  margin: 14px 0;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(31, 30, 28, 0.03);
+}
+
+.md-table-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px 6px 13px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.md-table-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.md-table-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.md-table-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.md-table-btn:active,
+.md-table-btn.is-active {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+}
+
+.md-table-btn.is-copied {
+  color: var(--status-ok);
+}
+
+.md-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13.8px;
+  line-height: 1.56;
+  text-align: left;
+}
+
+.md-table.is-wide {
+  width: max-content;
+  min-width: 100%;
+}
+
+.md-table thead th {
+  padding: 9px 13px;
+  font-size: 12.2px;
+  font-weight: 650;
+  color: var(--text-secondary);
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
+.md-table tbody td {
+  padding: 10px 13px;
+  color: var(--text);
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+.md-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.md-table tbody tr:nth-child(even) td {
+  background: rgba(31, 30, 28, 0.015);
+}
+
+:root[data-theme="dark"] .md-table tbody tr:nth-child(even) td {
+  background: rgba(255, 255, 255, 0.018);
+}
+
+.md-table tbody td:first-child {
+  font-weight: 550;
+  color: var(--text);
+}
+
+.md-table .col-compact {
+  min-width: 76px;
+  max-width: 132px;
+}
+
+.md-table .col-medium {
+  min-width: 120px;
+  max-width: 192px;
+}
+
+.md-table .col-wide {
+  min-width: 168px;
+  max-width: 245px;
+}
+
+.md-table td code,
+.md-table td .md-file-chip {
+  font-size: 12px;
+}
+
+/* 手机竖排对照卡片视图（点击表格右上角「卡片」即时切换） */
+.md-table-card.is-card-view .md-table-scroll {
+  overflow-x: visible;
+}
+
+.md-table-card.is-card-view .md-table,
+.md-table-card.is-card-view .md-table tbody {
+  display: block;
+  width: 100%;
+  min-width: 0;
+}
+
+.md-table-card.is-card-view .md-table thead {
+  display: none;
+}
+
+.md-table-card.is-card-view .md-table tbody tr {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.md-table-card.is-card-view .md-table tbody tr:last-child {
+  border-bottom: none;
+}
+
+.md-table-card.is-card-view .md-table tbody td {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  padding: 0;
+  border: none;
+  background: transparent !important;
+  text-align: left !important;
+  font-size: 14px;
+  line-height: 1.62;
+}
+
+.md-table-card.is-card-view .md-table tbody td:first-child {
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--text);
+  padding-bottom: 6px;
+  border-bottom: 1px dashed var(--border);
+}
+
+.md-table-card.is-card-view .md-table tbody td:not(:first-child)::before {
+  content: attr(data-label);
+  display: block;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  margin-bottom: 2px;
+}
+
+/* 代码块（Claude 暖纸圆角卡片 + 长代码自动折叠） */
+.code-block {
+  margin: 13px 0;
+  max-width: 100%;
+  border: 1px solid var(--border);
+  border-radius: 14px;
   background: var(--code-bg);
   overflow: hidden;
 }
@@ -722,33 +1155,145 @@ button, input, textarea, select {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 12px;
+  gap: 8px;
+  padding: 7px 10px 7px 13px;
   font-size: 11.5px;
   color: var(--text-muted);
   border-bottom: 1px solid var(--border);
 }
 
-.copy-code-btn {
+.code-lang {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.code-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.copy-code-btn,
+.code-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
   border: none;
+  border-radius: 7px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 11.5px;
+  font-weight: 500;
   cursor: pointer;
-  padding: 2px 6px;
+}
+
+.copy-code-btn:active,
+.code-action-btn:active {
+  background: var(--surface-pill);
+  color: var(--text);
+}
+
+.copy-code-btn.is-copied {
+  color: var(--status-ok);
+}
+
+.code-body {
+  position: relative;
 }
 
 .code-block pre {
   margin: 0;
-  padding: 12px;
+  padding: 12px 13px;
   overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
   font-family: var(--font-mono);
-  font-size: 13px;
-  line-height: 1.5;
+  font-size: 12.8px;
+  line-height: 1.56;
+  tab-size: 2;
 }
 
 .code-block pre code {
   background: transparent;
+  border: none;
   padding: 0;
+  font-size: inherit;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.code-block.is-collapsible.is-collapsed pre {
+  max-height: 184px;
+  overflow: hidden;
+}
+
+.code-block.is-collapsible.is-collapsed .code-body::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 34px;
+  height: 44px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--code-bg));
+}
+
+.code-expand-bar {
+  display: block;
+  width: 100%;
+  height: 34px;
+  border: none;
+  border-top: 1px solid var(--border);
+  background: var(--code-bg);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: center;
+}
+
+.code-expand-bar:active {
+  background: var(--surface-pill);
+  color: var(--text);
+}
+
+/* Claude 风格极简消息底部操作条 */
+.msg-agent-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.msg-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 7px;
+  margin-left: -7px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.msg-copy-btn:active {
+  background: var(--surface-subtle);
+  color: var(--text);
+}
+
+.msg-copy-btn.is-copied {
+  color: var(--status-ok);
 }
 
 /* Claude App / Claude Code 1:1 极简思考块 & 统一纵向时间线 */

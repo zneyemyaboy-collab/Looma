@@ -93,6 +93,7 @@ const state = {
   quotas: [],
   quotasUpdatedAt: 0,
   modelsByProvider: new Map(),
+  renderedAgentTexts: [],
   workspacesInfo: null,
   selectedWsParent: "",
   pendingRequests: [],
@@ -1260,52 +1261,384 @@ function isMobileUnpreviewableLine(line) {
   return false;
 }
 
-/* 轻量安全 Markdown 渲染（屏蔽手机不可查看的电脑本地目录/路径链接，保留可读正文） */
+/* Claude 手机端风格 GFM Markdown 渲染器（表格/卡片双视图、分割线、嵌套列表、任务清单、引用、Alerts、代码块折叠、安全过滤本地路径） */
+const MD_FILE_CHIP_SVG = `<svg class="md-file-chip-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.5 2H4.5A1.5 1.5 0 0 0 3 3.5v9A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 2Z"/><path d="M9.5 2v3.5H13"/></svg>`;
+const MD_COPY_ICON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.6"/><path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6"/></svg>`;
+const MD_CHECK_ICON_SVG = `<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3.5 8.5 6.6 11.5 12.5 4.5"/></svg>`;
+const MD_CARD_ICON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.5" width="11.6" height="4.4" rx="1.3"/><rect x="2.2" y="9.1" width="11.6" height="4.4" rx="1.3"/></svg>`;
+const MD_TABLE_ICON_SVG = `<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.5"/><line x1="2.2" y1="6.3" x2="13.8" y2="6.3"/><line x1="6.4" y1="6.3" x2="6.4" y2="13.2"/></svg>`;
+
+const MD_LIST_START_RE = /^(\s*)(?:([-*+•])|(\d+)[.)])\s+(.*)$/;
+const MD_HR_RE = /^\s*(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/;
+const MD_HEADING_RE = /^\s*(#{1,6})\s+(.+?)(?:\s+#+\s*)?$/;
+const MD_FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})([^\n]*)$/;
+
+const MD_ALERT_META = {
+  note: { label: "说明", cls: "is-note" },
+  tip: { label: "建议", cls: "is-tip" },
+  important: { label: "重要", cls: "is-important" },
+  warning: { label: "注意", cls: "is-warning" },
+  caution: { label: "警告", cls: "is-caution" },
+};
+
+function renderMdFileChip(label) {
+  const text = String(label || "").trim();
+  if (!text) return "";
+  return `<span class="md-file-chip">${MD_FILE_CHIP_SVG}<span>${escapeHtml(text)}</span></span>`;
+}
+
+function applyInlineEmphasis(escaped) {
+  let out = String(escaped || "");
+  out = out.replace(/~~([^~\n]+?)~~/g, "<del>$1</del>");
+  out = out.replace(/\*\*\*([^*\n]+?)\*\*\*/g, "<strong><em>$1</em></strong>");
+  out = out.replace(/\*\*([^*\n]+?)\*\*/g, "<strong>$1</strong>");
+  out = out.replace(/(^|[^\w])__([^_\n]+?)__(?=[^\w]|$)/g, "$1<strong>$2</strong>");
+  out = out.replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, (full, inner) => {
+    if (!inner || /^\s|\s$/.test(inner)) return full;
+    return `<em>${inner}</em>`;
+  });
+  out = out.replace(/(^|[^\w])_([^_\n]+?)_(?=[^\w]|$)/g, (full, pre, inner) => {
+    if (!inner || /^\s|\s$/.test(inner)) return full;
+    return `${pre}<em>${inner}</em>`;
+  });
+  return out;
+}
+
 function renderInlineMarkdown(text) {
   let raw = String(text ?? "");
+  if (!raw) return "";
+  const tokens = [];
+  const stash = (html) => {
+    const idx = tokens.length;
+    tokens.push(html);
+    return `\u0000MDT${idx}\u0000`;
+  };
+
   // 1. 移除已渲染为内联卡片的 Markdown 图片标签（支持 <含空格路径> 与普通路径）
   raw = raw.replace(/!\[[^\]]*\]\(\s*(?:<[^>\n]+>|[^)\s]+)\s*\)/g, "");
-  // 2. 处理非 http 的本地/会话 Markdown 链接（支持 <C:/...>、C:/...、file:///...、conversation://...）
-  raw = raw.replace(/\[([^\]]+)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)/g, (full, label, angleTarget, plainTarget) => {
+
+  // 2. 先保护行内代码 `...`，防止内部链接/星号/下划线被误解析
+  raw = raw.replace(/`([^`\n]+)`/g, (_, code) => {
+    const trimmed = code.trim();
+    const isLongWinPath = /^(?:\\\\\?\\)?[A-Za-z]:[\\/][^\s]+/.test(trimmed) && trimmed.length > 28;
+    const isLongUnixPath = /^\/(?:Users|home|opt|var|etc)\/[^\s]+/.test(trimmed) && trimmed.length > 28;
+    const display = (isLongWinPath || isLongUnixPath) ? shortenLocalPathLabel(trimmed) : code;
+    return stash(`<code>${escapeHtml(display)}</code>`);
+  });
+
+  // 3. Markdown 链接：http(s) 保留为外链；本地文件/会话链接转为柔和的文件胶囊
+  raw = raw.replace(/\[([^\]]+)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)/g, (_, label, angleTarget, plainTarget) => {
     const target = String(angleTarget || plainTarget || "").trim();
-    if (/^https?:\/\//i.test(target)) return full;
     const cleanLabel = String(label || "").trim();
+    if (/^https?:\/\//i.test(target)) {
+      const labelHtml = applyInlineEmphasis(escapeHtml(cleanLabel || target))
+        .replace(/\u0000MDT(\d+)\u0000/g, (__, idx) => tokens[Number(idx)] || "");
+      return stash(`<a class="md-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`);
+    }
     if (/^(?:打开|查看|定位|进入).*(?:目录|文件夹|路径|本地|位置)$/.test(cleanLabel)) {
       return "";
     }
     const display = /^[A-Za-z]:[\\/]|^\/(?:Users|home|var|tmp)\//i.test(cleanLabel)
       ? shortenLocalPathLabel(cleanLabel)
       : cleanLabel;
-    return display ? "`" + display + "`" : "";
-  });
-  // 3. 剥离裸露的 file:///... 本地链接
-  raw = raw.replace(/\bfile:\/\/\/[^\s)）\]】"'>]+/gi, (m) => {
-    if (MEDIA_EXT_RE.test(m.split(/[?#]/)[0])) return "";
-    return "`" + shortenLocalPathLabel(m) + "`";
+    return display ? stash(renderMdFileChip(display)) : "";
   });
 
-  let out = escapeHtml(raw);
-  const codeTokens = [];
-  out = out.replace(/`([^`\n]+)`/g, (_, code) => {
-    const idx = codeTokens.length;
-    const trimmed = code.trim();
-    const isLongWinPath = /^(?:\\\\\?\\)?[A-Za-z]:[\\/][^\s]+/.test(trimmed) && trimmed.length > 28;
-    const isLongUnixPath = /^\/(?:Users|home|opt|var|etc)\/[^\s]+/.test(trimmed) && trimmed.length > 28;
-    const display = (isLongWinPath || isLongUnixPath) ? escapeHtml(shortenLocalPathLabel(trimmed)) : code;
-    codeTokens.push(`<code>${display}</code>`);
-    return `\u0000CODE${idx}\u0000`;
+  // 4. 剥离裸露的 file:///... 本地链接
+  raw = raw.replace(/\bfile:\/\/\/[^\s)）\]】"'>]+/gi, (m) => {
+    if (MEDIA_EXT_RE.test(m.split(/[?#]/)[0])) return "";
+    return stash(renderMdFileChip(shortenLocalPathLabel(m)));
   });
-  // 4. 缩短正文里残留的冗长 Windows / Unix 绝对路径
-  out = out.replace(/(?<![A-Za-z])(?:[A-Za-z]:(?:\\|\/)[^\s,，。；;：:()（）<>「」"']+)/g, (m) => (
-    m.length > 28 ? `<code>${escapeHtml(shortenLocalPathLabel(m))}</code>` : m
+
+  // 5. 自动识别裸露的 https:// / http:// 链接（智能剥离尾部标点）
+  raw = raw.replace(/https?:\/\/[^\s<>"{}|\\^`[\]（）【】《》，。；！？、]+/gi, (rawMatch) => {
+    let url = rawMatch;
+    let suffix = "";
+    while (url.length > 8) {
+      const last = url[url.length - 1];
+      if (/[.,;:!?]/.test(last)) {
+        suffix = last + suffix;
+        url = url.slice(0, -1);
+        continue;
+      }
+      if (last === ")" && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) {
+        suffix = ")" + suffix;
+        url = url.slice(0, -1);
+        continue;
+      }
+      break;
+    }
+    if (url.length <= 8) return rawMatch;
+    return stash(`<a class="md-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(url)}</a>`) + suffix;
+  });
+
+  // 6. 缩短正文里残留的冗长 Windows 绝对路径
+  raw = raw.replace(/(?<![A-Za-z])(?:[A-Za-z]:(?:\\|\/)[^\s,，。；;：:()（）<>「」"']+)/g, (m) => (
+    m.length > 28 ? stash(renderMdFileChip(shortenLocalPathLabel(m))) : m
   ));
-  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (_, label, href) => (
-    `<a href="${href}" target="_blank" rel="noopener noreferrer">${label}</a>`
-  ));
-  out = out.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  out = out.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
-  out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || "");
+
+  let out = applyInlineEmphasis(escapeHtml(raw));
+  out = out.replace(/\u0000MDT(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
   return out.trim();
+}
+
+function splitMdTableCells(line) {
+  let s = String(line || "").trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  let inCode = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === "\\" && !inCode && i + 1 < s.length && s[i + 1] === "|") {
+      cur += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(cur.trim());
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function isFullMdPipeRow(line) {
+  return /^\s*\|.+\|\s*$/.test(String(line || ""));
+}
+
+function parseMdTableAlignments(line) {
+  const trimmed = String(line || "").trim();
+  if (!trimmed.includes("|")) return null;
+  const cells = splitMdTableCells(trimmed);
+  const minCells = isFullMdPipeRow(trimmed) ? 1 : 2;
+  if (cells.length < minCells) return null;
+  const alignments = [];
+  for (const cell of cells) {
+    if (!/^:?-{2,}:?$/.test(cell)) return null;
+    if (cell.startsWith(":") && cell.endsWith(":")) alignments.push("center");
+    else if (cell.endsWith(":")) alignments.push("right");
+    else if (cell.startsWith(":")) alignments.push("left");
+    else alignments.push("");
+  }
+  return alignments;
+}
+
+function stripMdForWidth(raw) {
+  return String(raw || "")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[`*_~]/g, "")
+    .trim();
+}
+
+function visualTextUnits(text) {
+  let units = 0;
+  for (const ch of String(text || "")) {
+    units += ch.charCodeAt(0) > 255 ? 2 : 1;
+  }
+  return units;
+}
+
+function classifyTableColumnClasses(headerCells, bodyRows, colCount) {
+  const classes = [];
+  for (let c = 0; c < colCount; c += 1) {
+    let maxUnits = visualTextUnits(stripMdForWidth(headerCells?.[c] || ""));
+    for (const row of bodyRows) {
+      const u = visualTextUnits(stripMdForWidth(row?.[c] || ""));
+      if (u > maxUnits) maxUnits = u;
+    }
+    if (colCount <= 2) {
+      classes.push(c === 0 && maxUnits <= 20 ? "col-compact" : "col-auto");
+    } else if (maxUnits <= 16) {
+      classes.push("col-compact");
+    } else if (maxUnits <= 34) {
+      classes.push("col-medium");
+    } else {
+      classes.push("col-wide");
+    }
+  }
+  return classes;
+}
+
+function renderMdTableHtml({ headerCells = null, bodyRows = [], alignments = [] }) {
+  const colCount = Math.max(
+    headerCells ? headerCells.length : 0,
+    alignments.length,
+    ...bodyRows.map((r) => r.length),
+  );
+  if (colCount <= 0) return "";
+  const colClasses = classifyTableColumnClasses(headerCells, bodyRows, colCount);
+  const plainHeaders = Array.from({ length: colCount }, (_, idx) => (
+    stripMdForWidth(headerCells?.[idx] || `列 ${idx + 1}`) || `列 ${idx + 1}`
+  ));
+  const maxRowUnits = bodyRows.reduce((best, row) => {
+    const sum = Array.from({ length: colCount }, (_, c) => visualTextUnits(stripMdForWidth(row?.[c] || ""))).reduce((a, b) => a + b, 0);
+    return Math.max(best, sum);
+  }, 0);
+  const isWideTable = colCount >= 3;
+  const hasCardSwitch = Boolean(headerCells && colCount >= 3 && bodyRows.length > 0);
+  // 窄屏手机上，>=4 列长文对比表或超宽 3 列表默认用竖排对照卡首屏展示，零左右拖拉，一键可切回传统表格
+  const defaultCardView = Boolean(
+    hasCardSwitch && ((colCount >= 4 && maxRowUnits > 72) || (colCount >= 3 && maxRowUnits > 108)),
+  );
+
+  const thead = headerCells
+    ? `<thead><tr>${Array.from({ length: colCount }, (_, c) => {
+      const align = alignments[c] || "";
+      const styleAttr = align ? ` style="text-align:${align}"` : "";
+      const cls = colClasses[c] || "";
+      return `<th class="${cls}"${styleAttr}>${renderInlineMarkdown(headerCells[c] || "")}</th>`;
+    }).join("")}</tr></thead>`
+    : "";
+
+  const tbody = bodyRows.length
+    ? `<tbody>${bodyRows.map((cells) => (
+      `<tr>${Array.from({ length: colCount }, (_, c) => {
+        const align = alignments[c] || "";
+        const styleAttr = align ? ` style="text-align:${align}"` : "";
+        const cls = colClasses[c] || "";
+        const labelAttr = ` data-label="${escapeHtml(plainHeaders[c])}"`;
+        return `<td class="${cls}"${labelAttr}${styleAttr}>${renderInlineMarkdown(cells[c] || "")}</td>`;
+      }).join("")}</tr>`
+    )).join("")}</tbody>`
+    : "";
+
+  const metaText = defaultCardView
+    ? `${colCount} 项对照 · ${bodyRows.length} 条`
+    : [
+      `${colCount} 列`,
+      bodyRows.length ? `${bodyRows.length} 行` : "",
+      isWideTable ? "可左右滑动" : "",
+    ].filter(Boolean).join(" · ");
+
+  const toggleBtnHtml = hasCardSwitch
+    ? `<button type="button" class="md-table-btn${defaultCardView ? " is-active" : ""}" data-toggle-table-view="1" aria-pressed="${defaultCardView ? "true" : "false"}" title="切换表格与卡片视图">${defaultCardView ? MD_TABLE_ICON_SVG : MD_CARD_ICON_SVG}<span>${defaultCardView ? "表格" : "卡片"}</span></button>`
+    : "";
+
+  const toolbarHtml = `
+    <div class="md-table-bar">
+      <span class="md-table-meta" data-cols="${colCount}" data-rows="${bodyRows.length}" data-wide="${isWideTable ? "1" : "0"}">${escapeHtml(metaText)}</span>
+      <div class="md-table-actions">
+        ${toggleBtnHtml}
+        <button type="button" class="md-table-btn" data-copy-table="1" title="复制表格">${MD_COPY_ICON_SVG}<span>复制</span></button>
+      </div>
+    </div>`;
+
+  const tableCls = `md-table${headerCells ? "" : " is-headless"}${isWideTable ? " is-wide" : " is-compact"}`;
+  const cardCls = `md-table-card${isWideTable ? " is-wide" : ""}${defaultCardView ? " is-card-view" : ""}`;
+  return `<div class="${cardCls}">${toolbarHtml}<div class="md-table-scroll"><table class="${tableCls}">${thead}${tbody}</table></div></div>`;
+}
+
+function renderMdListItemsHtml(items) {
+  if (!items.length) return "";
+  const html = [];
+  const stack = [];
+
+  const openListTag = (ordered, start, isTaskList) => {
+    if (ordered) return `<ol${start > 1 ? ` start="${start}"` : ""}>`;
+    return isTaskList ? `<ul class="md-task-list">` : "<ul>";
+  };
+
+  for (const item of items) {
+    const tag = item.ordered ? "ol" : "ul";
+    const isTask = item.taskChecked !== null;
+    while (stack.length > 0 && item.indent < stack[stack.length - 1].baseIndent - 1) {
+      const popped = stack.pop();
+      if (popped.liOpen) html.push("</li>");
+      html.push(`</${popped.tag}>`);
+    }
+
+    if (stack.length === 0 || item.indent > stack[stack.length - 1].baseIndent + 1) {
+      stack.push({ baseIndent: item.indent, tag, isTask, liOpen: false });
+      html.push(openListTag(item.ordered, item.start, isTask));
+    } else {
+      const top = stack[stack.length - 1];
+      if (top.liOpen) {
+        html.push("</li>");
+        top.liOpen = false;
+      }
+      if (top.tag !== tag || top.isTask !== isTask) {
+        stack.pop();
+        html.push(`</${top.tag}>`);
+        stack.push({ baseIndent: item.indent, tag, isTask, liOpen: false });
+        html.push(openListTag(item.ordered, item.start, isTask));
+      }
+    }
+
+    const bodyHtml = item.lines.map(renderInlineMarkdown).filter(Boolean).join("<br />");
+    if (isTask) {
+      const checkedCls = item.taskChecked ? " is-checked" : "";
+      html.push(
+        `<li class="md-task-item${checkedCls}"><span class="md-checkbox${checkedCls}" aria-hidden="true">${item.taskChecked ? MD_CHECK_ICON_SVG : ""}</span><span class="md-task-body">${bodyHtml}</span>`,
+      );
+    } else {
+      html.push(`<li>${bodyHtml}`);
+    }
+    stack[stack.length - 1].liOpen = true;
+  }
+
+  while (stack.length > 0) {
+    const popped = stack.pop();
+    if (popped.liOpen) html.push("</li>");
+    html.push(`</${popped.tag}>`);
+  }
+  return html.join("");
+}
+
+function isMdBlockBoundary(lines, index) {
+  const line = lines[index] ?? "";
+  const trimmed = line.trim();
+  if (!trimmed || isMobileUnpreviewableLine(trimmed)) return true;
+  if (MD_FENCE_OPEN_RE.test(line)) return true;
+  if (MD_HR_RE.test(line)) return true;
+  if (MD_HEADING_RE.test(line)) return true;
+  if (/^\s*>/.test(line)) return true;
+  if (MD_LIST_START_RE.test(line)) return true;
+  if (/^\s*\$\$/.test(line)) return true;
+  if (/^\s*<details(?:\s+open)?>\s*$/i.test(line)) return true;
+  if (line.includes("|") && parseMdTableAlignments(lines[index + 1])) return true;
+  if (
+    isFullMdPipeRow(line)
+    && splitMdTableCells(line).length >= 2
+    && isFullMdPipeRow(lines[index + 1] || "")
+    && splitMdTableCells(lines[index + 1] || "").length >= 2
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function renderMdCodeBlockHtml(langRaw, codeRaw, { isStreaming = false } = {}) {
+  const cleanCode = String(codeRaw || "").replace(/\n$/, "");
+  const lineCount = cleanCode ? cleanCode.split("\n").length : 0;
+  const langLabel = String(langRaw || "").trim() || "code";
+  const shouldCollapse = !isStreaming && lineCount > 16;
+  const hiddenLines = Math.max(0, lineCount - 8);
+  const headMeta = lineCount > 1 ? `${langLabel} · ${lineCount} 行` : langLabel;
+
+  return `<div class="code-block${shouldCollapse ? " is-collapsible is-collapsed" : ""}" data-line-count="${lineCount}">
+    <div class="code-head">
+      <span class="code-lang">${escapeHtml(headMeta)}</span>
+      <div class="code-actions">
+        ${shouldCollapse ? `<button type="button" class="code-action-btn" data-toggle-code="1" aria-expanded="false">展开</button>` : ""}
+        <button type="button" class="copy-code-btn" data-copy-code="1">${MD_COPY_ICON_SVG}<span>复制</span></button>
+      </div>
+    </div>
+    <div class="code-body">
+      <pre><code>${escapeHtml(cleanCode)}</code></pre>
+      ${shouldCollapse ? `<button type="button" class="code-expand-bar" data-toggle-code="1">展开全部 ${lineCount} 行${hiddenLines > 0 ? `（另有 ${hiddenLines} 行）` : ""}</button>` : ""}
+    </div>
+  </div>`;
 }
 
 const AGENT_INTERNAL_BLOCK_RE = /<(oai-mem-[a-z0-9_-]+|memory_citation|citation_entries|rollout_ids)\b[^>]*>[\s\S]*?<\/\1>/gi;
@@ -1340,97 +1673,241 @@ function stripAgentInternalMarkup(raw, { allowIncomplete = false } = {}) {
   return segments.join("").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-function renderMarkdown(raw) {
-  const src = stripAgentInternalMarkup(raw, { allowIncomplete: false }).replace(/\r\n/g, "\n").trim();
+function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
+  const src = stripAgentInternalMarkup(raw, { allowIncomplete: isStreaming })
+    .replace(/<!--\s*GOAL_COMPLETE\s*-->/g, "")
+    .replace(/\r\n?/g, "\n")
+    .trim();
   if (!src) return "";
-  const fenceRegex = /```([a-zA-Z0-9_+-]*)\n([\s\S]*?)```/g;
-  const blocks = [];
-  let lastIndex = 0;
-  let match;
-  while ((match = fenceRegex.exec(src)) !== null) {
-    if (match.index > lastIndex) {
-      blocks.push({ type: "text", value: src.slice(lastIndex, match.index) });
-    }
-    blocks.push({ type: "code", lang: match[1] || "", value: match[2] || "" });
-    lastIndex = fenceRegex.lastIndex;
-  }
-  if (lastIndex < src.length) {
-    blocks.push({ type: "text", value: src.slice(lastIndex) });
-  }
 
-  return blocks.map((blk) => {
-    if (blk.type === "code") {
-      const lang = escapeHtml(blk.lang || "code");
-      const code = escapeHtml(blk.value.replace(/\n$/, ""));
-      return `<div class="code-block"><div class="code-head"><span>${lang}</span><button type="button" class="copy-code-btn" data-copy-code="1">复制</button></div><pre><code>${code}</code></pre></div>`;
-    }
-    const lines = blk.value.split("\n");
-    const htmlParts = [];
-    let listType = "";
-    let paraLines = [];
+  const lines = src.split("\n");
+  const html = [];
+  let i = 0;
 
-    const flushPara = () => {
-      if (!paraLines.length) return;
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    // 1. 空行或手机不可预览的纯本地目录行
+    if (!trimmed || isMobileUnpreviewableLine(trimmed)) {
+      i += 1;
+      continue;
+    }
+
+    // 2. 围栏代码块（``` 或 ~~~，兼容流式未闭合围栏）
+    const fenceMatch = line.match(MD_FENCE_OPEN_RE);
+    if (fenceMatch) {
+      const fence = fenceMatch[1];
+      const fenceChar = fence[0];
+      const fenceLen = fence.length;
+      const codeLang = String(fenceMatch[2] || "").trim().split(/\s+/)[0] || "";
+      const codeLines = [];
+      const closeRe = new RegExp(`^\\s*${fenceChar}{${fenceLen},}\\s*$`);
+      i += 1;
+      while (i < lines.length) {
+        if (closeRe.test(lines[i])) {
+          i += 1;
+          break;
+        }
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      html.push(renderMdCodeBlockHtml(codeLang, codeLines.join("\n"), { isStreaming }));
+      continue;
+    }
+
+    // 3. 块级数学公式 ($$ ... $$)
+    const singleMath = line.match(/^\s*\$\$(.+?)\$\$\s*$/);
+    if (singleMath) {
+      html.push(`<div class="md-math-block">${escapeHtml(singleMath[1].trim())}</div>`);
+      i += 1;
+      continue;
+    }
+    if (/^\s*\$\$\s*$/.test(line)) {
+      const mathLines = [];
+      let closedAt = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (/^\s*\$\$\s*$/.test(lines[j])) {
+          closedAt = j;
+          break;
+        }
+        mathLines.push(lines[j]);
+      }
+      if (closedAt >= 0) {
+        html.push(`<div class="md-math-block">${escapeHtml(mathLines.join("\n").trim())}</div>`);
+        i = closedAt + 1;
+        continue;
+      }
+    }
+
+    // 4. 安全 <details> 折叠块
+    const detailsOpen = line.match(/^\s*<details(\s+open)?>\s*$/i);
+    if (detailsOpen && depth < 4) {
+      let closeIdx = -1;
+      for (let j = i + 1; j < lines.length; j += 1) {
+        if (/^\s*<\/details>\s*$/i.test(lines[j])) {
+          closeIdx = j;
+          break;
+        }
+      }
+      if (closeIdx > i) {
+        const innerLines = lines.slice(i + 1, closeIdx);
+        let summaryText = "展开详情";
+        const firstNonEmpty = innerLines.findIndex((ln) => ln.trim().length > 0);
+        if (firstNonEmpty >= 0) {
+          const sumMatch = innerLines[firstNonEmpty].match(/^\s*<summary>([\s\S]*?)<\/summary>\s*$/i);
+          if (sumMatch) {
+            summaryText = sumMatch[1].trim() || "展开详情";
+            innerLines.splice(firstNonEmpty, 1);
+          }
+        }
+        const bodyHtml = renderMarkdown(innerLines.join("\n"), { isStreaming, depth: depth + 1 });
+        const openAttr = detailsOpen[1] ? " open" : "";
+        html.push(`<details class="md-details"${openAttr}><summary>${renderInlineMarkdown(summaryText)}</summary><div class="md-details-body">${bodyHtml}</div></details>`);
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
+    // 5. 标准 GFM 表格（表头 + |---|---| 分割行 + 表体）
+    const nextAligns = line.includes("|") ? parseMdTableAlignments(lines[i + 1]) : null;
+    if (nextAligns) {
+      const headerCells = splitMdTableCells(line);
+      if (headerCells.length >= 1) {
+        const bodyRows = [];
+        i += 2;
+        while (i < lines.length) {
+          const rowLine = lines[i];
+          if (!rowLine.trim() || !rowLine.includes("|")) break;
+          if (MD_FENCE_OPEN_RE.test(rowLine) || MD_HR_RE.test(rowLine) || MD_HEADING_RE.test(rowLine)) break;
+          bodyRows.push(splitMdTableCells(rowLine));
+          i += 1;
+        }
+        html.push(renderMdTableHtml({ headerCells, bodyRows, alignments: nextAligns }));
+        continue;
+      }
+    }
+
+    // 6. 无表头连续管道表格（2 行以上 | a | b |）
+    if (
+      isFullMdPipeRow(line)
+      && splitMdTableCells(line).length >= 2
+      && isFullMdPipeRow(lines[i + 1] || "")
+      && splitMdTableCells(lines[i + 1] || "").length >= 2
+    ) {
+      const rows = [];
+      while (i < lines.length && isFullMdPipeRow(lines[i])) {
+        const cells = splitMdTableCells(lines[i]);
+        if (cells.length < 2) break;
+        rows.push(cells);
+        i += 1;
+      }
+      html.push(renderMdTableHtml({ headerCells: null, bodyRows: rows, alignments: [] }));
+      continue;
+    }
+
+    // 7. 水平分割线（--- / *** / ___）
+    if (MD_HR_RE.test(line)) {
+      html.push(`<hr class="md-hr" />`);
+      i += 1;
+      continue;
+    }
+
+    // 8. 标题（h1 - h6）
+    const headingMatch = line.match(MD_HEADING_RE);
+    if (headingMatch) {
+      const level = headingMatch[1].length;
+      html.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
+      i += 1;
+      continue;
+    }
+
+    // 9. 引用块 & GitHub Alerts（连续 > 行自动合并）
+    if (/^\s*>/.test(line)) {
+      const quoteLines = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) {
+        quoteLines.push(lines[i].replace(/^\s*>\s?/, ""));
+        i += 1;
+      }
+      const alertMatch = (quoteLines[0] || "").match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$/i);
+      if (alertMatch && depth < 4) {
+        const kind = alertMatch[1].toLowerCase();
+        const meta = MD_ALERT_META[kind] || MD_ALERT_META.note;
+        const rest = [
+          ...(alertMatch[2] ? [alertMatch[2]] : []),
+          ...quoteLines.slice(1),
+        ].join("\n").trim();
+        const bodyHtml = rest ? renderMarkdown(rest, { isStreaming, depth: depth + 1 }) : "";
+        html.push(`<div class="md-alert ${meta.cls}"><div class="md-alert-title">${escapeHtml(meta.label)}</div>${bodyHtml ? `<div class="md-alert-body">${bodyHtml}</div>` : ""}</div>`);
+      } else {
+        const innerHtml = depth < 4
+          ? renderMarkdown(quoteLines.join("\n"), { isStreaming, depth: depth + 1 })
+          : `<p>${quoteLines.map(renderInlineMarkdown).filter(Boolean).join("<br />")}</p>`;
+        if (innerHtml) html.push(`<blockquote>${innerHtml}</blockquote>`);
+      }
+      continue;
+    }
+
+    // 10. 列表（支持嵌套 ul/ol、起始编号、任务复选框、列表内空行与续行）
+    if (MD_LIST_START_RE.test(line)) {
+      const listItems = [];
+      while (i < lines.length) {
+        const cur = lines[i];
+        const lm = cur.match(MD_LIST_START_RE);
+        if (lm) {
+          if (isMobileUnpreviewableLine(cur.trim())) {
+            i += 1;
+            continue;
+          }
+          const indent = lm[1].replace(/\t/g, "  ").length;
+          const ordered = Boolean(lm[3]);
+          const start = ordered ? Math.max(1, Number(lm[3]) || 1) : 1;
+          let itemText = lm[4];
+          let taskChecked = null;
+          const taskMatch = itemText.match(/^\[([ xX])\]\s+(.*)$/);
+          if (taskMatch) {
+            taskChecked = taskMatch[1].toLowerCase() === "x";
+            itemText = taskMatch[2];
+          }
+          listItems.push({ indent, ordered, start, taskChecked, lines: [itemText] });
+          i += 1;
+          continue;
+        }
+        if (!cur.trim()) {
+          if (i + 1 < lines.length && MD_LIST_START_RE.test(lines[i + 1])) {
+            i += 1;
+            continue;
+          }
+          break;
+        }
+        if (listItems.length > 0 && /^\s{2,}\S/.test(cur) && !isMdBlockBoundary(lines, i)) {
+          listItems[listItems.length - 1].lines.push(cur.trim());
+          i += 1;
+          continue;
+        }
+        break;
+      }
+      if (listItems.length) html.push(renderMdListItemsHtml(listItems));
+      continue;
+    }
+
+    // 11. 普通段落（合并连续文本行）
+    const paraLines = [];
+    while (i < lines.length && !isMdBlockBoundary(lines, i)) {
+      paraLines.push(lines[i]);
+      i += 1;
+    }
+    if (paraLines.length) {
       const rendered = paraLines.map(renderInlineMarkdown).filter(Boolean);
-      if (rendered.length) htmlParts.push(`<p>${rendered.join("<br />")}</p>`);
-      paraLines = [];
-    };
-    const closeList = () => {
-      if (!listType) return;
-      htmlParts.push(`</${listType}>`);
-      listType = "";
-    };
-
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed || isMobileUnpreviewableLine(trimmed)) {
-        flushPara();
-        closeList();
-        continue;
-      }
-      const hMatch = trimmed.match(/^(#{1,3})\s+(.+)$/);
-      if (hMatch) {
-        flushPara();
-        closeList();
-        const lvl = hMatch[1].length;
-        htmlParts.push(`<h${lvl}>${renderInlineMarkdown(hMatch[2])}</h${lvl}>`);
-        continue;
-      }
-      if (trimmed.startsWith("> ")) {
-        flushPara();
-        closeList();
-        htmlParts.push(`<blockquote>${renderInlineMarkdown(trimmed.slice(2))}</blockquote>`);
-        continue;
-      }
-      const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
-      if (ulMatch) {
-        flushPara();
-        if (listType !== "ul") {
-          closeList();
-          listType = "ul";
-          htmlParts.push("<ul>");
-        }
-        htmlParts.push(`<li>${renderInlineMarkdown(ulMatch[1])}</li>`);
-        continue;
-      }
-      const olMatch = trimmed.match(/^\d+\.\s+(.+)$/);
-      if (olMatch) {
-        flushPara();
-        if (listType !== "ol") {
-          closeList();
-          listType = "ol";
-          htmlParts.push("<ol>");
-        }
-        htmlParts.push(`<li>${renderInlineMarkdown(olMatch[1])}</li>`);
-        continue;
-      }
-      closeList();
-      paraLines.push(line);
+      if (rendered.length) html.push(`<p>${rendered.join("<br />")}</p>`);
+    } else {
+      const single = renderInlineMarkdown(lines[i]);
+      if (single) html.push(`<p>${single}</p>`);
+      i += 1;
     }
-    flushPara();
-    closeList();
-    return htmlParts.join("");
-  }).join("");
+  }
+
+  return html.join("");
 }
 
 function extractUserMessageParts(item, threadId) {
@@ -2579,6 +3056,7 @@ function renderChatStream({ forceDom = false } = {}) {
   }
 
   const parts = [];
+  const nextAgentTexts = [];
   for (const turn of turns) {
     const items = Array.isArray(turn.items) ? turn.items : [];
     let pendingTraces = [];
@@ -2620,12 +3098,17 @@ function renderChatStream({ forceDom = false } = {}) {
           if (!pendingTraces.length && aNorm && aNorm === lastAgentNorm) {
             continue;
           }
-          const renderedMd = renderMarkdown(aText);
+          const renderedMd = renderMarkdown(aText, { isStreaming: false });
           const mediaItems = extractMediaFromText(aText, t.id);
           if (renderedMd || mediaItems.length) {
             flushTraces();
             lastAgentNorm = aNorm;
-            parts.push(`<div class="msg-agent">${renderedMd}${renderMediaCardsHtml(mediaItems)}</div>`);
+            const msgIdx = nextAgentTexts.length;
+            nextAgentTexts.push(aText);
+            const footerHtml = (renderedMd && aText.length >= 24)
+              ? `<div class="msg-agent-footer"><button type="button" class="msg-copy-btn" data-copy-msg="${msgIdx}" aria-label="复制回复" title="复制回复">${MD_COPY_ICON_SVG}<span>复制</span></button></div>`
+              : "";
+            parts.push(`<div class="msg-agent"><div class="msg-agent-body">${renderedMd}</div>${renderMediaCardsHtml(mediaItems)}${footerHtml}</div>`);
           }
         }
         continue;
@@ -2648,6 +3131,7 @@ function renderChatStream({ forceDom = false } = {}) {
     parts.push(renderOptimisticBubbleHtml(entry));
   }
 
+  state.renderedAgentTexts = nextAgentTexts;
   const nextHtml = parts.join("");
   const nextKey = `${t.id}::${nextHtml}`;
   if (forceDom || state.lastRenderedStreamKey !== nextKey) {
@@ -2746,7 +3230,7 @@ function renderLiveTurn() {
   }
 
   const nextTextHtml = showText
-    ? `<div class="msg-agent">${renderMarkdown(textTrim)}${renderMediaCardsHtml(extractMediaFromText(textTrim, t.id))}</div>`
+    ? `<div class="msg-agent"><div class="msg-agent-body">${renderMarkdown(textTrim, { isStreaming: true })}</div>${renderMediaCardsHtml(extractMediaFromText(textTrim, t.id))}</div>`
     : "";
   if (nextTextHtml !== state.lastLiveBodyHtml) {
     textSlot.innerHTML = nextTextHtml;
@@ -4392,14 +4876,101 @@ function bindEvents() {
     state.autoScroll = dist < 80;
   }, { passive: true });
 
-  // 对话区委托：复制代码 / 图片灯箱 / 图片与视频下载
+  // 对话区委托：复制代码 / 折叠长代码 / 表格视图切换与复制 / 复制整条回复 / 图片灯箱与下载
+  const flashCopyLabel = (btn, doneText = "已复制") => {
+    const labelEl = btn.querySelector("span");
+    const target = labelEl || btn;
+    if (!btn.dataset.origLabel) btn.dataset.origLabel = target.textContent || "复制";
+    target.textContent = doneText;
+    btn.classList.add("is-copied");
+    clearTimeout(btn._copyResetTimer);
+    btn._copyResetTimer = setTimeout(() => {
+      target.textContent = btn.dataset.origLabel || "复制";
+      btn.classList.remove("is-copied");
+    }, 1600);
+  };
+
   const handleMediaOrCodeClick = (e) => {
+    const toggleCodeBtn = e.target.closest("[data-toggle-code]");
+    if (toggleCodeBtn) {
+      const block = toggleCodeBtn.closest(".code-block");
+      if (!block) return;
+      const collapsed = block.classList.toggle("is-collapsed");
+      const total = Number(block.dataset.lineCount || 0);
+      const hiddenLines = Math.max(0, total - 8);
+      const headBtn = block.querySelector(".code-head [data-toggle-code]");
+      const barBtn = block.querySelector(".code-expand-bar");
+      if (headBtn) {
+        headBtn.textContent = collapsed ? "展开" : "收起";
+        headBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+      }
+      if (barBtn) {
+        barBtn.textContent = collapsed
+          ? `展开全部 ${total} 行${hiddenLines > 0 ? `（另有 ${hiddenLines} 行）` : ""}`
+          : "收起代码";
+      }
+      return;
+    }
     const copyBtn = e.target.closest("[data-copy-code]");
     if (copyBtn) {
       const code = copyBtn.closest(".code-block")?.querySelector("pre code")?.textContent || "";
       if (!code) return;
       navigator.clipboard?.writeText(code)
-        .then(() => showToast("代码已复制"))
+        .then(() => {
+          flashCopyLabel(copyBtn, "已复制");
+          showToast("代码已复制");
+        })
+        .catch(() => showToast("复制失败"));
+      return;
+    }
+    const toggleTableBtn = e.target.closest("[data-toggle-table-view]");
+    if (toggleTableBtn) {
+      const card = toggleTableBtn.closest(".md-table-card");
+      if (!card) return;
+      const isCard = card.classList.toggle("is-card-view");
+      toggleTableBtn.setAttribute("aria-pressed", isCard ? "true" : "false");
+      toggleTableBtn.classList.toggle("is-active", isCard);
+      toggleTableBtn.innerHTML = `${isCard ? MD_TABLE_ICON_SVG : MD_CARD_ICON_SVG}<span>${isCard ? "表格" : "卡片"}</span>`;
+      const meta = card.querySelector(".md-table-meta");
+      if (meta) {
+        const cols = Number(meta.dataset.cols || 0);
+        const rows = Number(meta.dataset.rows || 0);
+        const wide = meta.dataset.wide === "1";
+        meta.textContent = isCard
+          ? `${cols} 项对照 · ${rows} 条`
+          : [`${cols} 列`, rows ? `${rows} 行` : "", wide ? "可左右滑动" : ""].filter(Boolean).join(" · ");
+      }
+      return;
+    }
+    const copyTableBtn = e.target.closest("[data-copy-table]");
+    if (copyTableBtn) {
+      const table = copyTableBtn.closest(".md-table-card")?.querySelector("table");
+      if (!table) return;
+      const rows = Array.from(table.querySelectorAll("tr")).map((tr) => (
+        Array.from(tr.children).map((cell) => String(cell.textContent || "").replace(/\s+/g, " ").trim()).join("\t")
+      ));
+      const tsv = rows.join("\n").trim();
+      if (!tsv) return;
+      navigator.clipboard?.writeText(tsv)
+        .then(() => {
+          flashCopyLabel(copyTableBtn, "已复制");
+          showToast("表格已复制");
+        })
+        .catch(() => showToast("复制失败"));
+      return;
+    }
+    const copyMsgBtn = e.target.closest("[data-copy-msg]");
+    if (copyMsgBtn) {
+      const idx = Number(copyMsgBtn.dataset.copyMsg);
+      const rawText = Number.isInteger(idx) && state.renderedAgentTexts[idx]
+        ? state.renderedAgentTexts[idx]
+        : (copyMsgBtn.closest(".msg-agent")?.querySelector(".msg-agent-body")?.innerText || "");
+      if (!rawText) return;
+      navigator.clipboard?.writeText(rawText)
+        .then(() => {
+          flashCopyLabel(copyMsgBtn, "已复制");
+          showToast("回复已复制");
+        })
         .catch(() => showToast("复制失败"));
       return;
     }
