@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m19" />
-  <link rel="stylesheet" href="/mobile.css?v=20261208m33" />
+  <link rel="stylesheet" href="/mobile.css?v=20261209m34" />
 </head>
 <body>
   <div id="app" class="app">
@@ -118,7 +118,7 @@
           </button>
         </div>
         <div id="chatAttachStrip" class="attach-strip" hidden></div>
-        <input type="file" id="chatAttachInput" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.py,.js,.ts,.java,.kt,.ets,.html,.css,*/*" hidden />
+        <input type="file" id="chatAttachInput" multiple hidden />
         <div class="composer-box">
           <button type="button" id="chatAttachBtn" class="action-btn is-attach" aria-label="上传图片、视频或文件" title="上传图片、视频或文件">
             <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
@@ -193,7 +193,7 @@
             <label class="field-label">任务指令</label>
             <button type="button" id="newAttachBtn" class="inline-accent-btn">+ 图片 / 视频 / 文件</button>
           </div>
-          <input type="file" id="newAttachInput" multiple accept="image/*,video/*,audio/*,.pdf,.txt,.md,.json,.csv,.zip,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.py,.js,.ts,.java,.kt,.ets,.html,.css,*/*" hidden />
+          <input type="file" id="newAttachInput" multiple hidden />
           <div id="newAttachStrip" class="attach-strip is-sheet" hidden></div>
           <textarea id="newPromptInput" class="sheet-textarea" rows="3" placeholder="直接描述你要让它完成的任务…"></textarea>
         </div>
@@ -317,8 +317,27 @@
       </div>
     </div>
 
+    <!-- 全屏全格式附件预览器 -->
+    <div id="filePreviewModal" class="file-viewer" hidden role="dialog" aria-modal="true" aria-label="附件预览">
+      <header class="file-viewer-top">
+        <button type="button" id="filePreviewCloseBtn" class="icon-btn file-viewer-back" aria-label="关闭预览" title="返回">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <div class="file-viewer-title-wrap">
+          <div id="filePreviewTitle" class="file-viewer-title">文件预览</div>
+          <div id="filePreviewSub" class="file-viewer-sub"></div>
+        </div>
+        <div class="file-viewer-actions">
+          <button type="button" id="filePreviewToggleBtn" class="file-viewer-btn" hidden>源码</button>
+          <button type="button" id="filePreviewCopyBtn" class="file-viewer-btn" hidden>复制</button>
+          <button type="button" id="filePreviewDownloadBtn" class="file-viewer-btn is-accent">下载</button>
+        </div>
+      </header>
+      <div id="filePreviewBody" class="file-viewer-body"></div>
+    </div>
+
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="/mobile.js?v=20261208m33"></script>
+  <script type="module" src="/mobile.js?v=20261209m34"></script>
 </body>
 </html>

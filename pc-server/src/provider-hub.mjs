@@ -186,19 +186,26 @@ function extractFileRefsFromMarkdownText(text = "") {
     refs.push(m[0]);
   }
 
+  const uploadNoteRe = /\[附件(?:文件|视频|音频|图片)?\]\s+.+?\([^)\n]+\)\s*->\s*([^\r\n]+)/g;
+  while ((m = uploadNoteRe.exec(raw)) !== null) {
+    const target = String(m[1] || "").trim();
+    if (target) refs.push(target);
+  }
+
   const codeRe = /`([^`\n]{2,400})`/g;
   while ((m = codeRe.exec(raw)) !== null) {
     const inner = String(m[1] || "").trim();
     if (!inner || /[;&|><$]/.test(inner)) continue;
-    const isMediaPath = /\.(?:png|jpe?g|webp|gif|svg|mp4|m4v|webm|mov)(?:[:#].*)?$/i.test(inner);
-    if (!isMediaPath && /\s/.test(inner)) continue;
-    if (inner.includes("/") || inner.includes("\\") || /\.[a-z0-9]{1,8}(?:[:#].*)?$/i.test(inner)) {
+    const isAbsWithExt = /^(?:\\\\\?\\)?(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/).+\.[a-z0-9][a-z0-9_-]{0,11}(?:[:#].*)?$/i.test(inner);
+    const isMediaPath = /\.(?:png|jpe?g|webp|gif|svg|mp4|m4v|webm|mov|mp3|wav|m4a|ogg|flac|aac)(?:[:#].*)?$/i.test(inner);
+    if (!isMediaPath && !isAbsWithExt && /\s/.test(inner)) continue;
+    if (inner.includes("/") || inner.includes("\\") || /\.[a-z0-9][a-z0-9_-]{0,11}(?:[:#].*)?$/i.test(inner)) {
       refs.push(inner);
     }
   }
 
-  const bareMediaRe = /(?<![A-Za-z])(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)[^\n`"'<>|*?)）\]】]+?\.(?:png|jpe?g|webp|gif|svg|mp4|m4v|webm|mov)\b/gi;
-  while ((m = bareMediaRe.exec(raw)) !== null) {
+  const bareLocalFileRe = /(?<![A-Za-z])(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)[^\s`"'<>|*?)）\]】，。；！？、,;]+?\.[a-z0-9][a-z0-9_-]{0,11}\b/gi;
+  while ((m = bareLocalFileRe.exec(raw)) !== null) {
     refs.push(m[0].trim());
   }
   return refs;

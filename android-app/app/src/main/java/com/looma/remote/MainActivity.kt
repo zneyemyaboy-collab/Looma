@@ -389,20 +389,18 @@ class MainActivity : AppCompatActivity() {
             ): Boolean {
                 pendingFileCallback?.onReceiveValue(null)
                 pendingFileCallback = filePathCallback
-                val intent = try {
-                    fileChooserParams?.createIntent() ?: Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
-                    }
-                } catch (_: Exception) {
-                    Intent(Intent.ACTION_GET_CONTENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "*/*"
-                    }
+                val acceptTypes = fileChooserParams?.acceptTypes
+                    ?.map { it.trim() }
+                    ?.filter { it.isNotEmpty() }
+                    ?: emptyList()
+                val isImageOnly = acceptTypes.isNotEmpty() && acceptTypes.all { it.startsWith("image/") }
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = if (isImageOnly) "image/*" else "*/*"
+                    putExtra(Intent.EXTRA_ALLOW_MULTIPLE, !isImageOnly)
                 }
-                intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                 return try {
-                    fileChooserLauncher.launch(intent)
+                    fileChooserLauncher.launch(Intent.createChooser(intent, if (isImageOnly) "选择图片" else "选择附件"))
                     true
                 } catch (_: Exception) {
                     pendingFileCallback = null

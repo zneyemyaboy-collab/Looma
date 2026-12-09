@@ -1,8 +1,12 @@
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
 
-const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg)$/i;
-const VIDEO_EXT_RE = /\.(?:mp4|m4v|webm|mov)$/i;
-const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|mp4|m4v|webm|mov)$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i;
+const VIDEO_EXT_RE = /\.(?:mp4|m4v|webm|mov|mkv|avi)$/i;
+const AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|ogg|flac|aac|opus)$/i;
+const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif|mp4|m4v|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|aac|opus)$/i;
+const DELIVERABLE_BARE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif|mp4|m4v|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|aac|opus|pdf|pptx?|docx?|xlsx?|wps|et|dps|key|pages|numbers|odt|ods|odp|epub|csv|tsv|html?|zip|rar|7z|tar|gz|tgz|bz2|xz|apk|hap|ipa|exe|msi|dmg|deb|rpm|plecs|stl|step|stp|dxf|dwg|psd|ai|sketch|fig|kicad_pcb|kicad_sch|epro|slx)$/i;
+const BLOCKED_LOCAL_FILE_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|auth\.json|dshgo-auth\.json|tunnel-auth\.json|relay-auth\.json|relay-app-shares\.json|id_rsa(?:\..*)?|id_ed25519(?:\..*)?|.*\.(?:pem|key))$/i;
+const UPLOAD_NOTE_LINE_RE = /^\[附件(?:文件|视频|音频|图片)?\]\s+(.+?)\s*\(([^)\n]+)\)\s*->\s*(.+)$/;
 
 const PERMISSION_OPTIONS = [
   { id: "safe", short: "只读安全", label: "只读安全 (Safe)", desc: "只允许读取，修改文件或执行命令前会弹窗确认" },
@@ -126,6 +130,9 @@ const state = {
   pickerMode: "",
   lightboxDownloadUrl: "",
   lightboxFileName: "",
+  filePreview: null,
+  fileProbeCache: new Map(),
+  fileProbeInFlight: new Set(),
   skin: { ...DEFAULT_SKIN },
   chatAttachments: [],
   newAttachments: [],
@@ -146,6 +153,13 @@ function escapeHtml(value) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function formatAttachBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function stripWinLongPrefix(rawPath) {
@@ -1055,42 +1069,124 @@ function renderQuotaSheet() {
   root.innerHTML = cards.join("");
 }
 
-/* 媒体 URL 构造与提取（图片内联预览 + 视频流式播放 + 一键下载） */
-function buildMediaUrls(rawTarget, threadId) {
-  const cleanTarget = String(rawTarget || "").trim();
-  if (!cleanTarget) return null;
-  if (/^data:image\//i.test(cleanTarget)) {
-    return { kind: "image", previewUrl: cleanTarget, downloadUrl: cleanTarget, name: "image.png" };
+/* 全格式附件与媒体 URL 构造、分类、提取与卡片渲染（图片/视频/音频/PDF/Office/HTML/MD/代码/压缩包等全格式） */
+function splitLocalFileAnchor(raw) {
+  let working = String(raw || "").trim();
+  let lineAnchor = null;
+  const hashMatch = working.match(/#L(\d+)(?:-L?(\d+))?$/i);
+  if (hashMatch) {
+    lineAnchor = Number(hashMatch[1]) || null;
+    working = working.slice(0, hashMatch.index);
+  } else if (!/^[A-Za-z]:[\\/]?$/.test(working)) {
+    const colonMatch = working.match(/:(\d+)(?::\d+)?$/);
+    if (colonMatch && colonMatch.index > 2) {
+      lineAnchor = Number(colonMatch[1]) || null;
+      working = working.slice(0, colonMatch.index);
+    }
   }
-  if (/^https?:\/\//i.test(cleanTarget)) {
-    const cleanUrl = cleanTarget.split(/[?#]/)[0];
+  return { cleanTarget: working, lineAnchor };
+}
+
+function getFileTypeMeta(filePath = "") {
+  const clean = String(filePath || "").split(/[?#]/)[0].trim();
+  const base = shortenLocalPathLabel(clean);
+  const dotIdx = base.lastIndexOf(".");
+  const ext = dotIdx > 0 && dotIdx < base.length - 1 ? base.slice(dotIdx + 1).toLowerCase() : "";
+  const extUpper = ext ? ext.toUpperCase().slice(0, 5) : "FILE";
+
+  if (IMAGE_EXT_RE.test(clean)) return { kind: "image", ext, badge: extUpper, label: "图片", tone: "rose" };
+  if (VIDEO_EXT_RE.test(clean)) return { kind: "video", ext, badge: extUpper, label: "视频", tone: "violet" };
+  if (AUDIO_EXT_RE.test(clean)) return { kind: "audio", ext, badge: extUpper, label: "音频", tone: "teal" };
+  if (ext === "pdf") return { kind: "file", ext, badge: "PDF", label: "PDF 文档", tone: "red" };
+  if (/^(?:pptx?|key|odp|dps)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "演示文稿", tone: "orange" };
+  if (/^(?:docx?|pages|odt|wps|rtf)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "Word 文档", tone: "blue" };
+  if (/^(?:xlsx?|numbers|ods|et)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "电子表格", tone: "green" };
+  if (/^(?:csv|tsv)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "数据表", tone: "green" };
+  if (/^html?$/.test(ext)) return { kind: "file", ext, badge: "HTML", label: "交互网页", tone: "violet" };
+  if (/^mdx?$/.test(ext)) return { kind: "file", ext, badge: "MD", label: "Markdown 文档", tone: "slate" };
+  if (ext === "epub") return { kind: "file", ext, badge: "EPUB", label: "电子书", tone: "amber" };
+  if (/^(?:zip|rar|7z|tar|gz|tgz|bz2|xz)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "压缩包", tone: "amber" };
+  if (ext === "hap") return { kind: "file", ext, badge: "HAP", label: "鸿蒙安装包", tone: "teal" };
+  if (ext === "apk") return { kind: "file", ext, badge: "APK", label: "Android 安装包", tone: "green" };
+  if (/^(?:ipa|exe|msi|dmg|deb|rpm)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "安装包", tone: "teal" };
+  if (/^(?:json|jsonl|ya?ml|toml|xml|ini|conf|cfg|properties)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "配置 / 数据", tone: "indigo" };
+  if (/^(?:txt|log)$/.test(ext)) return { kind: "file", ext, badge: extUpper, label: "文本文档", tone: "slate" };
+  if (/^(?:js|mjs|cjs|ts|tsx|jsx|py|sh|bash|zsh|ps1|bat|cmd|sql|go|rs|java|kt|kts|swift|vue|svelte|css|scss|less|c|cpp|cc|h|hpp|cs|rb|php|dart|ets|r|tex)$/.test(ext)) {
+    return { kind: "file", ext, badge: extUpper, label: "源码文件", tone: "indigo" };
+  }
+  if (/^(?:plecs|slx|mdl|kicad_pcb|kicad_sch|epro|dwg|dxf|step|stp|stl|obj|glb|gltf|psd|ai|sketch|fig|xd)$/.test(ext)) {
+    return { kind: "file", ext, badge: extUpper, label: "工程 / 设计", tone: "violet" };
+  }
+  return { kind: "file", ext, badge: extUpper, label: ext ? `${extUpper} 附件` : "附件文件", tone: "slate" };
+}
+
+function isLikelyLocalFileRef(rawTarget) {
+  const { cleanTarget } = splitLocalFileAnchor(rawTarget);
+  if (!cleanTarget) return false;
+  if (/^(?:https?:|mailto:|tel:|data:|javascript:|#)/i.test(cleanTarget)) return false;
+  if (/[\\/]$/.test(cleanTarget)) return false;
+  const localPath = normalizeLocalMediaPath(cleanTarget);
+  if (!localPath || BLOCKED_LOCAL_FILE_RE.test(localPath)) return false;
+  const base = shortenLocalPathLabel(localPath);
+  if (!base || base.startsWith(".")) return false;
+  return /\.[a-zA-Z0-9][a-zA-Z0-9_-]{0,11}$/.test(base);
+}
+
+function buildMediaUrls(rawTarget, threadId, opts = {}) {
+  const rawStr = String(rawTarget || "").trim();
+  if (!rawStr) return null;
+  if (/^data:image\//i.test(rawStr)) {
+    return { kind: "image", previewUrl: rawStr, downloadUrl: rawStr, name: opts.name || "image.png", badge: "IMG", label: "图片", tone: "rose" };
+  }
+  if (/^https?:\/\//i.test(rawStr)) {
+    const cleanUrl = rawStr.split(/[?#]/)[0];
     if (VIDEO_EXT_RE.test(cleanUrl)) {
-      return { kind: "video", previewUrl: cleanTarget, downloadUrl: cleanTarget, name: shortenLocalPathLabel(cleanUrl) || "video.mp4" };
+      return { kind: "video", previewUrl: rawStr, downloadUrl: rawStr, name: opts.name || shortenLocalPathLabel(cleanUrl) || "video.mp4" };
     }
     if (IMAGE_EXT_RE.test(cleanUrl)) {
-      return { kind: "image", previewUrl: cleanTarget, downloadUrl: cleanTarget, name: shortenLocalPathLabel(cleanUrl) || "image.png" };
+      return { kind: "image", previewUrl: rawStr, downloadUrl: rawStr, name: opts.name || shortenLocalPathLabel(cleanUrl) || "image.png" };
+    }
+    if (AUDIO_EXT_RE.test(cleanUrl)) {
+      const meta = getFileTypeMeta(cleanUrl);
+      return { kind: "audio", previewUrl: rawStr, downloadUrl: rawStr, name: opts.name || shortenLocalPathLabel(cleanUrl) || "audio.mp3", ...meta };
     }
     return null;
   }
+  if (!threadId) return null;
+  const { cleanTarget, lineAnchor } = splitLocalFileAnchor(rawStr);
+  if (!cleanTarget || /^(?:mailto:|tel:|data:|javascript:|#)/i.test(cleanTarget)) return null;
+  if (/[\\/]$/.test(cleanTarget)) return null;
+
   const localPath = normalizeLocalMediaPath(cleanTarget);
-  if (!localPath || !threadId) return null;
-  const isVideo = VIDEO_EXT_RE.test(localPath);
-  const isImage = IMAGE_EXT_RE.test(localPath);
-  if (!isVideo && !isImage) return null;
-  const name = shortenLocalPathLabel(localPath) || (isVideo ? "video.mp4" : "image.png");
+  if (!localPath || BLOCKED_LOCAL_FILE_RE.test(localPath)) return null;
+  const meta = getFileTypeMeta(localPath);
+  if (meta.kind === "file" && !meta.ext) return null;
+
+  const name = String(opts.name || "").trim() || shortenLocalPathLabel(localPath) || "download";
   const qThread = encodeURIComponent(threadId);
   const qPath = encodeURIComponent(localPath);
-  const isSvg = /\.svg$/i.test(localPath);
-  const previewUrl = isImage && !isSvg
+  const rawUrl = `/api/thread/file?threadId=${qThread}&path=${qPath}&mode=raw`;
+  const downloadUrl = `${rawUrl}&download=1`;
+  const isRasterThumb = meta.kind === "image" && /\.(?:png|jpe?g|webp|gif)$/i.test(localPath);
+  const previewUrl = isRasterThumb
     ? `/api/thread/image?threadId=${qThread}&path=${qPath}&w=1280`
-    : `/api/thread/file?threadId=${qThread}&path=${qPath}&mode=raw`;
-  const downloadUrl = `/api/thread/file?threadId=${qThread}&path=${qPath}&mode=raw&download=1`;
+    : rawUrl;
+  const normKeyPath = localPath.replace(/\\/g, "/").toLowerCase();
   return {
-    kind: isVideo ? "video" : "image",
+    kind: meta.kind,
+    ext: meta.ext,
+    badge: meta.badge,
+    label: meta.label,
+    tone: meta.tone,
+    filePath: localPath,
+    lineAnchor: lineAnchor || null,
     previewUrl,
     downloadUrl,
+    probeUrl: rawUrl,
     name,
-    key: `${isVideo ? "v" : "i"}:${localPath.toLowerCase()}`,
+    sizeLabel: String(opts.sizeLabel || "").trim(),
+    verifyRequired: Boolean(opts.verifyRequired),
+    key: `${meta.kind}:${normKeyPath}`,
   };
 }
 
@@ -1099,47 +1195,117 @@ function extractMediaFromText(rawText, threadId) {
   if (!text || !threadId) return [];
   const found = [];
   const seen = new Set();
-  const push = (target, label = "") => {
-    const built = buildMediaUrls(target, threadId);
+  const seenByName = new Set();
+  let fileCardCount = 0;
+  const MAX_FILE_CARDS = 12;
+
+  const push = (target, opts = {}) => {
+    const built = buildMediaUrls(target, threadId, opts);
     if (!built) return;
     const key = built.key || built.previewUrl;
     if (seen.has(key)) return;
+    if (opts.verifyRequired && seenByName.has(built.name.toLowerCase())) return;
+    if (built.kind === "file") {
+      if (fileCardCount >= MAX_FILE_CARDS) return;
+      fileCardCount += 1;
+    }
     seen.add(key);
-    const cleanLabel = String(label || "").trim();
-    if (cleanLabel && !/^[A-Za-z]:[\\/]|^file:\/\//i.test(cleanLabel) && cleanLabel.length <= 48) {
+    seenByName.add(built.name.toLowerCase());
+    const cleanLabel = String(opts.label || "").trim();
+    if (
+      cleanLabel
+      && !/^[A-Za-z]:[\\/]|^file:\/\//i.test(cleanLabel)
+      && !/^(?:打开|查看|定位|进入|下载).*(?:目录|文件夹|路径|本地|位置)$/.test(cleanLabel)
+      && cleanLabel.length <= 48
+    ) {
       built.caption = cleanLabel;
     }
     found.push(built);
   };
 
-  // 1. Markdown 图片或媒体链接 ![alt](target) / [label](target)
-  const mdLinkRe = /!?\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)/g;
-  let m;
-  while ((m = mdLinkRe.exec(text)) !== null) {
-    const label = m[1] || "";
-    const target = m[2] || m[3] || "";
-    if (MEDIA_EXT_RE.test(target.split(/[?#]/)[0]) || /^data:image\//i.test(target)) {
-      push(target, label);
+  // 0. 用户上传的附件记录：[附件文件] 需求.docx (1.2 MB) -> C:\...\需求.docx
+  const nonUploadLines = [];
+  for (const line of text.split(/\r?\n/)) {
+    const um = line.trim().match(UPLOAD_NOTE_LINE_RE);
+    if (um) {
+      push(um[3].trim(), { name: um[1].trim(), sizeLabel: um[2].trim() });
+    } else {
+      nonUploadLines.push(line);
     }
   }
-  // 2. 裸露 file:///... 媒体路径
+  let prose = nonUploadLines.join("\n");
+
+  // 1. Markdown 图片、媒体或本地文件链接 ![alt](target) / [label](target)
+  const mdLinkRe = /!?\[([^\]\n]*)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)/g;
+  prose = prose.replace(mdLinkRe, (_, label = "", angleTarget = "", plainTarget = "") => {
+    const target = angleTarget || plainTarget || "";
+    const cleanNoQuery = target.split(/[?#]/)[0];
+    const isMedia = MEDIA_EXT_RE.test(cleanNoQuery) || /^data:image\//i.test(target);
+    if (isMedia) {
+      push(target, { label });
+      return " ";
+    }
+    if (/^(?:打开|查看|定位|进入|浏览).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(label.trim())) {
+      return " ";
+    }
+    const { lineAnchor } = splitLocalFileAnchor(target);
+    if (!lineAnchor && isLikelyLocalFileRef(target)) {
+      push(target, { label });
+    }
+    return " ";
+  });
+
+  // 2. 裸露 file:///... 本地文件/媒体链接
   const fileUriRe = /\bfile:\/\/\/[^\s)）\]】"'>]+/gi;
-  while ((m = fileUriRe.exec(text)) !== null) {
-    if (MEDIA_EXT_RE.test(m[0].split(/[?#]/)[0])) push(m[0]);
-  }
-  // 3. 反引号或正文中的本地绝对图片/视频路径（排除 file:/// 末尾的 e:/ 误匹配）
-  const absMediaRe = /(?<![A-Za-z])(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)[^\n`"'<>|*?)）\]】]+?\.(?:png|jpe?g|webp|gif|svg|mp4|m4v|webm|mov)\b/gi;
-  while ((m = absMediaRe.exec(text)) !== null) {
-    push(m[0].trim());
+  prose = prose.replace(fileUriRe, (rawUri) => {
+    const isMedia = MEDIA_EXT_RE.test(rawUri.split(/[?#]/)[0]);
+    const { lineAnchor } = splitLocalFileAnchor(rawUri);
+    if (isMedia || (!lineAnchor && isLikelyLocalFileRef(rawUri))) {
+      push(rawUri);
+    }
+    return " ";
+  });
+
+  // 3. 反引号内的本地绝对路径（支持含空格文件名）、工作区相对路径或可交付文件名
+  const codeRefRe = /`([^`\n]{2,360})`/g;
+  prose = prose.replace(codeRefRe, (_, rawInner = "") => {
+    const inner = String(rawInner).trim();
+    if (!inner || /[;&|><$]/.test(inner)) return " ";
+    const { cleanTarget, lineAnchor } = splitLocalFileAnchor(inner);
+    if (lineAnchor || !isLikelyLocalFileRef(cleanTarget)) return " ";
+    const isAbs = /^(?:\\\\\?\\)?(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)/.test(cleanTarget);
+    if (isAbs) {
+      push(cleanTarget);
+      return " ";
+    }
+    if (!/\s/.test(cleanTarget) && (cleanTarget.includes("/") || cleanTarget.includes("\\"))) {
+      push(cleanTarget, { verifyRequired: true });
+      return " ";
+    }
+    if (!/\s/.test(cleanTarget) && DELIVERABLE_BARE_EXT_RE.test(cleanTarget)) {
+      push(cleanTarget, { verifyRequired: true });
+    }
+    return " ";
+  });
+
+  // 4. 正文中的裸露本地绝对路径（全格式文件与媒体，不含空格避免跨句误吞，排除 #L 行号锚点）
+  const absLocalRe = /(?<![A-Za-z])(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)[^\s`"'<>|*?)）\]】，。；！？、,;]+?\.[A-Za-z0-9][A-Za-z0-9_-]{0,11}(?![A-Za-z0-9_-]|#L\d|:\d)/gi;
+  let m;
+  while ((m = absLocalRe.exec(prose)) !== null) {
+    const cand = m[0].trim();
+    if (isLikelyLocalFileRef(cand)) {
+      push(cand);
+    }
   }
   return found;
 }
 
 function renderUserMediaGridHtml(mediaItems) {
   if (!Array.isArray(mediaItems) || !mediaItems.length) return "";
-  const isSingle = mediaItems.length === 1;
+  const imageOnly = mediaItems.every((it) => it.kind === "image");
+  const isSingle = imageOnly && mediaItems.length === 1;
   const tiles = mediaItems.map((item) => {
-    const title = item.caption || item.name || (item.kind === "video" ? "视频" : "图片");
+    const title = item.caption || item.name || (item.kind === "video" ? "视频" : item.kind === "image" ? "图片" : "附件");
     const safeName = escapeHtml(item.name || "download");
     const safeTitle = escapeHtml(title);
     const safePrev = escapeHtml(item.previewUrl || "");
@@ -1151,9 +1317,26 @@ function renderUserMediaGridHtml(mediaItems) {
         </div>
       `;
     }
+    if (item.kind === "image") {
+      return `
+        <button type="button" class="user-media-thumb-btn ${isSingle ? "is-single" : ""}" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}" title="${safeTitle}" aria-label="查看图片 ${safeTitle}">
+          <img class="user-media-thumb" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
+        </button>
+      `;
+    }
+    const meta = getFileTypeMeta(item.name || item.filePath || "");
+    const badge = escapeHtml(item.badge || meta.badge);
+    const tone = escapeHtml(item.tone || meta.tone);
+    const subText = [item.label || meta.label, item.sizeLabel].filter(Boolean).join(" · ");
+    const safePath = escapeHtml(item.filePath || "");
+    const safeProbe = escapeHtml(item.probeUrl || "");
     return `
-      <button type="button" class="user-media-thumb-btn ${isSingle ? "is-single" : ""}" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}" title="${safeTitle}" aria-label="查看图片 ${safeTitle}">
-        <img class="user-media-thumb" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
+      <button type="button" class="user-file-tile" ${safePath ? `data-file-preview-path="${safePath}"` : `data-dl-url="${safeDl}"`} data-file-preview-name="${safeName}" data-dl-name="${safeName}" ${safeProbe ? `data-probe-url="${safeProbe}"` : ""} data-file-label="${escapeHtml(item.label || meta.label)}" title="${safeTitle}">
+        <span class="file-badge is-sm tone-${tone}">${badge}</span>
+        <span class="user-file-tile-meta">
+          <span class="user-file-tile-name">${safeTitle}</span>
+          <span class="user-file-tile-sub">${escapeHtml(subText || "点击查看")}</span>
+        </span>
       </button>
     `;
   });
@@ -1162,38 +1345,106 @@ function renderUserMediaGridHtml(mediaItems) {
 
 function renderMediaCardsHtml(mediaItems) {
   if (!Array.isArray(mediaItems) || !mediaItems.length) return "";
-  const allImages = mediaItems.every((it) => it.kind !== "video");
-  const isGrid = allImages && mediaItems.length >= 2;
-  const cards = mediaItems.map((item) => {
-    const title = item.caption || item.name || (item.kind === "video" ? "视频" : "图片");
-    const safeName = escapeHtml(item.name || "download");
-    const safeTitle = escapeHtml(title);
-    const safePrev = escapeHtml(item.previewUrl);
-    const safeDl = escapeHtml(item.downloadUrl);
-    if (item.kind === "video") {
+  const visualItems = mediaItems.filter((it) => it.kind === "image" || it.kind === "video");
+  const audioItems = mediaItems.filter((it) => it.kind === "audio");
+  const fileItems = mediaItems.filter((it) => it.kind !== "image" && it.kind !== "video" && it.kind !== "audio");
+  const sections = [];
+
+  if (visualItems.length) {
+    const allImages = visualItems.every((it) => it.kind === "image");
+    const isGrid = allImages && visualItems.length >= 2;
+    const cards = visualItems.map((item) => {
+      const title = item.caption || item.name || (item.kind === "video" ? "视频" : "图片");
+      const safeName = escapeHtml(item.name || "download");
+      const safeTitle = escapeHtml(title);
+      const safePrev = escapeHtml(item.previewUrl);
+      const safeDl = escapeHtml(item.downloadUrl);
+      if (item.kind === "video") {
+        return `
+          <div class="media-card">
+            <video class="media-video" controls playsinline preload="metadata" src="${safePrev}"></video>
+            <div class="media-footer">
+              <span class="media-name">${safeTitle}</span>
+              <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载视频</button>
+            </div>
+          </div>
+        `;
+      }
       return `
-        <div class="media-card">
-          <video class="media-video" controls playsinline preload="metadata" src="${safePrev}"></video>
+        <div class="media-card ${isGrid ? "is-compact" : ""}">
+          <button type="button" class="media-img-btn" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}">
+            <img class="media-img" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
+          </button>
           <div class="media-footer">
             <span class="media-name">${safeTitle}</span>
-            <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载视频</button>
+            <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载</button>
           </div>
         </div>
       `;
-    }
-    return `
-      <div class="media-card ${isGrid ? "is-compact" : ""}">
-        <button type="button" class="media-img-btn" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}">
-          <img class="media-img" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
-        </button>
-        <div class="media-footer">
-          <span class="media-name">${safeTitle}</span>
-          <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载</button>
+    });
+    sections.push(`<div class="media-stack ${isGrid ? "is-grid" : ""}">${cards.join("")}</div>`);
+  }
+
+  if (audioItems.length) {
+    const cards = audioItems.map((item) => {
+      const title = item.caption || item.name || "音频";
+      const safeName = escapeHtml(item.name || "audio");
+      const safeTitle = escapeHtml(title);
+      const safePrev = escapeHtml(item.previewUrl || "");
+      const safeDl = escapeHtml(item.downloadUrl || item.previewUrl || "");
+      const safeProbe = escapeHtml(item.probeUrl || "");
+      const badge = escapeHtml(item.badge || "AUDIO");
+      const label = item.label || "音频";
+      const subText = [label, item.sizeLabel].filter(Boolean).join(" · ");
+      return `
+        <div class="media-card is-audio" ${safeProbe ? `data-probe-url="${safeProbe}"` : ""} data-file-label="${escapeHtml(label)}" data-verify-required="${item.verifyRequired ? "1" : "0"}">
+          <div class="media-audio-head">
+            <span class="file-badge is-sm tone-teal">${badge}</span>
+            <div class="media-audio-info">
+              <span class="media-audio-title">${safeTitle}</span>
+              <span class="media-audio-sub">${escapeHtml(subText)}</span>
+            </div>
+            <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载</button>
+          </div>
+          <audio class="media-audio" controls preload="metadata" src="${safePrev}"></audio>
         </div>
-      </div>
-    `;
-  });
-  return `<div class="media-stack ${isGrid ? "is-grid" : ""}">${cards.join("")}</div>`;
+      `;
+    });
+    sections.push(`<div class="media-stack">${cards.join("")}</div>`);
+  }
+
+  if (fileItems.length) {
+    const cards = fileItems.map((item) => {
+      const title = item.name || item.caption || "附件";
+      const safeName = escapeHtml(item.name || "download");
+      const safeTitle = escapeHtml(title);
+      const safePath = escapeHtml(item.filePath || "");
+      const safeDl = escapeHtml(item.downloadUrl || "");
+      const safeProbe = escapeHtml(item.probeUrl || "");
+      const badge = escapeHtml(item.badge || "FILE");
+      const tone = escapeHtml(item.tone || "slate");
+      const label = item.label || "附件文件";
+      const subText = [label, item.sizeLabel || ""].filter(Boolean).join(" · ");
+      return `
+        <div class="file-card" ${safeProbe ? `data-probe-url="${safeProbe}"` : ""} data-file-label="${escapeHtml(label)}" data-verify-required="${item.verifyRequired ? "1" : "0"}">
+          <button type="button" class="file-card-main" data-file-preview-path="${safePath}" data-file-preview-name="${safeName}" ${item.lineAnchor ? `data-file-preview-line="${item.lineAnchor}"` : ""} title="预览 ${safeTitle}">
+            <span class="file-badge tone-${tone}">${badge}</span>
+            <span class="file-card-info">
+              <span class="file-card-name">${safeTitle}</span>
+              <span class="file-card-meta">${escapeHtml(subText)}</span>
+            </span>
+          </button>
+          <div class="file-card-actions">
+            <button type="button" class="file-act-btn" data-file-preview-path="${safePath}" data-file-preview-name="${safeName}" ${item.lineAnchor ? `data-file-preview-line="${item.lineAnchor}"` : ""}>预览</button>
+            <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载</button>
+          </div>
+        </div>
+      `;
+    });
+    sections.push(`<div class="file-stack">${cards.join("")}</div>`);
+  }
+
+  return sections.join("");
 }
 
 function triggerMediaDownload(url, fileName) {
@@ -1217,6 +1468,65 @@ function triggerMediaDownload(url, fileName) {
   showToast(`开始下载：${cleanName}`);
 }
 
+function hydrateAttachmentCards(root) {
+  if (!root || typeof fetch !== "function") return;
+  const nodes = Array.from(root.querySelectorAll("[data-probe-url]"));
+  if (!nodes.length) return;
+
+  const applyProbeResult = (el, res) => {
+    el.dataset.probed = "1";
+    const metaEl = el.querySelector(".file-card-meta, .media-audio-sub, .user-file-tile-sub");
+    const baseLabel = el.dataset.fileLabel || "";
+    if (!res.ok) {
+      if (el.dataset.verifyRequired === "1") {
+        const stack = el.parentElement;
+        el.remove();
+        if (stack && (stack.classList.contains("file-stack") || stack.classList.contains("media-stack")) && !stack.children.length) {
+          stack.remove();
+        }
+        return;
+      }
+      el.classList.add("is-unavailable");
+      if (metaEl) metaEl.textContent = [baseLabel, "电脑端暂不可访问"].filter(Boolean).join(" · ");
+      return;
+    }
+    if (metaEl && Number.isFinite(res.size) && res.size >= 0) {
+      metaEl.textContent = [baseLabel, formatAttachBytes(res.size)].filter(Boolean).join(" · ");
+    }
+  };
+
+  for (const el of nodes) {
+    if (el.dataset.probed === "1") continue;
+    const probeUrl = el.dataset.probeUrl || "";
+    if (!probeUrl) continue;
+    const cached = state.fileProbeCache.get(probeUrl);
+    if (cached) {
+      applyProbeResult(el, cached);
+      continue;
+    }
+    if (state.fileProbeInFlight.has(probeUrl)) continue;
+    state.fileProbeInFlight.add(probeUrl);
+    fetch(probeUrl, { method: "HEAD", credentials: "same-origin" })
+      .then((resp) => {
+        const lenHeader = resp.headers.get("content-length");
+        const size = lenHeader !== null && lenHeader !== "" ? Number(lenHeader) : NaN;
+        const result = { ok: resp.ok, size };
+        if (state.fileProbeCache.size > 200) {
+          const oldest = state.fileProbeCache.keys().next().value;
+          state.fileProbeCache.delete(oldest);
+        }
+        state.fileProbeCache.set(probeUrl, result);
+        for (const matchEl of document.querySelectorAll(`[data-probe-url="${CSS.escape(probeUrl)}"]`)) {
+          applyProbeResult(matchEl, result);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        state.fileProbeInFlight.delete(probeUrl);
+      });
+  }
+}
+
 function openLightbox(src, downloadUrl, fileName) {
   const box = $("mediaLightbox");
   const img = $("lightboxImg");
@@ -1235,21 +1545,351 @@ function closeLightbox() {
   $("lightboxImg").src = "";
 }
 
-/* 判断一行文本是否属于仅电脑端可打开、手机端无法直接查看的冗余目录/本地路径链接 */
+function parseDelimitedTableRows(rawText, delimiter = ",", maxRows = 300) {
+  const text = String(rawText || "").replace(/\r\n?/g, "\n");
+  const rows = [];
+  let row = [];
+  let field = "";
+  let inQuotes = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === delimiter) {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+      if (rows.length >= maxRows + 1) break;
+    } else {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((c) => String(c || "").trim() !== ""));
+}
+
+function renderFileCodeLinesHtml(content, { startLine = null, endLine = null } = {}) {
+  const lines = String(content ?? "").replace(/\r\n?/g, "\n").split("\n");
+  const sLine = Number(startLine) || 0;
+  const eLine = Number(endLine) || sLine;
+  const rows = lines.map((line, idx) => {
+    const ln = idx + 1;
+    const hit = sLine > 0 && ln >= sLine && ln <= eLine;
+    return `<div class="file-code-line${hit ? " is-highlight" : ""}" data-line-no="${ln}"><span class="file-code-ln">${ln}</span><span class="file-code-txt">${escapeHtml(line || " ")}</span></div>`;
+  });
+  return `<div class="file-viewer-code-wrap">${rows.join("")}</div>`;
+}
+
+function renderCsvPreviewHtml(content, ext) {
+  const delimiter = ext === "tsv" ? "\t" : ",";
+  const rows = parseDelimitedTableRows(content, delimiter, 260);
+  if (!rows.length) return `<div class="file-viewer-state">表格内容为空</div>`;
+  const headers = rows[0];
+  const bodyRows = rows.slice(1);
+  const colCount = Math.max(headers.length, ...bodyRows.map((r) => r.length));
+  const paddedHeaders = Array.from({ length: colCount }, (_, i) => headers[i] || `列 ${i + 1}`);
+  const thead = `<thead><tr>${paddedHeaders.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>`;
+  const tbody = `<tbody>${bodyRows.map((r) => `<tr>${Array.from({ length: colCount }, (_, i) => `<td data-label="${escapeHtml(paddedHeaders[i])}">${escapeHtml(r[i] ?? "")}</td>`).join("")}</tr>`).join("")}</tbody>`;
+  return `
+    <div class="file-viewer-csv-wrap">
+      <div class="md-table-card">
+        <div class="md-table-bar">
+          <span class="md-table-meta">${colCount} 列 · ${bodyRows.length} 行</span>
+          <div class="md-table-actions">
+            <button type="button" class="md-table-btn" data-copy-table="1">${MD_COPY_ICON_SVG}<span>复制</span></button>
+          </div>
+        </div>
+        <div class="md-table-scroll"><table class="md-table">${thead}${tbody}</table></div>
+      </div>
+    </div>
+  `;
+}
+
+function renderFilePreviewBody() {
+  const pv = state.filePreview;
+  const bodyEl = $("filePreviewBody");
+  const toggleBtn = $("filePreviewToggleBtn");
+  const copyBtn = $("filePreviewCopyBtn");
+  const dlBtn = $("filePreviewDownloadBtn");
+  if (!pv || !bodyEl) return;
+
+  const meta = pv.meta;
+  if (!meta) return;
+
+  const fileMeta = getFileTypeMeta(meta.name || pv.path);
+  const isDir = meta.kind === "directory" || meta.isDirectory;
+  const isHtml = /^html?$/i.test(fileMeta.ext) && meta.kind !== "binary";
+  const isCsv = /^(?:csv|tsv)$/i.test(fileMeta.ext) && meta.kind !== "binary";
+  const isMd = meta.kind === "markdown";
+
+  if (dlBtn) dlBtn.hidden = isDir;
+  if (copyBtn) {
+    copyBtn.hidden = isDir || !meta.content;
+    copyBtn.textContent = "复制";
+  }
+  if (toggleBtn) {
+    if (isMd) {
+      toggleBtn.hidden = false;
+      toggleBtn.textContent = pv.mode === "raw" ? "排版" : "源码";
+    } else if (isHtml) {
+      toggleBtn.hidden = false;
+      toggleBtn.textContent = pv.mode === "raw" ? "网页" : "源码";
+    } else if (isCsv) {
+      toggleBtn.hidden = false;
+      toggleBtn.textContent = pv.mode === "raw" ? "表格" : "源码";
+    } else {
+      toggleBtn.hidden = true;
+    }
+  }
+
+  if (isDir) {
+    const entries = Array.isArray(meta.entries) ? meta.entries : [];
+    if (!entries.length) {
+      bodyEl.innerHTML = `<div class="file-viewer-state">该文件夹为空</div>`;
+      return;
+    }
+    const truncNote = meta.truncated
+      ? `<div class="file-viewer-banner"><span>目录内容较多，仅显示前 ${entries.length} 项（共 ${Number(meta.entryCount) || entries.length} 项）</span></div>`
+      : "";
+    bodyEl.innerHTML = `${truncNote}<div class="file-viewer-dir-list">${entries.map((entry) => {
+      const subDir = entry?.kind === "directory";
+      const subMeta = subDir ? { badge: "DIR", tone: "amber" } : getFileTypeMeta(entry?.name || "");
+      const sizeStr = subDir ? "文件夹" : formatAttachBytes(entry?.size || 0);
+      return `
+        <button type="button" class="file-viewer-dir-item" data-file-preview-path="${escapeHtml(entry?.path || "")}" data-file-preview-name="${escapeHtml(entry?.name || "")}">
+          <span class="file-badge is-sm tone-${escapeHtml(subMeta.tone)}">${escapeHtml(subMeta.badge)}</span>
+          <span class="file-viewer-dir-name">${escapeHtml(entry?.name || "")}${subDir ? "/" : ""}</span>
+          <span class="file-viewer-dir-meta">${escapeHtml(sizeStr)}</span>
+        </button>
+      `;
+    }).join("")}</div>`;
+    return;
+  }
+
+  if (meta.kind === "video") {
+    bodyEl.innerHTML = `
+      <div class="file-viewer-media-stage">
+        <video class="file-viewer-video" controls playsinline preload="metadata" src="${escapeHtml(pv.rawUrl)}"></video>
+      </div>
+    `;
+    return;
+  }
+
+  if (meta.kind === "audio") {
+    bodyEl.innerHTML = `
+      <div class="file-viewer-media-stage">
+        <div class="file-viewer-audio-card">
+          <span class="file-badge is-lg tone-teal">${escapeHtml(fileMeta.badge)}</span>
+          <div class="file-viewer-binary-name">${escapeHtml(meta.name || pv.name)}</div>
+          <div class="file-viewer-binary-meta">${escapeHtml(fileMeta.label)} · ${escapeHtml(formatAttachBytes(meta.size || 0))}</div>
+          <audio controls preload="metadata" src="${escapeHtml(pv.rawUrl)}"></audio>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (meta.kind === "pdf") {
+    bodyEl.innerHTML = `
+      <div class="file-viewer-iframe-wrap">
+        <div class="file-viewer-banner">
+          <span>若内置浏览器无法直接渲染 PDF，请点右上角「下载」用本机文档应用打开</span>
+          <a class="file-viewer-banner-link" href="${escapeHtml(pv.rawUrl)}" target="_blank" rel="noopener noreferrer">新窗口打开</a>
+        </div>
+        <iframe class="file-viewer-iframe" src="${escapeHtml(pv.rawUrl)}" title="${escapeHtml(meta.name || "PDF 预览")}"></iframe>
+      </div>
+    `;
+    return;
+  }
+
+  if (isHtml && pv.mode !== "raw") {
+    const htmlSource = pv.htmlFullContent || meta.content || "";
+    const truncBanner = meta.truncated && !pv.htmlFullContent
+      ? `<div class="file-viewer-banner"><span>HTML 体积较大（${escapeHtml(formatAttachBytes(meta.size || 0))}），当前仅载入头部</span><button type="button" class="file-act-btn" data-load-full-html="1">加载完整网页</button></div>`
+      : `<div class="file-viewer-banner"><span>沙箱安全预览（如需最佳体验可点右上角「下载」本地打开）</span></div>`;
+    bodyEl.innerHTML = `
+      <div class="file-viewer-iframe-wrap">
+        ${truncBanner}
+        <iframe class="file-viewer-iframe" sandbox="allow-scripts" title="${escapeHtml(meta.name || "网页预览")}"></iframe>
+      </div>
+    `;
+    const iframe = bodyEl.querySelector("iframe.file-viewer-iframe");
+    if (iframe) iframe.srcdoc = htmlSource;
+    return;
+  }
+
+  if (isMd && pv.mode !== "raw") {
+    const truncBanner = meta.truncated
+      ? `<div class="file-viewer-banner"><span>文件较大，仅展示前 ${escapeHtml(formatAttachBytes(256 * 1024))}（完整内容请点右上角「下载」）</span></div>`
+      : "";
+    bodyEl.innerHTML = `${truncBanner}<div class="file-viewer-md msg-agent">${renderMarkdown(meta.content || "", { isStreaming: false })}</div>`;
+    return;
+  }
+
+  if (isCsv && pv.mode !== "raw") {
+    const truncBanner = meta.truncated
+      ? `<div class="file-viewer-banner"><span>表格较大，仅预览前 ${escapeHtml(formatAttachBytes(256 * 1024))}（完整文件请点右上角「下载」）</span></div>`
+      : "";
+    bodyEl.innerHTML = `${truncBanner}${renderCsvPreviewHtml(meta.content || "", fileMeta.ext)}`;
+    return;
+  }
+
+  if (meta.kind === "binary") {
+    bodyEl.innerHTML = `
+      <div class="file-viewer-binary">
+        <span class="file-badge is-lg tone-${escapeHtml(fileMeta.tone)}">${escapeHtml(fileMeta.badge)}</span>
+        <div class="file-viewer-binary-name">${escapeHtml(meta.name || pv.name)}</div>
+        <div class="file-viewer-binary-meta">${escapeHtml(fileMeta.label)} · ${escapeHtml(formatAttachBytes(meta.size || 0))}</div>
+        ${meta.displayPath ? `<div class="file-viewer-binary-path">${escapeHtml(meta.displayPath)}</div>` : ""}
+        <div class="file-viewer-binary-hint">此类文件（如 PPT / Word / Excel / 压缩包 / 安装包）需保存到手机后使用 WPS、系统文档查看器或对应应用打开。</div>
+        <button type="button" class="primary-full-btn" data-dl-url="${escapeHtml(pv.downloadUrl)}" data-dl-name="${escapeHtml(meta.name || pv.name)}">下载到手机（${escapeHtml(formatAttachBytes(meta.size || 0))}）</button>
+      </div>
+    `;
+    return;
+  }
+
+  const truncBanner = meta.truncated
+    ? `<div class="file-viewer-banner"><span>文件较大，仅展示前 ${escapeHtml(formatAttachBytes(256 * 1024))}（完整文件请点右上角「下载」）</span></div>`
+    : "";
+  bodyEl.innerHTML = `${truncBanner}${renderFileCodeLinesHtml(meta.content || "", { startLine: meta.startLine, endLine: meta.endLine })}`;
+  const targetLine = Number(meta.startLine || pv.lineAnchor || 0);
+  if (targetLine > 0) {
+    const row = bodyEl.querySelector(`[data-line-no="${targetLine}"]`);
+    row?.scrollIntoView?.({ block: "center" });
+  }
+}
+
+async function openFilePreviewModal(rawPath, { name = "", lineAnchor = null, threadId = "" } = {}) {
+  const cleanThreadId = String(threadId || state.activeThreadId || state.activeThread?.id || "").trim();
+  const { cleanTarget, lineAnchor: parsedAnchor } = splitLocalFileAnchor(rawPath);
+  const localPath = normalizeLocalMediaPath(cleanTarget);
+  const finalLine = Number(lineAnchor || parsedAnchor || 0) || null;
+  if (!cleanThreadId || !localPath) return;
+
+  const metaGuess = getFileTypeMeta(localPath);
+  const qThread = encodeURIComponent(cleanThreadId);
+  const qPath = encodeURIComponent(localPath);
+  const rawUrl = `/api/thread/file?threadId=${qThread}&path=${qPath}&mode=raw`;
+  const downloadUrl = `${rawUrl}&download=1`;
+  const displayName = String(name || "").trim() || shortenLocalPathLabel(localPath) || "附件";
+
+  if (metaGuess.kind === "image") {
+    const isRaster = /\.(?:png|jpe?g|webp|gif)$/i.test(localPath);
+    const prevUrl = isRaster ? `/api/thread/image?threadId=${qThread}&path=${qPath}&w=1280` : rawUrl;
+    openLightbox(prevUrl, downloadUrl, displayName);
+    return;
+  }
+
+  const modal = $("filePreviewModal");
+  const titleEl = $("filePreviewTitle");
+  const subEl = $("filePreviewSub");
+  const bodyEl = $("filePreviewBody");
+  const toggleBtn = $("filePreviewToggleBtn");
+  const copyBtn = $("filePreviewCopyBtn");
+  const dlBtn = $("filePreviewDownloadBtn");
+  if (!modal || !bodyEl) return;
+
+  if (titleEl) titleEl.textContent = displayName;
+  if (subEl) subEl.textContent = metaGuess.label;
+  if (toggleBtn) toggleBtn.hidden = true;
+  if (copyBtn) copyBtn.hidden = true;
+  if (dlBtn) dlBtn.hidden = false;
+  bodyEl.innerHTML = `<div class="file-viewer-state">正在加载附件信息…</div>`;
+
+  const reqToken = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  state.filePreview = {
+    reqToken,
+    threadId: cleanThreadId,
+    path: localPath,
+    name: displayName,
+    lineAnchor: finalLine,
+    rawUrl,
+    downloadUrl,
+    meta: null,
+    mode: "preview",
+    htmlFullContent: "",
+  };
+  modal.hidden = false;
+
+  try {
+    const refWithLine = finalLine ? `${localPath}#L${finalLine}` : localPath;
+    const res = await apiGet(`/api/thread/file?threadId=${qThread}&path=${encodeURIComponent(refWithLine)}`);
+    if (!state.filePreview || state.filePreview.reqToken !== reqToken) return;
+    const meta = {
+      ...res,
+      startLine: Number(res?.startLine) || finalLine || null,
+      endLine: Number(res?.endLine) || finalLine || null,
+    };
+    state.filePreview.meta = meta;
+    state.filePreview.name = meta.name || displayName;
+    if (titleEl) titleEl.textContent = state.filePreview.name;
+    if (subEl) {
+      if (meta.kind === "directory" || meta.isDirectory) {
+        subEl.textContent = `文件夹 · 共 ${Number(meta.entryCount) || 0} 项`;
+      } else {
+        const parts = [
+          getFileTypeMeta(meta.name || localPath).label,
+          formatAttachBytes(meta.size || 0),
+          meta.lineCount ? `${meta.lineCount} 行` : "",
+        ].filter(Boolean);
+        subEl.textContent = parts.join(" · ");
+      }
+    }
+    renderFilePreviewBody();
+  } catch (err) {
+    if (!state.filePreview || state.filePreview.reqToken !== reqToken) return;
+    if (dlBtn) dlBtn.hidden = true;
+    bodyEl.innerHTML = `
+      <div class="file-viewer-state">
+        <div>无法读取该附件</div>
+        <div style="font-size:12.5px;opacity:0.8;max-width:300px">${escapeHtml(err?.message || "文件不存在或不在当前会话可访问范围内")}</div>
+      </div>
+    `;
+  }
+}
+
+function closeFilePreviewModal() {
+  const modal = $("filePreviewModal");
+  const bodyEl = $("filePreviewBody");
+  if (modal) modal.hidden = true;
+  if (bodyEl) bodyEl.innerHTML = "";
+  state.filePreview = null;
+}
+
+/* 判断一行文本是否属于仅电脑端可打开的目录链接或已被卡片替代的纯图片语法 */
 function isMobileUnpreviewableLine(line) {
   const t = String(line || "").trim();
   if (!t) return false;
-  // 整行是一个非图片/视频的本地链接，例如 [打开全套素材目录](<C:/...>) 或 - [打开文件夹](file:///...)
+  // 整行是纯桌面端目录/文件夹链接，例如 [打开全套素材目录](<C:/dir/>)
   const soleLink = t.match(/^(?:[-*•]\s+)?\[([^\]]+)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)$/);
   if (soleLink) {
     const label = String(soleLink[1] || "").trim();
     const target = String(soleLink[2] || soleLink[3] || "").trim();
     const isRemoteHttp = /^https?:\/\//i.test(target);
-    const isMedia = MEDIA_EXT_RE.test(target.split(/[?#]/)[0]) || /^data:image\//i.test(target);
-    if (!isRemoteHttp && !isMedia) {
+    if (!isRemoteHttp && /^(?:打开|查看|浏览|定位|进入).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(label)) {
       return true;
     }
-    if (!isRemoteHttp && /^(?:打开|查看|浏览).*(?:目录|文件夹|路径|本地|资源管理器)/.test(label)) {
+    if (!isRemoteHttp && !MEDIA_EXT_RE.test(target.split(/[?#]/)[0]) && !isLikelyLocalFileRef(target)) {
       return true;
     }
   }
@@ -1280,9 +1920,17 @@ const MD_ALERT_META = {
   caution: { label: "警告", cls: "is-caution" },
 };
 
-function renderMdFileChip(label) {
+function renderMdFileChip(label, rawTarget = "") {
   const text = String(label || "").trim();
   if (!text) return "";
+  const { cleanTarget, lineAnchor } = splitLocalFileAnchor(rawTarget);
+  const localPath = cleanTarget && !/^(?:https?:|mailto:|tel:|data:|javascript:|#)/i.test(cleanTarget)
+    ? normalizeLocalMediaPath(cleanTarget)
+    : "";
+  if (localPath && !BLOCKED_LOCAL_FILE_RE.test(localPath)) {
+    const fileName = shortenLocalPathLabel(localPath) || text;
+    return `<button type="button" class="md-file-chip is-clickable" data-file-preview-path="${escapeHtml(localPath)}" data-file-preview-name="${escapeHtml(fileName)}"${lineAnchor ? ` data-file-preview-line="${lineAnchor}"` : ""} title="预览或下载 ${escapeHtml(fileName)}">${MD_FILE_CHIP_SVG}<span>${escapeHtml(text)}</span></button>`;
+  }
   return `<span class="md-file-chip">${MD_FILE_CHIP_SVG}<span>${escapeHtml(text)}</span></span>`;
 }
 
@@ -1325,7 +1973,7 @@ function renderInlineMarkdown(text) {
     return stash(`<code>${escapeHtml(display)}</code>`);
   });
 
-  // 3. Markdown 链接：http(s) 保留为外链；本地文件/会话链接转为柔和的文件胶囊
+  // 3. Markdown 链接：http(s) 保留为外链；本地文件转为可点击预览/下载的文件胶囊
   raw = raw.replace(/\[([^\]]+)\]\(\s*(?:<([^>\n]+)>|([^)\s]+))\s*\)/g, (_, label, angleTarget, plainTarget) => {
     const target = String(angleTarget || plainTarget || "").trim();
     const cleanLabel = String(label || "").trim();
@@ -1334,19 +1982,22 @@ function renderInlineMarkdown(text) {
         .replace(/\u0000MDT(\d+)\u0000/g, (__, idx) => tokens[Number(idx)] || "");
       return stash(`<a class="md-link" href="${escapeHtml(target)}" target="_blank" rel="noopener noreferrer">${labelHtml}</a>`);
     }
-    if (/^(?:打开|查看|定位|进入).*(?:目录|文件夹|路径|本地|位置)$/.test(cleanLabel)) {
+    if (/^(?:javascript|vbscript):/i.test(target)) {
+      return cleanLabel ? escapeHtml(cleanLabel) : "";
+    }
+    if (/^(?:打开|查看|定位|进入|浏览).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(cleanLabel)) {
       return "";
     }
     const display = /^[A-Za-z]:[\\/]|^\/(?:Users|home|var|tmp)\//i.test(cleanLabel)
       ? shortenLocalPathLabel(cleanLabel)
       : cleanLabel;
-    return display ? stash(renderMdFileChip(display)) : "";
+    return display ? stash(renderMdFileChip(display, target)) : "";
   });
 
-  // 4. 剥离裸露的 file:///... 本地链接
+  // 4. 处理裸露的 file:///... 本地链接（图片/视频/音频下方已有卡片，其余文件转为可点击胶囊）
   raw = raw.replace(/\bfile:\/\/\/[^\s)）\]】"'>]+/gi, (m) => {
     if (MEDIA_EXT_RE.test(m.split(/[?#]/)[0])) return "";
-    return stash(renderMdFileChip(shortenLocalPathLabel(m)));
+    return stash(renderMdFileChip(shortenLocalPathLabel(m), m));
   });
 
   // 5. 自动识别裸露的 https:// / http:// 链接（智能剥离尾部标点）
@@ -1932,9 +2583,29 @@ function extractUserMessageParts(item, threadId) {
       }
     }
   }
-  const joined = texts.join("\n").trim();
-  const inlineMedia = extractMediaFromText(joined, threadId);
+  const rawJoined = texts.join("\n").trim();
   const seen = new Set(media.map((m) => m.key || m.previewUrl));
+  const cleanUserLines = [];
+  for (const line of rawJoined.split(/\r?\n/)) {
+    const um = line.trim().match(UPLOAD_NOTE_LINE_RE);
+    if (um) {
+      const built = buildMediaUrls(um[3].trim(), threadId, {
+        name: um[1].trim(),
+        sizeLabel: um[2].trim(),
+      });
+      if (built) {
+        const k = built.key || built.previewUrl;
+        if (!seen.has(k)) {
+          seen.add(k);
+          media.push(built);
+        }
+        continue;
+      }
+    }
+    cleanUserLines.push(line);
+  }
+  const joined = cleanUserLines.join("\n").trim();
+  const inlineMedia = extractMediaFromText(joined, threadId);
   for (const m of inlineMedia) {
     const k = m.key || m.previewUrl;
     if (!seen.has(k)) {
@@ -3129,6 +3800,7 @@ function renderChatStream({ forceDom = false } = {}) {
   if (forceDom || state.lastRenderedStreamKey !== nextKey) {
     stream.innerHTML = nextHtml;
     state.lastRenderedStreamKey = nextKey;
+    hydrateAttachmentCards(stream);
   }
   stopMobiusLoaderLoop();
   renderLiveTurn();
@@ -3227,6 +3899,7 @@ function renderLiveTurn() {
   if (nextTextHtml !== state.lastLiveBodyHtml) {
     textSlot.innerHTML = nextTextHtml;
     state.lastLiveBodyHtml = nextTextHtml;
+    if (!running) hydrateAttachmentCards(textSlot);
   }
 
   if (running && !mergeCubeIntoThinking) {
@@ -3413,13 +4086,6 @@ function updateComposerButtons() {
 }
 
 /* 附件（图片 / 视频 / 音频 / 文档）选择、压缩与上传 */
-function formatAttachBytes(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(n < 10 * 1024 ? 1 : 0)} KB`;
-  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-}
-
 function readFileAsDataUrl(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -3490,10 +4156,10 @@ function renderAttachStrip(target) {
         </div>
       `;
     }
-    const icon = item.isVideo ? "🎬" : item.isAudio ? "🎵" : "📎";
+    const fMeta = getFileTypeMeta(item.name || "");
     return `
       <div class="attach-chip" data-attach-id="${escapeHtml(item.id)}">
-        <span class="attach-icon-box" aria-hidden="true">${icon}</span>
+        <span class="file-badge is-sm tone-${escapeHtml(fMeta.tone)}" aria-hidden="true">${escapeHtml(fMeta.badge)}</span>
         <div class="attach-meta">
           <span class="attach-name">${escapeHtml(item.name)}</span>
           <span class="attach-size">${escapeHtml(formatAttachBytes(item.size))}</span>
@@ -3571,7 +4237,7 @@ function clearAttachments(target) {
 }
 
 async function uploadAndPrepareAttachments(threadId, items) {
-  if (!items.length) return { images: [], extraText: "" };
+  if (!items.length) return { images: [], extraText: "", savedFiles: [] };
   showToast(items.length === 1 ? `正在上传 ${items[0].name}…` : `正在上传 ${items.length} 个附件…`, 2200);
   const images = [];
   const uploadPayload = [];
@@ -3597,16 +4263,24 @@ async function uploadAndPrepareAttachments(threadId, items) {
   });
   const savedFiles = Array.isArray(uploaded?.files) ? uploaded.files : [];
   const fileNotes = [];
+  const nonImageSaved = [];
   savedFiles.forEach((saved, idx) => {
     const src = items[idx];
     if (!src?.isImage && saved?.path) {
       const kind = src?.isVideo ? "视频" : src?.isAudio ? "音频" : "文件";
-      fileNotes.push(`[附件${kind}] ${saved.name} (${formatAttachBytes(saved.size)}) -> ${saved.path}`);
+      const sizeStr = formatAttachBytes(saved.size ?? src?.size ?? 0);
+      fileNotes.push(`[附件${kind}] ${saved.name} (${sizeStr}) -> ${saved.path}`);
+      nonImageSaved.push({
+        name: saved.name || src?.name || "附件",
+        path: saved.path,
+        sizeLabel: sizeStr,
+      });
     }
   });
   return {
     images,
     extraText: fileNotes.length ? `\n\n${fileNotes.join("\n")}` : "",
+    savedFiles: nonImageSaved,
   };
 }
 
@@ -4060,20 +4734,21 @@ async function handleSendPrompt() {
   };
 
   try {
-    const { images, extraText } = await uploadAndPrepareAttachments(thread.id, attachSnapshot);
+    const { images, extraText, savedFiles } = await uploadAndPrepareAttachments(thread.id, attachSnapshot);
     const baseText = rawText || (images.length && !extraText ? "请查看我上传的图片。" : "请查看我上传的附件。");
     const text = `${baseText}${extraText}`.trim();
-    const optimisticMedia = images.map((img) => ({
-      kind: "image",
-      previewUrl: img.dataUrl,
-      downloadUrl: img.dataUrl,
-      name: img.name || "image.jpg",
-    }));
-    const nonImgLabels = attachSnapshot
-      .filter((a) => !a.isImage)
-      .map((a) => `[${a.isVideo ? "视频" : a.isAudio ? "音频" : "附件"}: ${a.name}]`)
-      .join(" ");
-    const displayText = [rawText, nonImgLabels].filter(Boolean).join("\n");
+    const optimisticMedia = [
+      ...images.map((img) => ({
+        kind: "image",
+        previewUrl: img.dataUrl,
+        downloadUrl: img.dataUrl,
+        name: img.name || "image.jpg",
+      })),
+      ...savedFiles
+        .map((sf) => buildMediaUrls(sf.path, thread.id, { name: sf.name, sizeLabel: sf.sizeLabel }))
+        .filter(Boolean),
+    ];
+    const displayText = rawText;
 
     if (running) {
       // 运行中优先实时引导（steer: true），立即乐观上屏；若该智能体不支持实时引导则自动降级排队
@@ -4354,7 +5029,7 @@ async function submitNewTask() {
   btn.disabled = true;
   btn.textContent = attachSnapshot.length ? "上传并启动中…" : "启动中…";
   try {
-    const { images, extraText } = await uploadAndPrepareAttachments("", attachSnapshot);
+    const { images, extraText, savedFiles } = await uploadAndPrepareAttachments("", attachSnapshot);
     const basePrompt = rawPrompt || (images.length && !extraText ? "请查看我上传的图片。" : "请查看我上传的附件。");
     const prompt = `${basePrompt}${extraText}`.trim();
     const res = await apiPost("/api/thread/new", {
@@ -4374,7 +5049,21 @@ async function submitNewTask() {
     closeNewSheet();
     void refreshThreads();
     if (newId) {
-      addPendingUserMessage(newId, prompt, []);
+      const optimisticMedia = [
+        ...images.map((img) => ({
+          kind: "image",
+          previewUrl: img.dataUrl,
+          downloadUrl: img.dataUrl,
+          name: img.name || "image.jpg",
+        })),
+        ...savedFiles
+          .map((sf) => buildMediaUrls(sf.path, newId, { name: sf.name, sizeLabel: sf.sizeLabel }))
+          .filter(Boolean),
+      ];
+      addPendingUserMessage(newId, basePrompt, [], {
+        displayText: rawPrompt || (optimisticMedia.length ? "" : basePrompt),
+        media: optimisticMedia,
+      });
       state.livePhaseByThread.set(newId, `${providerName(provider)} 正在处理…`);
       await openThread(newId, {
         seedThread: newThread || {
@@ -4956,6 +5645,17 @@ function bindEvents() {
       triggerMediaDownload(dlBtn.dataset.dlUrl, dlBtn.dataset.dlName);
       return;
     }
+    const previewTrigger = e.target.closest("[data-file-preview-path]");
+    if (previewTrigger) {
+      const fPath = previewTrigger.dataset.filePreviewPath || "";
+      if (fPath) {
+        void openFilePreviewModal(fPath, {
+          name: previewTrigger.dataset.filePreviewName || "",
+          lineAnchor: Number(previewTrigger.dataset.filePreviewLine) || null,
+        });
+      }
+      return;
+    }
     const lbBtn = e.target.closest("[data-lightbox-src]");
     if (lbBtn) {
       openLightbox(lbBtn.dataset.lightboxSrc, lbBtn.dataset.lightboxDl, lbBtn.dataset.lightboxName);
@@ -4963,6 +5663,53 @@ function bindEvents() {
   };
   $("chatStream")?.addEventListener("click", handleMediaOrCodeClick);
   $("liveTurnBox")?.addEventListener("click", handleMediaOrCodeClick);
+  $("filePreviewBody")?.addEventListener("click", (e) => {
+    const loadFullHtmlBtn = e.target.closest("[data-load-full-html]");
+    if (loadFullHtmlBtn && state.filePreview?.rawUrl) {
+      loadFullHtmlBtn.disabled = true;
+      loadFullHtmlBtn.textContent = "加载中…";
+      fetch(state.filePreview.rawUrl, { credentials: "same-origin" })
+        .then((r) => (r.ok ? r.text() : Promise.reject(new Error(`HTTP ${r.status}`))))
+        .then((htmlText) => {
+          if (!state.filePreview) return;
+          state.filePreview.htmlFullContent = htmlText;
+          renderFilePreviewBody();
+        })
+        .catch(() => {
+          loadFullHtmlBtn.disabled = false;
+          loadFullHtmlBtn.textContent = "重试加载";
+          showToast("加载完整网页失败，可直接点击右上角下载");
+        });
+      return;
+    }
+    handleMediaOrCodeClick(e);
+  });
+
+  // 全格式附件预览器顶栏事件
+  $("filePreviewCloseBtn")?.addEventListener("click", closeFilePreviewModal);
+  $("filePreviewDownloadBtn")?.addEventListener("click", () => {
+    if (state.filePreview?.downloadUrl) {
+      triggerMediaDownload(state.filePreview.downloadUrl, state.filePreview.name);
+    }
+  });
+  $("filePreviewToggleBtn")?.addEventListener("click", () => {
+    if (!state.filePreview) return;
+    state.filePreview.mode = state.filePreview.mode === "raw" ? "preview" : "raw";
+    renderFilePreviewBody();
+  });
+  $("filePreviewCopyBtn")?.addEventListener("click", () => {
+    const content = state.filePreview?.htmlFullContent || state.filePreview?.meta?.content || "";
+    if (!content) return;
+    navigator.clipboard?.writeText(content)
+      .then(() => showToast("文件内容已复制"))
+      .catch(() => showToast("复制失败"));
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if ($("mediaLightbox") && !$("mediaLightbox").hidden) closeLightbox();
+      else if ($("filePreviewModal") && !$("filePreviewModal").hidden) closeFilePreviewModal();
+    }
+  });
 
   // 若某个图片或视频在电脑端已不存在/无法预览，自动隐藏破损卡片，绝不推送坏图占位
   const handleMediaLoadError = (e) => {

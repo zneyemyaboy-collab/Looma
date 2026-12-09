@@ -7,14 +7,16 @@ import { resolve } from "node:path";
 function loadMobileMarkdownHelpers() {
   const mobileJsPath = resolve(process.cwd(), "public", "mobile.js");
   const src = fs.readFileSync(mobileJsPath, "utf8");
+  const constEnd = src.indexOf("const PERMISSION_OPTIONS");
   const start = src.indexOf("function escapeHtml(");
-  const end = src.indexOf("function extractUserMessageParts(");
-  assert.ok(start >= 0 && end > start, "should locate markdown helpers in mobile.js");
+  const end = src.indexOf("function summarizeCommand(");
+  assert.ok(constEnd > 0 && start >= 0 && end > start, "should locate markdown & attachment helpers in mobile.js");
 
   const snippet = [
-    "const MEDIA_EXT_RE = /\\.(?:png|jpe?g|webp|gif|svg|mp4|m4v|webm|mov)$/i;",
+    src.slice(0, constEnd),
+    "const state = { fileProbeCache: new Map(), fileProbeInFlight: new Set(), filePreview: null };",
     src.slice(start, end),
-    "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, splitMdTableCells, parseMdTableAlignments };",
+    "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
   ].join("\n");
 
   const sandbox = { globalThis: {} };
@@ -62,7 +64,9 @@ test("mobile renderMarkdown parses GFM tables, hrs, alerts, nested lists, file c
   assert.ok(html.includes('<hr class="md-hr" />'), "horizontal rule rendered");
   assert.ok(!html.includes("<p>---</p>"), "no raw hr text");
   assert.ok(!html.includes("| :--- |"), "no raw table separator");
-  assert.ok(html.includes('<span class="md-file-chip">'), "local file link rendered as file chip");
+  assert.ok(html.includes('class="md-file-chip is-clickable"'), "local file link rendered as clickable file chip");
+  assert.ok(html.includes('data-file-preview-path="C:/repo/quick-tunnel.mjs"'), "file chip carries preview path");
+  assert.ok(html.includes('data-file-preview-line="10"'), "file chip carries line anchor");
   assert.ok(html.includes('href="https://example.com/docs"'), "bare https link auto-linked");
   assert.ok(html.includes('<div class="md-table-card">'), "2-col table stays compact table view");
   assert.ok(html.includes('<div class="md-table-card is-wide is-card-view">'), "4-col comparison table defaults to card view");
@@ -97,4 +101,57 @@ test("mobile renderMarkdown handles streaming fences, internal citation tags, id
   assert.ok(ident.includes("my_var_name"), "snake_case preserved");
   assert.ok(ident.includes("<em>强调</em>"), "italic works");
   assert.ok(ident.includes("<del>删除线</del>"), "strikethrough works");
+});
+
+test("mobile extracts and renders all-format attachments (PPTX, PDF, DOCX, ZIP, MP3, HTML, user uploads) cleanly", () => {
+  const {
+    extractMediaFromText,
+    renderMediaCardsHtml,
+    renderUserMediaGridHtml,
+    extractUserMessageParts,
+    parseDelimitedTableRows,
+  } = loadMobileMarkdownHelpers();
+
+  const tid = "antigravity:desktop:test-thread";
+  const agentReply = [
+    "终版交付文件如下：",
+    "- [小学英语教学设计_v5.pptx](file:///C:/Users/demo/Desktop/%E5%B0%8F%E5%AD%A6%E8%8B%B1%E8%AF%AD%E6%95%99%E5%AD%A6%E8%AE%BE%E8%AE%A1_v5.pptx)",
+    "- [质检报告.pdf](file:///C:/Users/demo/Desktop/质检报告.pdf)",
+    "- [语音旁白.mp3](file:///C:/Users/demo/Desktop/语音旁白.mp3)",
+    "- 压缩包路径：`C:\\Users\\demo\\Desktop\\素材 交付包.zip`",
+    "- 可双击 `V8发动机试验台.html` 交互查看，也改了 [mobile.js](file:///C:/repo/mobile.js#L10-L20) 与目录 C:\\Users\\demo\\Desktop\\目录 里的说明，以及 example.com。",
+  ].join("\n");
+
+  const items = extractMediaFromText(agentReply, tid);
+  const names = items.map((it) => it.name);
+
+  assert.ok(names.includes("小学英语教学设计_v5.pptx"), "extracts pptx link");
+  assert.ok(names.includes("质检报告.pdf"), "extracts pdf link");
+  assert.ok(names.includes("语音旁白.mp3"), "extracts mp3 audio");
+  assert.ok(names.includes("素材 交付包.zip"), "extracts backticked path with spaces");
+  assert.ok(names.includes("V8发动机试验台.html"), "extracts backticked deliverable html");
+  assert.ok(!names.includes("mobile.js"), "skips #L line-anchored code link from bottom cards");
+  assert.ok(!names.some((n) => n.includes("example.com")), "does not over-match bare dir across prose into domain");
+
+  const html = renderMediaCardsHtml(items);
+  assert.ok(html.includes('<audio class="media-audio"'), "renders inline audio player");
+  assert.ok(html.includes('class="file-card"'), "renders all-format attachment cards");
+  assert.ok(html.includes("PPTX") && html.includes("PDF") && html.includes("ZIP") && html.includes("HTML"), "renders format badges");
+  assert.ok(html.includes("data-file-preview-path=") && html.includes("data-dl-url="), "provides both preview and download actions");
+
+  const userItem = {
+    type: "userMessage",
+    text: "帮我审阅这个方案\n\n[附件文件] 方案终版.docx (2.4 MB) -> C:\\Users\\demo\\uploads\\方案终版.docx",
+  };
+  const parsedUser = extractUserMessageParts(userItem, tid);
+  assert.equal(parsedUser.text, "帮我审阅这个方案", "strips raw upload path line from user bubble text");
+  assert.equal(parsedUser.media.length, 1, "extracts uploaded file as user media tile");
+  assert.equal(parsedUser.media[0].name, "方案终版.docx");
+  assert.equal(parsedUser.media[0].sizeLabel, "2.4 MB");
+  const userGridHtml = renderUserMediaGridHtml(parsedUser.media);
+  assert.ok(userGridHtml.includes('class="user-file-tile"') && userGridHtml.includes("DOCX"), "renders user attachment tile");
+
+  const csvRows = parseDelimitedTableRows('名称,价格,说明\n"A,1",12,"带""引号"""\nB,25,普通');
+  assert.equal(csvRows.length, 3);
+  assert.deepEqual(Array.from(csvRows[1]), ["A,1", "12", '带"引号"']);
 });

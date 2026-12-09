@@ -931,9 +931,16 @@ struct Index {
 
   private setupDownloadDelegate(): void {
     this.downloadDelegate.onBeforeDownload((item: webview.WebDownloadItem) => {
-      const rawSuggested = item.getSuggestedFileName();
+      const rawSuggested = (item.getSuggestedFileName() || '').trim();
+      const pending = this.pendingDownloadName.trim();
+      const suggestedLooksGeneric = rawSuggested.length === 0
+        || rawSuggested.toLowerCase() === 'file'
+        || rawSuggested.toLowerCase() === 'download'
+        || (!rawSuggested.includes('.') && pending.includes('.'));
       const chosenName = this.sanitizeFileName(
-        rawSuggested && rawSuggested.trim().length > 0 ? rawSuggested : this.pendingDownloadName
+        (pending.length > 0 && (suggestedLooksGeneric || pending.includes('.')))
+          ? pending
+          : (rawSuggested.length > 0 ? rawSuggested : pending)
       );
       this.pendingDownloadName = '';
       const context = this.getAbilityContext();

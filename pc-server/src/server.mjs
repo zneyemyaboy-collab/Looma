@@ -2901,6 +2901,10 @@ export async function createAgentControlServer({
         const isActiveDocMime = /^(?:text\/html|application\/xhtml\+xml|image\/svg\+xml|application\/xml|text\/xml|application\/javascript)/i.test(mime);
         const totalSize = resolved.size;
         const etag = `W/"${totalSize}-${Math.trunc(resolved.mtimeMs)}"`;
+        const asciiFallbackName = String(resolved.name || "download")
+          .replace(/[^\x20-\x7e]+/g, "_")
+          .replace(/["\\/;]+/g, "_")
+          .replace(/^_+|_+$/g, "") || "download";
         const securityHeaders = {
           "Content-Type": mime,
           "Cache-Control": "private, max-age=120",
@@ -2910,7 +2914,7 @@ export async function createAgentControlServer({
           "Content-Security-Policy": isActiveDocMime
             ? "sandbox; default-src 'none'"
             : "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'",
-          ...(download ? { "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(resolved.name)}` } : {}),
+          ...(download ? { "Content-Disposition": `attachment; filename="${asciiFallbackName}"; filename*=UTF-8''${encodeURIComponent(resolved.name)}` } : {}),
         };
 
         const rangeHeader = String(request.headers?.range || "").trim();
