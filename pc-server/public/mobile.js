@@ -6,7 +6,7 @@ const AUDIO_EXT_RE = /\.(?:mp3|wav|m4a|ogg|flac|aac|opus)$/i;
 const MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif|mp4|m4v|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|aac|opus)$/i;
 const DELIVERABLE_BARE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif|mp4|m4v|webm|mov|mkv|avi|mp3|wav|m4a|ogg|flac|aac|opus|pdf|pptx?|docx?|xlsx?|wps|et|dps|key|pages|numbers|odt|ods|odp|epub|csv|tsv|html?|zip|rar|7z|tar|gz|tgz|bz2|xz|apk|hap|ipa|exe|msi|dmg|deb|rpm|plecs|stl|step|stp|dxf|dwg|psd|ai|sketch|fig|kicad_pcb|kicad_sch|epro|slx)$/i;
 const BLOCKED_LOCAL_FILE_RE = /(?:^|[\\/])(?:\.env(?:\.[^\\/]*)?|auth\.json|dshgo-auth\.json|tunnel-auth\.json|relay-auth\.json|relay-app-shares\.json|id_rsa(?:\..*)?|id_ed25519(?:\..*)?|.*\.(?:pem|key))$/i;
-const UPLOAD_NOTE_LINE_RE = /^\[附件(?:文件|视频|音频|图片)?\]\s+(.+?)\s*\(([^)\n]+)\)\s*->\s*(.+)$/;
+const UPLOAD_NOTE_LINE_RE = /^\[(?:附件(?:文件|视频|音频|图片)?|电脑微信采集(?:文件|截屏|图片)?)\]\s+(.+?)\s*\(([^)\n]+)\)\s*->\s*(.+)$/;
 
 const PERMISSION_OPTIONS = [
   { id: "safe", short: "只读安全", label: "只读安全 (Safe)", desc: "只允许读取，修改文件或执行命令前会弹窗确认" },
@@ -6638,7 +6638,10 @@ function buildWeChatComposedPrompt() {
     sections.push(body);
   }
   if (state.wxCapturedFiles.length) {
-    const lines = state.wxCapturedFiles.map((f) => `[电脑微信采集文件] ${f.name} (${f.sizeLabel || formatAttachBytes(f.size || 0)}) -> ${f.path}`);
+    const lines = state.wxCapturedFiles.map((f) => {
+      const tag = (f.kind === "screenshot" || f.isImage) ? "电脑微信采集图片" : "电脑微信采集文件";
+      return `[${tag}] ${f.name} (${f.sizeLabel || formatAttachBytes(f.size || 0)}) -> ${f.path}`;
+    });
     sections.push(lines.join("\n"));
   }
   return sections.join("\n\n").trim();

@@ -15,11 +15,6 @@ $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-Add-Type -AssemblyName UIAutomationClient
-Add-Type -AssemblyName UIAutomationTypes
-
 Add-Type @"
 using System;
 using System.Text;
@@ -32,10 +27,26 @@ public static class WxNative {
     public uint dwTime;
   }
 
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT {
+    public int Left;
+    public int Top;
+    public int Right;
+    public int Bottom;
+  }
+
   public const int SW_RESTORE = 9;
   public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
   public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+  public const uint PW_RENDERFULLCONTENT = 0x00000002;
+  public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
 
+  [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+  [DllImport("shcore.dll")] public static extern int SetProcessDpiAwareness(int value);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+  [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr hWnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
+  [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
@@ -50,11 +61,22 @@ public static class WxNative {
   [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
   [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
   [DllImport("user32.dll", SetLastError = true)] public static extern bool CloseDesktop(IntPtr hDesktop);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
 
   public static void TryInitDpi() {
+    try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+    try { if (SetProcessDpiAwarenessContext(new IntPtr(-3))) return; } catch {}
+    try { if (SetProcessDpiAwareness(2) == 0) return; } catch {}
     try { SetProcessDPIAware(); } catch {}
+  }
+
+  public static RECT GetPhysicalWindowRect(IntPtr hWnd) {
+    RECT r;
+    if (DwmGetWindowAttribute(hWnd, DWMWA_EXTENDED_FRAME_BOUNDS, out r, Marshal.SizeOf(typeof(RECT))) == 0 && (r.Right - r.Left) > 80 && (r.Bottom - r.Top) > 80) {
+      return r;
+    }
+    GetWindowRect(hWnd, out r);
+    return r;
   }
 
   public static bool IsDesktopLocked() {
@@ -119,6 +141,11 @@ public static class WxNative {
 "@
 
 [WxNative]::TryInitDpi()
+
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 
 $RecentCount = [Math]::Max(1, [Math]::Min(20, $RecentCount))
 $RecentFileMinutes = [Math]::Max(1, [Math]::Min(180, $RecentFileMinutes))
@@ -551,6 +578,117 @@ function Select-FileTransferChat {
   }
 }
 
+function Test-BitmapMostlyUniform {
+  param([System.Drawing.Bitmap]$Bmp)
+  if ($null -eq $Bmp -or $Bmp.Width -lt 40 -or $Bmp.Height -lt 40) { return $true }
+  $first = $Bmp.GetPixel([int]($Bmp.Width * 0.2), [int]($Bmp.Height * 0.2))
+  $diff = 0
+  $total = 0
+  for ($gx = 1; $gx -le 7; $gx++) {
+    for ($gy = 1; $gy -le 7; $gy++) {
+      $px = [int]($Bmp.Width * $gx / 8.0)
+      $py = [int]($Bmp.Height * $gy / 8.0)
+      $c = $Bmp.GetPixel($px, $py)
+      $total++
+      if ([Math]::Abs([int]$c.R - [int]$first.R) + [Math]::Abs([int]$c.G - [int]$first.G) + [Math]::Abs([int]$c.B - [int]$first.B) -gt 18) {
+        $diff++
+      }
+    }
+  }
+  return ($diff -lt 3)
+}
+
+function Save-WindowScreenshot {
+  param(
+    [IntPtr]$Hwnd,
+    [string]$FileName,
+    [double]$CropTopRatio = 0.0
+  )
+  if ($MaxScreenshots -le 0 -or $Hwnd -eq [IntPtr]::Zero) { return '' }
+  if (-not (Ensure-InboxDir)) { return '' }
+  $wr = [WxNative]::GetPhysicalWindowRect($Hwnd)
+  $fullW = $wr.Right - $wr.Left
+  $fullH = $wr.Bottom - $wr.Top
+  if ($fullW -lt 120 -or $fullH -lt 100) { return '' }
+
+  $rawRect = New-Object WxNative+RECT
+  [void][WxNative]::GetWindowRect($Hwnd, [ref]$rawRect)
+  $pwW = [Math]::Max($fullW, $rawRect.Right - $rawRect.Left)
+  $pwH = [Math]::Max($fullH, $rawRect.Bottom - $rawRect.Top)
+  $outPath = Join-Path $InboxDir $FileName
+
+  $captured = $null
+  # 1. 优先用 PrintWindow(PW_RENDERFULLCONTENT) 直接离屏截取目标窗口本身，彻底免疫高 DPI 坐标偏移与遮挡
+  try {
+    $pwBmp = New-Object System.Drawing.Bitmap($pwW, $pwH, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $g = [System.Drawing.Graphics]::FromImage($pwBmp)
+    $okPw = $false
+    try {
+      $g.Clear([System.Drawing.Color]::White)
+      $hdc = $g.GetHdc()
+      try {
+        $okPw = [WxNative]::PrintWindow($Hwnd, $hdc, [WxNative]::PW_RENDERFULLCONTENT)
+        if (-not $okPw) { $okPw = [WxNative]::PrintWindow($Hwnd, $hdc, 0) }
+      } finally {
+        $g.ReleaseHdc($hdc)
+      }
+    } finally {
+      $g.Dispose()
+    }
+    if ($okPw -and -not (Test-BitmapMostlyUniform -Bmp $pwBmp)) {
+      $offX = [Math]::Max(0, $wr.Left - $rawRect.Left)
+      $offY = [Math]::Max(0, $wr.Top - $rawRect.Top)
+      $cw = [Math]::Min($fullW, $pwBmp.Width - $offX)
+      $ch = [Math]::Min($fullH, $pwBmp.Height - $offY)
+      if ($cw -ge 120 -and $ch -ge 100 -and ($offX -gt 0 -or $offY -gt 0 -or $cw -lt $pwBmp.Width -or $ch -lt $pwBmp.Height)) {
+        $captured = $pwBmp.Clone((New-Object System.Drawing.Rectangle($offX, $offY, $cw, $ch)), $pwBmp.PixelFormat)
+        $pwBmp.Dispose()
+      } else {
+        $captured = $pwBmp
+      }
+    } else {
+      $pwBmp.Dispose()
+    }
+  } catch {}
+
+  # 2. 若窗口采用不支持 PrintWindow 的渲染层，则回落到 Per-Monitor V2 真实物理像素 CopyFromScreen
+  if ($null -eq $captured) {
+    $vScreen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $x = [Math]::Max($vScreen.Left, $wr.Left)
+    $y = [Math]::Max($vScreen.Top, $wr.Top)
+    $right = [Math]::Min($vScreen.Right, $wr.Right)
+    $bottom = [Math]::Min($vScreen.Bottom, $wr.Bottom)
+    $w = $right - $x
+    $h = $bottom - $y
+    if ($w -lt 120 -or $h -lt 100) { return '' }
+    $scrBmp = New-Object System.Drawing.Bitmap($w, $h)
+    $g = [System.Drawing.Graphics]::FromImage($scrBmp)
+    try {
+      $g.CopyFromScreen($x, $y, 0, 0, (New-Object System.Drawing.Size($w, $h)))
+    } finally {
+      $g.Dispose()
+    }
+    $captured = $scrBmp
+  }
+
+  try {
+    if ($CropTopRatio -gt 0 -and $CropTopRatio -lt 0.4) {
+      $cutY = [int]($captured.Height * $CropTopRatio)
+      $newH = $captured.Height - $cutY
+      if ($newH -ge 120) {
+        $cropped = $captured.Clone((New-Object System.Drawing.Rectangle(0, $cutY, $captured.Width, $newH)), $captured.PixelFormat)
+        $captured.Dispose()
+        $captured = $cropped
+      }
+    }
+    $captured.Save($outPath, [System.Drawing.Imaging.ImageFormat]::Png)
+  } finally {
+    $captured.Dispose()
+  }
+  Add-CapturedFile -Path $outPath -Kind 'screenshot'
+  return $outPath
+}
+
 function Save-RegionScreenshot {
   param([double]$Left, [double]$Top, [double]$Width, [double]$Height, [string]$FileName)
   if ($MaxScreenshots -le 0) { return '' }
@@ -654,7 +792,7 @@ function Collect-MatchingReceivedFiles {
 function Capture-RecordWindowAllPages {
   param($RecWin)
   [WxNative]::ForceForeground($RecWin.Hwnd)
-  Start-Sleep -Milliseconds 380
+  Start-Sleep -Milliseconds 720
   $listEl = Find-MessageListControl -RootWindow $RecWin.Element -MinLeftRatio 0.0
   $scrollContainer = if ($listEl) { $listEl } else { $RecWin.Element }
   $shotRect = $scrollContainer.Current.BoundingRectangle
@@ -666,7 +804,7 @@ function Capture-RecordWindowAllPages {
   if ($hasScroll -and $sp.Current.VerticallyScrollable) {
     try {
       $sp.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 0.0)
-      Start-Sleep -Milliseconds 260
+      Start-Sleep -Milliseconds 340
     } catch {}
   }
 
@@ -686,10 +824,13 @@ function Capture-RecordWindowAllPages {
       }
     }
     $pageJoined = ($pageLines -join "`n")
-    $pageHasMedia = ($pageJoined -match '\[(?:图片|视频|动画表情|链接|聊天记录|位置|小程序)\]')
+    $pageHasMedia = ($pageJoined -match '\[(?:图片|视频|动画表情|链接|聊天记录|位置|小程序)\]') -or
+                    ($pageJoined -match '(?m)^(?:图片|视频|动画表情|链接|聊天记录|位置|小程序)(?:\s+\d{4}年|\s+\d{1,2}:\d{2}|\s*$)')
     if ($CaptureScreenshots -and ($pageHasMedia -or $pageLines.Count -le 2) -and $shotCount -lt $MaxScreenshots -and ($addedThisPage -gt 0 -or $page -eq 1)) {
       $shotCount++
-      [void](Save-RegionScreenshot -Left $shotRect.Left -Top $shotRect.Top -Width $shotRect.Width -Height $shotRect.Height -FileName "wechat-record-$shotPrefix-p$shotCount.png")
+      [WxNative]::ForceForeground($RecWin.Hwnd)
+      Start-Sleep -Milliseconds 180
+      [void](Save-WindowScreenshot -Hwnd $RecWin.Hwnd -FileName "wechat-record-$shotPrefix-p$shotCount.png")
     }
     if ($addedThisPage -eq 0 -and $page -gt 1) {
       $stagnant++
@@ -918,10 +1059,11 @@ try {
     $result.sourceWindow = '文件传输助手'
     $result.text = $joined
     $result.ok = ($joined.Length -gt 0)
-    if ($CaptureScreenshots -and $joined -match '\[(?:图片|视频|链接|小程序)\]') {
-      $mlr = $msgList.Current.BoundingRectangle
+    $hasTransferMedia = ($joined -match '\[(?:图片|视频|链接|小程序)\]') -or
+                        ($joined -match '(?m)^(?:图片|视频|链接|小程序)(?:\s+\d{4}年|\s+\d{1,2}:\d{2}|\s*$)')
+    if ($CaptureScreenshots -and $hasTransferMedia) {
       $shotTs = (Get-Date).ToString('HHmmss')
-      [void](Save-RegionScreenshot -Left $mlr.Left -Top $mlr.Top -Width $mlr.Width -Height $mlr.Height -FileName "wechat-transfer-$shotTs.png")
+      [void](Save-WindowScreenshot -Hwnd $mainWin.Hwnd -FileName "wechat-transfer-$shotTs.png")
     }
     Collect-MatchingReceivedFiles -CapturedText $joined
   }

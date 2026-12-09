@@ -3230,6 +3230,8 @@ export class ProviderHub {
     const realDshAttachmentsDir = dshAttachmentsDir ? await realpath(dshAttachmentsDir).catch(() => dshAttachmentsDir) : "";
     const uploadsDir = resolve(this.#dataDir, "uploads");
     const realUploadsDir = await realpath(uploadsDir).catch(() => uploadsDir);
+    const wechatInboxDir = resolve(this.#dataDir, "wechat-inbox");
+    const realWechatInboxDir = await realpath(wechatInboxDir).catch(() => wechatInboxDir);
     const inlineScopeHash = createHash("sha256").update(cleanId).digest("hex").slice(0, 16);
     const inlinePreviewDir = resolve(this.#dataDir, "image-previews", "inline", inlineScopeHash);
     const realInlinePreviewDir = await realpath(inlinePreviewDir).catch(() => inlinePreviewDir);
@@ -3246,7 +3248,10 @@ export class ProviderHub {
       isSubpathOrEqual(dshAttachmentsDir, targetPath) || isSubpathOrEqual(realDshAttachmentsDir, targetPath)
     ));
     const inUploadsLogical = Boolean(isAbsInput && (
-      isSubpathOrEqual(uploadsDir, targetPath) || isSubpathOrEqual(realUploadsDir, targetPath)
+      isSubpathOrEqual(uploadsDir, targetPath)
+      || isSubpathOrEqual(realUploadsDir, targetPath)
+      || isSubpathOrEqual(wechatInboxDir, targetPath)
+      || isSubpathOrEqual(realWechatInboxDir, targetPath)
     ));
     const inInlinePreviewLogical = Boolean(
       imagesOnly
