@@ -148,6 +148,7 @@ import { UsageAnalyticsStore } from "./usage-analytics.mjs";
 import { createUsagePing } from "./usage-ping.mjs";
 import { VoiceCallService } from "./voice-call-service.mjs";
 import { HumanVerifyManager } from "./human-verify.mjs";
+import { MobileNotificationService } from "./notification-service.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = resolve(__dirname, "..", "public");
@@ -448,6 +449,13 @@ export async function createAgentControlServer({
   hubRef = hub;
   await hub.init();
 
+  const notificationService = new MobileNotificationService({
+    dataDir,
+    hub,
+    onNotice: (notice) => broadcastSse("mobile_notice", { notice }),
+  });
+  await notificationService.load();
+
   const usageAnalytics = new UsageAnalyticsStore({
     dataDir,
     isEnabled: () => hub.getSettings().localUsageTracking !== false,
@@ -508,6 +516,7 @@ export async function createAgentControlServer({
     }
     broadcastSse(eventName, payload);
     void overviewService.assistant?.handleHubEvent?.(eventName, payload);
+    notificationService.handleHubEvent(eventName, payload);
   });
 
   const bridgeInternalToken = randomBytes(32).toString("hex");
@@ -593,7 +602,10 @@ export async function createAgentControlServer({
   const humanVerify = new HumanVerifyManager({
     dataDir,
     env,
-    onEvent: (eventName, payload) => broadcastSse(eventName, payload),
+    onEvent: (eventName, payload) => {
+      broadcastSse(eventName, payload);
+      notificationService.handleHubEvent(eventName, payload);
+    },
     ...(humanVerifyOptions || {}),
   });
 
@@ -1273,6 +1285,7 @@ export async function createAgentControlServer({
       if (pathname === "/api/quotas" && request.method === "GET") {
         const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
         const quotaSummary = await hub.listQuotas({ refresh });
+        notificationService.handleQuotaSnapshot(quotaSummary?.quotas);
         sendJson(response, 200, {
           ...quotaSummary,
           instanceId: identity.instanceId,
@@ -1284,6 +1297,7 @@ export async function createAgentControlServer({
       if (pathname === "/api/quotas/refresh" && request.method === "POST") {
         await readJsonBody(request).catch(() => ({}));
         const quotaSummary = await hub.listQuotas({ refresh: true });
+        notificationService.handleQuotaSnapshot(quotaSummary?.quotas);
         sendJson(response, 200, {
           ...quotaSummary,
           instanceId: identity.instanceId,
@@ -3288,6 +3302,44 @@ export async function createAgentControlServer({
         return;
       }
 
+      if (pathname === "/api/notifications/config" && request.method === "GET") {
+        sendJson(response, 200, {
+          config: notificationService.getPublicConfig(),
+          recentNotices: notificationService.listRecent({ limit: 15 }),
+        }, { requestId });
+        return;
+      }
+
+      if (pathname === "/api/notifications/config" && request.method === "POST") {
+        const body = await readJsonBody(request);
+        const config = await notificationService.updateConfig(body || {});
+        broadcastSse("notification_config_updated", { config });
+        sendJson(response, 200, { ok: true, config }, { requestId });
+        return;
+      }
+
+      if (pathname === "/api/notifications/test" && request.method === "POST") {
+        const body = await readJsonBody(request).catch(() => ({}));
+        const result = await notificationService.sendTestNotification({
+          testWebhook: Boolean(body?.testWebhook),
+          webhookOverride: body?.webhook || null,
+        });
+        sendJson(response, 200, {
+          ...result,
+          config: notificationService.getPublicConfig(),
+        }, { requestId });
+        return;
+      }
+
+      if (pathname === "/api/notifications/history" && request.method === "GET") {
+        const since = Number(url.searchParams.get("since") || 0);
+        const limit = Number(url.searchParams.get("limit") || 20);
+        sendJson(response, 200, {
+          notices: notificationService.listRecent({ since, limit }),
+        }, { requestId });
+        return;
+      }
+
       if (pathname === "/api/thread/name" && request.method === "POST") {
         const body = await readJsonBody(request);
         const rawSource = String(body.source || "user").trim().toLowerCase();
@@ -3463,6 +3515,7 @@ export async function createAgentControlServer({
           tunnel: quickTunnel.statusSnapshot({ includeSecrets: canManageRemote }),
           lan: getLanStatusSnapshot({ sameLan }),
           update: updateService.statusSnapshot(),
+          notifications: notificationService.getPublicConfig(),
         };
         if (clientClosed || response.writableEnded) return;
         response.write(`retry: 2000\n\nevent: ready\ndata: ${JSON.stringify(initial)}\n\n`);

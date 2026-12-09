@@ -90,6 +90,84 @@ const DEFAULT_SKIN = {
   bgMask: 72,
 };
 
+const NOTIFY_STORAGE_KEY = "ar-notify-v1";
+const NOTIFY_RECENT_KEY = "ar-notify-recent-v1";
+const DEFAULT_NOTIFY_PREFS = {
+  enabled: false,
+  onTaskCompleted: true,
+  onApprovalRequired: true,
+  onModelIssue: true,
+  onlyWhenBackground: true,
+  sound: true,
+  vibrate: true,
+  quotaLowThreshold: 10,
+  webhook: {
+    enabled: false,
+    preset: "serverchan",
+    url: "",
+    secretConfigured: false,
+  },
+};
+
+const WEBHOOK_PRESETS_UI = [
+  {
+    id: "serverchan",
+    label: "Server酱",
+    placeholder: "https://sctapi.ftqq.com/SCTxxxx.send",
+    hint: "微信直接收推送（Server酱 Turbo / 3）：粘贴 SendKey 对应 URL 即可",
+    secretHint: "Server酱无需填写密钥，留空即可",
+  },
+  {
+    id: "pushplus",
+    label: "PushPlus",
+    placeholder: "https://www.pushplus.plus/send",
+    hint: "微信公众号消息推送：URL 填发送地址，下方密钥填你的 Token（或把 token 拼进 URL）",
+    secretHint: "填写 PushPlus Token（若已在 URL 中携带可留空）",
+  },
+  {
+    id: "wecom",
+    label: "企业微信",
+    placeholder: "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=xxxx",
+    hint: "企业微信群机器人（可同步到微信）：粘贴机器人 Webhook 地址",
+    secretHint: "企业微信机器人无需填写密钥，留空即可",
+  },
+  {
+    id: "feishu",
+    label: "飞书",
+    placeholder: "https://open.feishu.cn/open-apis/bot/v2/hook/xxxx",
+    hint: "飞书群自定义机器人：粘贴 Webhook 地址，若开启签名校验请在下方填密钥",
+    secretHint: "可选：飞书机器人签名密钥",
+  },
+  {
+    id: "dingtalk",
+    label: "钉钉",
+    placeholder: "https://oapi.dingtalk.com/robot/send?access_token=xxxx",
+    hint: "钉钉群自定义机器人：粘贴 Webhook 地址，若开启加签请在下方填 SEC 密钥",
+    secretHint: "可选：钉钉机器人加签密钥（SEC...）",
+  },
+  {
+    id: "bark",
+    label: "Bark",
+    placeholder: "https://api.day.app/你的Key/",
+    hint: "Bark 推送：粘贴你的 Bark 推送地址（支持自建服务器）",
+    secretHint: "可选：Bearer Token（一般留空）",
+  },
+  {
+    id: "ntfy",
+    label: "ntfy",
+    placeholder: "https://ntfy.sh/你的私密主题名",
+    hint: "ntfy 免费开源推送（手机装 ntfy App 订阅同一主题即可锁屏秒收）",
+    secretHint: "可选：ntfy 访问令牌（Bearer Token）",
+  },
+  {
+    id: "custom",
+    label: "自定义",
+    placeholder: "https://your-server.example.com/webhook",
+    hint: "发送标准 JSON：{ event, kind, title, body, text, threadId, provider }",
+    secretHint: "可选：放入 Authorization: Bearer 请求头",
+  },
+];
+
 const state = {
   filter: "all",
   threads: [],
@@ -134,6 +212,21 @@ const state = {
   fileProbeCache: new Map(),
   fileProbeInFlight: new Set(),
   skin: { ...DEFAULT_SKIN },
+  notifyPrefs: {
+    ...DEFAULT_NOTIFY_PREFS,
+    webhook: { ...DEFAULT_NOTIFY_PREFS.webhook },
+  },
+  notifyServerSupported: true,
+  notifyLastWebhookStatus: null,
+  recentNotices: [],
+  unreadNoticeCount: 0,
+  seenNoticeKeys: new Map(),
+  lastThreadIssueAt: new Map(),
+  lastNoticePollMs: 0,
+  quotaAlertSeeded: false,
+  lastQuotaAlertAt: new Map(),
+  activeBannerNotice: null,
+  swReg: null,
   chatAttachments: [],
   newAttachments: [],
   sending: false,
@@ -143,6 +236,8 @@ const state = {
 let reloadActiveTimer = null;
 let refreshListTimer = null;
 let toastTimer = null;
+let noticeBannerTimer = null;
+let notifyAudioCtx = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -932,6 +1027,7 @@ async function refreshQuotas({ force = false } = {}) {
     state.quotas = list.filter((q) => ALLOWED_PROVIDERS.has(q.provider));
     state.quotasUpdatedAt = Number(data?.updatedAt || Math.floor(Date.now() / 1000));
     renderQuotaTrigger();
+    checkClientQuotaLowAlerts(state.quotas);
     if (!$("quotaSheetBackdrop").hidden) renderQuotaSheet();
   } catch {
     // Keep silent if quota telemetry unavailable.
@@ -5280,6 +5376,801 @@ function closeQuotaSheet() {
   $("quotaSheetBackdrop").hidden = true;
 }
 
+/* 手机通知系统（原生通知桥接 + PWA Web Notification + 应用内悬浮横幅 + 电脑端直推配置） */
+function mergeNotifyPrefs(raw = {}, base = DEFAULT_NOTIFY_PREFS) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const b = base && typeof base === "object" ? base : DEFAULT_NOTIFY_PREFS;
+  const rawWh = src.webhook && typeof src.webhook === "object" ? src.webhook : {};
+  const bWh = b.webhook && typeof b.webhook === "object" ? b.webhook : DEFAULT_NOTIFY_PREFS.webhook;
+  const preset = WEBHOOK_PRESETS_UI.some((p) => p.id === rawWh.preset)
+    ? rawWh.preset
+    : (WEBHOOK_PRESETS_UI.some((p) => p.id === bWh.preset) ? bWh.preset : "serverchan");
+  return {
+    enabled: Boolean(src.enabled ?? b.enabled ?? false),
+    onTaskCompleted: (src.onTaskCompleted ?? b.onTaskCompleted ?? true) !== false,
+    onApprovalRequired: (src.onApprovalRequired ?? b.onApprovalRequired ?? true) !== false,
+    onModelIssue: (src.onModelIssue ?? b.onModelIssue ?? true) !== false,
+    onlyWhenBackground: (src.onlyWhenBackground ?? b.onlyWhenBackground ?? true) !== false,
+    sound: (src.sound ?? b.sound ?? true) !== false,
+    vibrate: (src.vibrate ?? b.vibrate ?? true) !== false,
+    quotaLowThreshold: Number.isFinite(Number(src.quotaLowThreshold ?? b.quotaLowThreshold))
+      ? Math.max(0, Math.min(50, Math.round(Number(src.quotaLowThreshold ?? b.quotaLowThreshold))))
+      : 10,
+    webhook: {
+      enabled: Boolean(rawWh.enabled ?? bWh.enabled ?? false),
+      preset,
+      url: String(rawWh.url ?? bWh.url ?? "").trim(),
+      secretConfigured: Boolean(rawWh.secretConfigured ?? bWh.secretConfigured ?? false),
+    },
+  };
+}
+
+function loadNotifyPrefsLocal() {
+  try {
+    const raw = localStorage.getItem(NOTIFY_STORAGE_KEY);
+    if (raw) {
+      state.notifyPrefs = mergeNotifyPrefs(JSON.parse(raw), DEFAULT_NOTIFY_PREFS);
+    }
+  } catch {}
+  try {
+    const rawRecent = localStorage.getItem(NOTIFY_RECENT_KEY);
+    if (rawRecent) {
+      const parsed = JSON.parse(rawRecent);
+      if (Array.isArray(parsed)) {
+        state.recentNotices = parsed.slice(0, 15);
+      }
+    }
+  } catch {}
+}
+
+function saveNotifyPrefsLocal() {
+  try {
+    localStorage.setItem(NOTIFY_STORAGE_KEY, JSON.stringify(state.notifyPrefs));
+  } catch {}
+}
+
+function saveRecentNoticesLocal() {
+  try {
+    localStorage.setItem(NOTIFY_RECENT_KEY, JSON.stringify(state.recentNotices.slice(0, 15)));
+  } catch {}
+}
+
+function hasNativeNotificationBridge() {
+  return Boolean(window.HarmonyBridge && typeof window.HarmonyBridge.showNotification === "function");
+}
+
+function getDeviceNotificationPermission() {
+  try {
+    if (window.HarmonyBridge && typeof window.HarmonyBridge.getNotificationPermission === "function") {
+      const res = String(window.HarmonyBridge.getNotificationPermission() || "").trim().toLowerCase();
+      if (res === "granted" || res === "denied" || res === "prompt") return res;
+    }
+  } catch {}
+  if (typeof Notification !== "undefined" && Notification) {
+    const perm = String(Notification.permission || "default").toLowerCase();
+    if (perm === "granted") return "granted";
+    if (perm === "denied") return "denied";
+    return "prompt";
+  }
+  return "in-app";
+}
+
+async function requestDeviceNotificationPermission() {
+  try {
+    if (window.HarmonyBridge && typeof window.HarmonyBridge.requestNotificationPermission === "function") {
+      window.HarmonyBridge.requestNotificationPermission();
+      setTimeout(() => renderNotifySheet(), 600);
+      return getDeviceNotificationPermission();
+    }
+  } catch {}
+  if (typeof Notification !== "undefined" && typeof Notification.requestPermission === "function") {
+    try {
+      const perm = await Notification.requestPermission();
+      renderNotifySheet();
+      return String(perm || "default").toLowerCase();
+    } catch {
+      return "in-app";
+    }
+  }
+  return "in-app";
+}
+
+function registerNotificationServiceWorker() {
+  if (hasNativeNotificationBridge()) return;
+  if (!("serviceWorker" in navigator)) return;
+  const isSecure = window.location.protocol === "https:"
+    || window.location.hostname === "127.0.0.1"
+    || window.location.hostname === "localhost";
+  if (!isSecure) return;
+  navigator.serviceWorker.register("/sw.js", { scope: "/" })
+    .then((reg) => {
+      state.swReg = reg;
+    })
+    .catch(() => {});
+  navigator.serviceWorker.addEventListener("message", (event) => {
+    const data = event?.data;
+    if (data?.type === "looma_open_thread" && data.threadId) {
+      void openThread(String(data.threadId));
+    }
+  });
+}
+
+async function syncNotifyConfigFromServer() {
+  try {
+    const data = await apiGet("/api/notifications/config");
+    state.notifyServerSupported = true;
+    if (data?.config) {
+      const srv = mergeNotifyPrefs(data.config, state.notifyPrefs);
+      // 若本地已经开启但服务端仍是初次默认关闭态，以本地偏好同步回服务端
+      if (state.notifyPrefs.enabled && !srv.enabled && !data.config.webhook?.url) {
+        await persistNotifyConfig(state.notifyPrefs, { silent: true });
+      } else {
+        state.notifyPrefs = srv;
+        saveNotifyPrefsLocal();
+      }
+      state.notifyLastWebhookStatus = data.config.lastWebhookStatus || null;
+    }
+    if (Array.isArray(data?.recentNotices) && data.recentNotices.length) {
+      mergeRecentNotices(data.recentNotices);
+    }
+    renderNotifyTrigger();
+    if (!$("notifySheetBackdrop")?.hidden) renderNotifySheet();
+  } catch (err) {
+    if (Number(err?.status) === 404) {
+      state.notifyServerSupported = false;
+    }
+  }
+}
+
+async function persistNotifyConfig(patch = {}, { silent = false } = {}) {
+  state.notifyPrefs = mergeNotifyPrefs(patch, state.notifyPrefs);
+  saveNotifyPrefsLocal();
+  renderNotifyTrigger();
+  if (!$("notifySheetBackdrop")?.hidden) renderNotifySheet();
+
+  if (!state.notifyServerSupported) return true;
+  try {
+    const payload = {
+      enabled: state.notifyPrefs.enabled,
+      onTaskCompleted: state.notifyPrefs.onTaskCompleted,
+      onApprovalRequired: state.notifyPrefs.onApprovalRequired,
+      onModelIssue: state.notifyPrefs.onModelIssue,
+      onlyWhenBackground: state.notifyPrefs.onlyWhenBackground,
+      sound: state.notifyPrefs.sound,
+      vibrate: state.notifyPrefs.vibrate,
+      quotaLowThreshold: state.notifyPrefs.quotaLowThreshold,
+      webhook: {
+        enabled: state.notifyPrefs.webhook.enabled,
+        preset: state.notifyPrefs.webhook.preset,
+        url: state.notifyPrefs.webhook.url,
+        ...(patch?.webhook?.secret ? { secret: patch.webhook.secret } : {}),
+        ...(patch?.webhook?.clearSecret ? { clearSecret: true } : {}),
+      },
+    };
+    const res = await apiPost("/api/notifications/config", payload);
+    if (res?.config) {
+      state.notifyPrefs = mergeNotifyPrefs(res.config, state.notifyPrefs);
+      state.notifyLastWebhookStatus = res.config.lastWebhookStatus || null;
+      saveNotifyPrefsLocal();
+      renderNotifyTrigger();
+      if (!$("notifySheetBackdrop")?.hidden) renderNotifySheet();
+    }
+    return true;
+  } catch (err) {
+    if (Number(err?.status) === 404) {
+      state.notifyServerSupported = false;
+      return true;
+    }
+    if (!silent) showToast(`保存通知配置失败：${err.message}`, 3000);
+    return false;
+  }
+}
+
+function mergeRecentNotices(incoming = []) {
+  const byKey = new Map();
+  for (const n of [...incoming, ...state.recentNotices]) {
+    if (!n || typeof n !== "object") continue;
+    const key = String(n.dedupeKey || n.id || "");
+    if (!key || byKey.has(key)) continue;
+    byKey.set(key, n);
+  }
+  state.recentNotices = [...byKey.values()]
+    .sort((a, b) => Number(b.createdAtMs || 0) - Number(a.createdAtMs || 0))
+    .slice(0, 15);
+  saveRecentNoticesLocal();
+}
+
+function rememberClientDedupeKey(key, ttlMs = 30 * 60_000) {
+  if (!key) return true;
+  const now = Date.now();
+  for (const [k, exp] of state.seenNoticeKeys.entries()) {
+    if (exp <= now) state.seenNoticeKeys.delete(k);
+  }
+  if (state.seenNoticeKeys.has(key)) return false;
+  state.seenNoticeKeys.set(key, now + ttlMs);
+  while (state.seenNoticeKeys.size > 250) {
+    const oldest = state.seenNoticeKeys.keys().next().value;
+    if (oldest === undefined) break;
+    state.seenNoticeKeys.delete(oldest);
+  }
+  return true;
+}
+
+function resolveLocalThreadTitle(threadId = "", fallback = "") {
+  if (threadId) {
+    if (state.activeThread?.id === threadId && state.activeThread.name) {
+      return String(state.activeThread.name).slice(0, 26);
+    }
+    const found = state.threads.find((t) => t.id === threadId);
+    if (found?.name) return String(found.name).slice(0, 26);
+  }
+  const clean = String(fallback || "").trim();
+  return clean ? clean.slice(0, 26) : "当前任务";
+}
+
+function isNotifyKindAllowed(kind = "") {
+  const prefs = state.notifyPrefs;
+  if (!prefs.enabled) return false;
+  if (kind === "task_completed") return prefs.onTaskCompleted !== false;
+  if (kind === "approval_required") return prefs.onApprovalRequired !== false;
+  if (kind === "model_issue") return prefs.onModelIssue !== false;
+  if (kind === "test") return true;
+  return false;
+}
+
+function playNoticeTone(kind = "task_completed") {
+  if (!state.notifyPrefs.sound) return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    if (!notifyAudioCtx) notifyAudioCtx = new AudioCtx();
+    if (notifyAudioCtx.state === "suspended") {
+      void notifyAudioCtx.resume().catch(() => {});
+    }
+    const now = notifyAudioCtx.currentTime;
+    const notes = kind === "model_issue"
+      ? [{ f: 420, t: 0, d: 0.14 }, { f: 340, t: 0.16, d: 0.18 }]
+      : (kind === "approval_required"
+        ? [{ f: 660, t: 0, d: 0.11 }, { f: 880, t: 0.14, d: 0.14 }]
+        : [{ f: 587, t: 0, d: 0.10 }, { f: 784, t: 0.11, d: 0.15 }]);
+    for (const n of notes) {
+      const osc = notifyAudioCtx.createOscillator();
+      const gain = notifyAudioCtx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(n.f, now + n.t);
+      gain.gain.setValueAtTime(0.0001, now + n.t);
+      gain.gain.exponentialRampToValueAtTime(0.09, now + n.t + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + n.t + n.d);
+      osc.connect(gain);
+      gain.connect(notifyAudioCtx.destination);
+      osc.start(now + n.t);
+      osc.stop(now + n.t + n.d + 0.02);
+    }
+  } catch {}
+}
+
+function vibrateNotice(kind = "task_completed") {
+  if (!state.notifyPrefs.vibrate) return;
+  try {
+    if (typeof navigator.vibrate === "function") {
+      if (kind === "approval_required" || kind === "model_issue") {
+        navigator.vibrate([120, 70, 140]);
+      } else {
+        navigator.vibrate(90);
+      }
+    }
+  } catch {}
+}
+
+function noticeKindIconSvg(kind = "") {
+  if (kind === "approval_required") {
+    return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 8v4"/><circle cx="12" cy="16" r=".8" fill="currentColor"/></svg>`;
+  }
+  if (kind === "model_issue") {
+    return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><circle cx="12" cy="17" r=".8" fill="currentColor"/></svg>`;
+  }
+  return `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+}
+
+function showInAppNoticeBanner(notice) {
+  const el = $("noticeBanner");
+  if (!el || !notice) return;
+  state.activeBannerNotice = notice;
+  el.classList.remove("is-completed", "is-approval", "is-issue");
+  if (notice.kind === "approval_required") el.classList.add("is-approval");
+  else if (notice.kind === "model_issue") el.classList.add("is-issue");
+  else el.classList.add("is-completed");
+  $("noticeBannerIcon").innerHTML = noticeKindIconSvg(notice.kind);
+  $("noticeBannerTitle").textContent = notice.title || "Looma 通知";
+  $("noticeBannerBody").textContent = notice.body || "";
+  el.hidden = false;
+  clearTimeout(noticeBannerTimer);
+  const autoHideMs = notice.severity === "urgent" ? 9000 : 5800;
+  noticeBannerTimer = setTimeout(() => {
+    hideInAppNoticeBanner();
+  }, autoHideMs);
+}
+
+function hideInAppNoticeBanner() {
+  clearTimeout(noticeBannerTimer);
+  const el = $("noticeBanner");
+  if (el) el.hidden = true;
+  state.activeBannerNotice = null;
+}
+
+function dispatchSystemNotification(notice) {
+  const payload = {
+    id: notice.id || `ntf_${Date.now()}`,
+    kind: notice.kind || "task_completed",
+    severity: notice.severity || "normal",
+    title: notice.title || "Looma 通知",
+    body: notice.body || "",
+    threadId: notice.threadId || "",
+    sound: Boolean(state.notifyPrefs.sound),
+    vibrate: Boolean(state.notifyPrefs.vibrate),
+  };
+
+  // 1. 优先走鸿蒙 / 安卓原生系统通知桥接
+  if (hasNativeNotificationBridge()) {
+    try {
+      window.HarmonyBridge.showNotification(JSON.stringify(payload));
+      return true;
+    } catch {}
+  }
+
+  // 2. 浏览器 / PWA 系统通知
+  if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+    const opts = {
+      body: payload.body,
+      icon: "/icon-192.png",
+      badge: "/icon-192.png",
+      tag: notice.dedupeKey || payload.id,
+      renotify: true,
+      silent: !payload.sound,
+      data: { threadId: payload.threadId, kind: payload.kind },
+    };
+    if (state.swReg && typeof state.swReg.showNotification === "function") {
+      void state.swReg.showNotification(payload.title, opts).catch(() => {});
+      return true;
+    }
+    try {
+      const n = new Notification(payload.title, opts);
+      n.onclick = () => {
+        try { window.focus(); } catch {}
+        if (payload.threadId) void openThread(payload.threadId);
+        n.close();
+      };
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+function deliverMobileNotice(rawNotice, { force = false } = {}) {
+  if (!rawNotice || typeof rawNotice !== "object") return false;
+  const kind = String(rawNotice.kind || "task_completed");
+  if (!force && !isNotifyKindAllowed(kind)) return false;
+
+  const dedupeKey = String(rawNotice.dedupeKey || `${kind}:${rawNotice.id || Date.now()}`);
+  if (!force && !rememberClientDedupeKey(dedupeKey)) return false;
+
+  const nowMs = Number(rawNotice.createdAtMs || Date.now());
+  const notice = {
+    id: String(rawNotice.id || `ntf_${nowMs}_${Math.random().toString(36).slice(2, 6)}`),
+    kind,
+    severity: rawNotice.severity === "urgent" ? "urgent" : "normal",
+    title: String(rawNotice.title || "Looma 通知").trim(),
+    body: String(rawNotice.body || "").trim(),
+    threadId: String(rawNotice.threadId || "").trim(),
+    provider: String(rawNotice.provider || "").trim(),
+    requestId: String(rawNotice.requestId || "").trim(),
+    dedupeKey,
+    createdAtMs: nowMs,
+  };
+
+  state.lastNoticePollMs = Math.max(state.lastNoticePollMs, nowMs);
+  if (kind !== "test") {
+    mergeRecentNotices([notice]);
+  }
+
+  const isVisible = document.visibilityState === "visible";
+  const isViewingSameThread = isVisible && Boolean(notice.threadId) && notice.threadId === state.activeThreadId;
+  const suppressForActiveChat = !force
+    && state.notifyPrefs.onlyWhenBackground
+    && isViewingSameThread
+    && kind === "task_completed";
+
+  if (!suppressForActiveChat && kind !== "test" && $("notifySheetBackdrop")?.hidden) {
+    state.unreadNoticeCount += 1;
+  }
+  renderNotifyTrigger();
+  if (!$("notifySheetBackdrop")?.hidden) renderNotifyRecentList();
+
+  if (suppressForActiveChat) return false;
+
+  const shouldSendSystem = force || !isVisible || !state.notifyPrefs.onlyWhenBackground || !isViewingSameThread;
+  if (shouldSendSystem) {
+    dispatchSystemNotification(notice);
+  }
+  if (isVisible) {
+    showInAppNoticeBanner(notice);
+    playNoticeTone(kind);
+    vibrateNotice(kind);
+  }
+  return true;
+}
+
+function buildFallbackApprovalNotice(req) {
+  if (!req?.id) return null;
+  const pName = providerName(req.provider);
+  const titleLabel = resolveLocalThreadTitle(req.threadId, req.threadTitle);
+  const isUserInput = req.kind === "userInput";
+  const parts = [];
+  if (req.title) parts.push(String(req.title).trim());
+  if (req.command) parts.push(`命令：${summarizeCommand(req.command)}`);
+  else if (req.filePath) parts.push(`文件：${shortenLocalPathLabel(req.filePath)}`);
+  else if (req.reason) parts.push(String(req.reason).trim().slice(0, 56));
+  const detail = parts.filter(Boolean).join(" · ") || (isUserInput ? "请打开确认你的选项" : "需要你授权后才能继续执行");
+  return {
+    kind: "approval_required",
+    severity: "urgent",
+    title: `${isUserInput ? "需要你的确认" : "权限待审批"} · ${pName}`,
+    body: `「${titleLabel}」${detail}`,
+    threadId: String(req.threadId || ""),
+    provider: String(req.provider || ""),
+    requestId: String(req.id),
+    dedupeKey: `approval:${req.id}`,
+    createdAtMs: Date.now(),
+  };
+}
+
+function classifyClientModelErrorTitle(errText = "", pName = "AI") {
+  const s = String(errText || "");
+  if (/(?:429|rate[_\s-]?limit|usage[_\s-]?limit|too many requests|quota|overloaded|限额|额度|限流|频控)/i.test(s)) {
+    return `模型限流/额度不足 · ${pName}`;
+  }
+  if (/only allows codex official clients/i.test(s)) {
+    return `模型受客户端限制 · ${pName}`;
+  }
+  if (/(?:401|403|unauthorized|forbidden|invalid[_\s-]?api[_\s-]?key|token expired|鉴权|未登录|认证失败)/i.test(s)) {
+    return `模型鉴权失效 · ${pName}`;
+  }
+  if (/(?:502|503|504|timeout|econnrefused|fetch failed|bad gateway|线路|网络|超时)/i.test(s)) {
+    return `模型线路异常 · ${pName}`;
+  }
+  return `模型执行异常 · ${pName}`;
+}
+
+function extractClientErrText(err) {
+  if (!err) return "";
+  if (typeof err === "string") return err.trim();
+  return String(err.shortError || err.additionalDetails || err.message || err.reason || err.error?.message || "").trim();
+}
+
+function isIgnorableClientErrText(errText = "") {
+  return /already has an active writer|\bactive writer\b|会话锁/i.test(String(errText || ""));
+}
+
+function triggerClientModelIssue({ threadId = "", provider = "", error = null, turnId = "", fallbackTitle = "" }) {
+  const errText = extractClientErrText(error);
+  if (isIgnorableClientErrText(errText)) return;
+  const now = Date.now();
+  if (threadId) {
+    const prevAt = state.lastThreadIssueAt.get(threadId) || 0;
+    if (now - prevAt < 8_000) return;
+    state.lastThreadIssueAt.set(threadId, now);
+  }
+  const pName = providerName(provider);
+  const titleLabel = threadId ? resolveLocalThreadTitle(threadId, fallbackTitle) : "";
+  const cleanDetail = (errText || "模型响应异常，请查看详情").slice(0, 90);
+  deliverMobileNotice({
+    kind: "model_issue",
+    severity: "urgent",
+    title: classifyClientModelErrorTitle(errText, pName),
+    body: titleLabel ? `「${titleLabel}」${cleanDetail}` : cleanDetail,
+    threadId,
+    provider: String(provider || ""),
+    dedupeKey: `issue:${threadId || provider}:${turnId || "err"}:${Math.floor(now / 10_000)}`,
+    createdAtMs: now,
+  });
+}
+
+function triggerClientTurnCompleted(evt, isCodex = false) {
+  const tid = String(evt?.threadId || "").trim();
+  if (!tid) return;
+  const turn = isCodex ? (evt.params?.turn || {}) : (evt.turn || {});
+  const status = String(isCodex ? (turn.status || "completed") : (evt.status || "completed")).toLowerCase();
+  if (status === "interrupted" || status === "cancelled" || status === "canceled") return;
+  const turnId = String(isCodex ? (turn.id || evt.params?.turnId || "") : (evt.turnId || turn.id || "")).trim();
+  if (status === "failed") {
+    const rawErr = isCodex ? (turn.error || evt.params?.error || "执行失败") : (evt.error || "执行失败");
+    triggerClientModelIssue({
+      threadId: tid,
+      provider: evt.provider || (isCodex ? "codex" : ""),
+      error: rawErr,
+      turnId,
+      fallbackTitle: evt.title,
+    });
+    return;
+  }
+  const pName = providerName(evt.provider || (isCodex ? "codex" : ""));
+  const titleLabel = resolveLocalThreadTitle(tid, evt.title);
+  let rawMsg = "";
+  if (isCodex) {
+    const items = Array.isArray(turn.items) ? turn.items : [];
+    for (let i = items.length - 1; i >= 0; i -= 1) {
+      if (items[i]?.type === "agentMessage" && items[i].text) {
+        rawMsg = items[i].text;
+        break;
+      }
+    }
+  } else {
+    rawMsg = String(evt.lastAgentMessage || "");
+  }
+  const preview = rawMsg
+    .replace(/```[\s\S]*?```/g, " [代码] ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[`*_#>]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 68);
+  deliverMobileNotice({
+    kind: "task_completed",
+    severity: "normal",
+    title: `任务已完成 · ${pName}`,
+    body: `「${titleLabel}」${preview || "已执行完毕，点击查看结果"}`,
+    threadId: tid,
+    provider: String(evt.provider || (isCodex ? "codex" : "")),
+    dedupeKey: `completed:${tid}:${turnId || Math.floor(Date.now() / 4000)}`,
+    createdAtMs: Date.now(),
+  });
+}
+
+function checkClientQuotaLowAlerts(quotas = []) {
+  const threshold = Number(state.notifyPrefs.quotaLowThreshold ?? 10);
+  if (threshold <= 0) return;
+  const list = Array.isArray(quotas) ? quotas : [];
+  const firstPass = !state.quotaAlertSeeded;
+  state.quotaAlertSeeded = true;
+  const now = Date.now();
+
+  for (const q of list) {
+    if (!q?.provider) continue;
+    const buckets = Array.isArray(q.buckets) ? q.buckets : [];
+    for (const b of buckets) {
+      const bLabel = String(b.label || "当前窗口").trim();
+      const bKey = `${q.provider}:${bLabel}`;
+      if (b.windowKind === "balance") {
+        if (q.statusTone === "low") {
+          const alertKey = `${bKey}:low`;
+          if (firstPass) {
+            state.lastQuotaAlertAt.set(alertKey, now);
+          } else if (now - (state.lastQuotaAlertAt.get(alertKey) || 0) >= 3_600_000) {
+            state.lastQuotaAlertAt.set(alertKey, now);
+            deliverMobileNotice({
+              kind: "model_issue",
+              severity: "urgent",
+              title: `账户余额不足 · ${providerName(q.provider)}`,
+              body: `${bLabel}当前仅剩 ${b.amountText || q.summaryText || "低余额"}，请及时充值`,
+              provider: q.provider,
+              dedupeKey: `quota:${alertKey}:${Math.floor(now / 3_600_000)}`,
+              createdAtMs: now,
+            });
+          }
+        }
+        continue;
+      }
+      if (typeof b.remainingPercent === "number" && Number.isFinite(b.remainingPercent)) {
+        const pct = Math.round(b.remainingPercent);
+        if (pct <= threshold) {
+          const level = pct <= 0 ? "empty" : "low";
+          const alertKey = `${bKey}:${level}`;
+          if (firstPass) {
+            state.lastQuotaAlertAt.set(alertKey, now);
+          } else if (now - (state.lastQuotaAlertAt.get(alertKey) || 0) >= 3_600_000) {
+            state.lastQuotaAlertAt.set(alertKey, now);
+            deliverMobileNotice({
+              kind: "model_issue",
+              severity: "urgent",
+              title: pct <= 0 ? `模型额度已耗尽 · ${providerName(q.provider)}` : `模型额度告急 · ${providerName(q.provider)}`,
+              body: `${bLabel}剩余 ${pct}%${b.resetAtText ? `（预计 ${b.resetAtText} 重置）` : ""}`,
+              provider: q.provider,
+              dedupeKey: `quota:${alertKey}:${Math.floor(now / 3_600_000)}`,
+              createdAtMs: now,
+            });
+          }
+        }
+      }
+    }
+  }
+}
+
+function renderNotifyTrigger() {
+  const btn = $("notifyBtn");
+  const dot = $("notifyBadgeDot");
+  if (!btn || !dot) return;
+  const enabled = Boolean(state.notifyPrefs.enabled);
+  const hasUnread = state.unreadNoticeCount > 0;
+  btn.classList.toggle("is-enabled", enabled);
+  btn.classList.toggle("has-unread", hasUnread);
+  dot.hidden = !enabled && !hasUnread;
+}
+
+function renderNotifyRecentList() {
+  const wrap = $("notifyRecentWrap");
+  const listEl = $("notifyRecentList");
+  if (!wrap || !listEl) return;
+  const items = state.recentNotices.slice(0, 8);
+  if (!items.length) {
+    wrap.hidden = true;
+    listEl.innerHTML = "";
+    return;
+  }
+  wrap.hidden = false;
+  listEl.innerHTML = items.map((n) => {
+    const dotCls = n.kind === "approval_required"
+      ? "is-approval"
+      : (n.kind === "model_issue" ? "is-issue" : "is-completed");
+    const unixSec = Math.floor(Number(n.createdAtMs || Date.now()) / 1000);
+    const timeLabel = formatRelativeTime(unixSec) || "刚刚";
+    return `
+      <button type="button" class="notify-recent-item" data-notice-thread="${escapeHtml(n.threadId || "")}">
+        <span class="notify-recent-dot ${dotCls}" aria-hidden="true"></span>
+        <div class="notify-recent-copy">
+          <div class="notify-recent-head">
+            <span class="notify-recent-title">${escapeHtml(n.title || "Looma 通知")}</span>
+            <span class="notify-recent-time">${escapeHtml(timeLabel)}</span>
+          </div>
+          ${n.body ? `<div class="notify-recent-body">${escapeHtml(n.body)}</div>` : ""}
+        </div>
+      </button>
+    `;
+  }).join("");
+}
+
+function renderNotifyWebhookMeta() {
+  const wh = state.notifyPrefs.webhook || DEFAULT_NOTIFY_PREFS.webhook;
+  const preset = WEBHOOK_PRESETS_UI.find((p) => p.id === wh.preset) || WEBHOOK_PRESETS_UI[0];
+  const row = $("notifyWebhookPresetRow");
+  if (row) {
+    row.innerHTML = WEBHOOK_PRESETS_UI.map((p) => (
+      `<button type="button" class="dir-chip ${p.id === preset.id ? "is-active" : ""}" data-wh-preset="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>`
+    )).join("");
+  }
+  const urlInput = $("notifyWebhookUrlInput");
+  if (urlInput) {
+    urlInput.placeholder = preset.placeholder;
+    if (document.activeElement !== urlInput) urlInput.value = wh.url || "";
+  }
+  const hint = $("notifyWebhookHint");
+  if (hint) hint.textContent = preset.hint;
+  const secretInput = $("notifyWebhookSecretInput");
+  if (secretInput) {
+    secretInput.placeholder = wh.secretConfigured
+      ? "已保存密钥（留空保持不变，输入新值可覆盖）"
+      : preset.secretHint;
+  }
+  const tag = $("notifyWebhookStateTag");
+  if (tag) {
+    const active = Boolean(wh.enabled && wh.url);
+    tag.textContent = active ? `已启用 · ${preset.label}` : "未启用";
+    tag.classList.toggle("is-on", active);
+  }
+  const statusEl = $("notifyWebhookStatusLine");
+  if (statusEl) {
+    const st = state.notifyLastWebhookStatus;
+    if (!state.notifyServerSupported) {
+      statusEl.hidden = false;
+      statusEl.className = "notify-webhook-status";
+      statusEl.textContent = "提示：远程直推需在电脑端重启 Looma 守护服务后生效（应用内/系统通知已立即可用）。";
+    } else if (st) {
+      statusEl.hidden = false;
+      statusEl.className = `notify-webhook-status ${st.ok ? "is-ok" : "is-err"}`;
+      statusEl.textContent = st.ok
+        ? `最近远程推送成功（${st.detail || "OK"}）`
+        : `最近远程推送失败：${st.detail || "请检查地址与密钥"}`;
+    } else {
+      statusEl.hidden = true;
+    }
+  }
+}
+
+function renderNotifySheet() {
+  const p = state.notifyPrefs;
+  const master = $("notifyMasterSwitch");
+  if (master) master.checked = Boolean(p.enabled);
+  const sDone = $("notifyTaskCompletedSwitch");
+  if (sDone) sDone.checked = p.onTaskCompleted !== false;
+  const sApr = $("notifyApprovalSwitch");
+  if (sApr) sApr.checked = p.onApprovalRequired !== false;
+  const sErr = $("notifyModelIssueSwitch");
+  if (sErr) sErr.checked = p.onModelIssue !== false;
+  const sBg = $("notifyOnlyBgSwitch");
+  if (sBg) sBg.checked = p.onlyWhenBackground !== false;
+  const sWh = $("notifyWebhookSwitch");
+  if (sWh) sWh.checked = Boolean(p.webhook?.enabled);
+
+  const eventsCard = $("notifyEventsCard");
+  if (eventsCard) eventsCard.classList.toggle("is-muted", !p.enabled);
+
+  const soundChip = $("notifySoundChip");
+  if (soundChip) {
+    soundChip.classList.toggle("is-active", p.sound !== false);
+    soundChip.setAttribute("aria-pressed", p.sound !== false ? "true" : "false");
+  }
+  const vibChip = $("notifyVibrateChip");
+  if (vibChip) {
+    vibChip.classList.toggle("is-active", p.vibrate !== false);
+    vibChip.setAttribute("aria-pressed", p.vibrate !== false ? "true" : "false");
+  }
+
+  const perm = getDeviceNotificationPermission();
+  const permBar = $("notifyPermBar");
+  const permBadge = $("notifyPermBadge");
+  const grantBtn = $("notifyGrantBtn");
+  if (permBar && permBadge && grantBtn) {
+    permBar.classList.remove("is-ok", "is-warn");
+    if (!p.enabled) {
+      permBar.hidden = true;
+    } else if (perm === "granted") {
+      permBar.hidden = false;
+      permBar.classList.add("is-ok");
+      permBadge.textContent = hasNativeNotificationBridge()
+        ? "系统通知权限已开启 · 支持通知栏横幅提醒"
+        : "浏览器系统通知已授权 · 支持弹窗提醒";
+      grantBtn.hidden = true;
+    } else if (perm === "denied") {
+      permBar.hidden = false;
+      permBar.classList.add("is-warn");
+      permBadge.textContent = "系统通知已被禁用（请在手机系统设置中开启，当前仍保留应用内横幅提醒）";
+      grantBtn.hidden = true;
+    } else if (perm === "prompt") {
+      permBar.hidden = false;
+      permBar.classList.add("is-warn");
+      permBadge.textContent = "尚未授予系统通知权限，授权后可在手机通知栏弹出横幅";
+      grantBtn.hidden = false;
+    } else {
+      permBar.hidden = false;
+      permBadge.textContent = "当前环境使用应用内横幅 + 提示音提醒（需要息屏推送可展开下方远程推送）";
+      grantBtn.hidden = true;
+    }
+  }
+
+  renderNotifyWebhookMeta();
+  renderNotifyRecentList();
+}
+
+function openNotifySheet() {
+  state.unreadNoticeCount = 0;
+  renderNotifyTrigger();
+  renderNotifySheet();
+  $("notifySheetBackdrop").hidden = false;
+  void syncNotifyConfigFromServer();
+}
+
+function closeNotifySheet() {
+  $("notifySheetBackdrop").hidden = true;
+}
+
+function initNotifications() {
+  loadNotifyPrefsLocal();
+  renderNotifyTrigger();
+  registerNotificationServiceWorker();
+  window.LoomaOpenThread = (threadId) => {
+    const tid = String(threadId || "").trim();
+    if (!tid) return;
+    closeNotifySheet();
+    void openThread(tid);
+  };
+  window.LoomaNotificationPermissionChanged = (perm) => {
+    renderNotifySheet();
+    if (String(perm || "").toLowerCase() === "granted") {
+      showToast("系统通知权限已开启");
+    }
+  };
+  void syncNotifyConfigFromServer();
+}
+
 function openConnSheet() {
   const hasNative = Boolean(window.HarmonyBridge && typeof window.HarmonyBridge.openScanner === "function");
   $("nativeScanBtn").hidden = !hasNative;
@@ -5447,9 +6338,22 @@ function connectSse() {
       const data = JSON.parse(ev.data || "{}");
       if (Array.isArray(data.pendingRequests)) {
         state.pendingRequests = data.pendingRequests;
+        // 首次连接或重连快照里已存在的待审批项仅记录去重键，避免刚打开 App 重复弹窗
+        for (const r of data.pendingRequests) {
+          if (r?.id) rememberClientDedupeKey(`approval:${r.id}`);
+        }
         renderThreadList();
         renderApprovalDock();
         renderChatHeader();
+      }
+      if (data.notifications && typeof data.notifications === "object") {
+        state.notifyServerSupported = true;
+        if (!state.notifyPrefs.enabled || data.notifications.enabled) {
+          state.notifyPrefs = mergeNotifyPrefs(data.notifications, state.notifyPrefs);
+          saveNotifyPrefsLocal();
+          renderNotifyTrigger();
+        }
+        state.notifyLastWebhookStatus = data.notifications.lastWebhookStatus || null;
       }
     } catch {}
     if (state.activeThreadId && !state.loadingThreadId) {
@@ -5457,10 +6361,73 @@ function connectSse() {
     }
   });
 
+  es.addEventListener("mobile_notice", (ev) => {
+    try {
+      const { notice } = JSON.parse(ev.data || "{}");
+      if (notice) deliverMobileNotice(notice, { force: notice.kind === "test" });
+    } catch {}
+  });
+
+  es.addEventListener("notification_config_updated", (ev) => {
+    try {
+      const { config } = JSON.parse(ev.data || "{}");
+      if (config) {
+        state.notifyPrefs = mergeNotifyPrefs(config, state.notifyPrefs);
+        state.notifyLastWebhookStatus = config.lastWebhookStatus || null;
+        saveNotifyPrefsLocal();
+        renderNotifyTrigger();
+        if (!$("notifySheetBackdrop")?.hidden) renderNotifySheet();
+      }
+    } catch {}
+  });
+
+  es.addEventListener("human_verify_created", (ev) => {
+    try {
+      const data = JSON.parse(ev.data || "{}");
+      deliverMobileNotice({
+        kind: "approval_required",
+        severity: "urgent",
+        title: "需要人工验证 · Looma",
+        body: String(data.title || data.prompt || "当前任务需要输入验证码或确认信息").slice(0, 96),
+        threadId: String(data.threadId || ""),
+        provider: String(data.provider || ""),
+        requestId: String(data.id || ""),
+        dedupeKey: `human_verify:${data.id || Date.now()}`,
+        createdAtMs: Date.now(),
+      });
+    } catch {}
+  });
+
+  es.addEventListener("profile_auth_updated", (ev) => {
+    try {
+      const data = JSON.parse(ev.data || "{}");
+      if (data.success === false) {
+        const pName = providerName(data.provider);
+        deliverMobileNotice({
+          kind: "model_issue",
+          severity: "urgent",
+          title: `模型鉴权失效 · ${pName}`,
+          body: extractClientErrText(data.error) || "登录状态已失效，请重新登录或切换账号",
+          provider: String(data.provider || ""),
+          dedupeKey: `auth_fail:${data.provider || ""}:${data.profileId || ""}:${Math.floor(Date.now() / 300_000)}`,
+          createdAtMs: Date.now(),
+        });
+      }
+    } catch {}
+  });
+
   es.addEventListener("host_offline", () => {
     state.sseConnected = false;
     setConnDot("error");
     showToast("电脑连接暂时中断，等待重连…");
+    deliverMobileNotice({
+      kind: "model_issue",
+      severity: "urgent",
+      title: "电脑端连接暂时中断 · Looma",
+      body: "正在自动重连，如长时间未恢复请检查电脑端服务或切换线路",
+      dedupeKey: `host_offline:${Math.floor(Date.now() / 120_000)}`,
+      createdAtMs: Date.now(),
+    });
   });
 
   es.addEventListener("thread_prefs_updated", (ev) => {
@@ -5488,6 +6455,8 @@ function connectSse() {
         renderChatHeader();
         scrollChatToBottomIfAuto();
       }
+      const notice = buildFallbackApprovalNotice(request);
+      if (notice) deliverMobileNotice(notice);
     } catch {}
   });
 
@@ -5598,6 +6567,20 @@ function connectSse() {
           state.streamingThought += String(params?.delta || "");
           scheduleLiveTurnRender(64);
         }
+      } else if (method === "error") {
+        const errObj = params?.error || params;
+        const willRetry = params?.willRetry === true;
+        const errText = extractClientErrText(errObj);
+        const isCritical = !willRetry || /only allows codex official clients|401|403|429|rate.?limit|quota|鉴权|限流/i.test(errText);
+        if (isCritical) {
+          triggerClientModelIssue({
+            threadId: tid,
+            provider: evt.provider || "codex",
+            error: errObj,
+            turnId: String(params?.turnId || ""),
+            fallbackTitle: evt.title,
+          });
+        }
       } else if (method === "item/completed") {
         if (isActive) scheduleActiveThreadReload(420, { force: false });
       } else if (method === "turn/completed") {
@@ -5610,6 +6593,7 @@ function connectSse() {
           renderLiveTurn();
           scheduleActiveThreadReload(180, { force: true });
         }
+        triggerClientTurnCompleted(evt, true);
         scheduleRefreshThreads(300);
         void refreshQuotas();
       }
@@ -5665,6 +6649,14 @@ function connectSse() {
       renderThreadList();
     } else if (evt.type === "tool_result") {
       if (isActive) scheduleActiveThreadReload(450, { force: false });
+    } else if (evt.type === "error") {
+      triggerClientModelIssue({
+        threadId: tid,
+        provider: evt.provider || "",
+        error: evt.error || evt.message || `${pName} 模型异常`,
+        turnId: String(evt.turnId || ""),
+        fallbackTitle: evt.title,
+      });
     } else if (evt.type === "turn_completed") {
       state.livePhaseByThread.delete(tid);
       if (isActive) {
@@ -5675,6 +6667,7 @@ function connectSse() {
         renderLiveTurn();
         scheduleActiveThreadReload(180, { force: true });
       }
+      triggerClientTurnCompleted(evt, false);
       scheduleRefreshThreads(300);
       void refreshQuotas();
     }
@@ -6327,6 +7320,163 @@ function bindEvents() {
   });
   $("submitNewTaskBtn")?.addEventListener("click", () => void submitNewTask());
 
+  /* 手机通知设置抽屉 & 悬浮横幅 */
+  $("notifyBtn")?.addEventListener("click", openNotifySheet);
+  $("closeNotifySheetBtn")?.addEventListener("click", closeNotifySheet);
+  $("notifySheetBackdrop")?.addEventListener("click", (e) => {
+    if (e.target === $("notifySheetBackdrop")) closeNotifySheet();
+  });
+  $("notifyMasterSwitch")?.addEventListener("change", async (e) => {
+    const enabled = Boolean(e.target?.checked);
+    await persistNotifyConfig({ enabled });
+    if (enabled) {
+      const perm = getDeviceNotificationPermission();
+      if (perm === "prompt") {
+        await requestDeviceNotificationPermission();
+      }
+      showToast("已开启手机通知");
+    } else {
+      showToast("已关闭手机通知");
+    }
+  });
+  $("notifyGrantBtn")?.addEventListener("click", async () => {
+    const perm = await requestDeviceNotificationPermission();
+    if (perm === "granted") showToast("系统通知权限已开启");
+    else if (perm === "denied") showToast("权限被拒绝，请在手机系统设置中开启", 3000);
+  });
+  $("notifyTaskCompletedSwitch")?.addEventListener("change", (e) => {
+    void persistNotifyConfig({ onTaskCompleted: Boolean(e.target?.checked) });
+  });
+  $("notifyApprovalSwitch")?.addEventListener("change", (e) => {
+    void persistNotifyConfig({ onApprovalRequired: Boolean(e.target?.checked) });
+  });
+  $("notifyModelIssueSwitch")?.addEventListener("change", (e) => {
+    void persistNotifyConfig({ onModelIssue: Boolean(e.target?.checked) });
+  });
+  $("notifyOnlyBgSwitch")?.addEventListener("change", (e) => {
+    void persistNotifyConfig({ onlyWhenBackground: Boolean(e.target?.checked) });
+  });
+  $("notifySoundChip")?.addEventListener("click", () => {
+    void persistNotifyConfig({ sound: !state.notifyPrefs.sound });
+  });
+  $("notifyVibrateChip")?.addEventListener("click", () => {
+    void persistNotifyConfig({ vibrate: !state.notifyPrefs.vibrate });
+  });
+  $("notifyWebhookSwitch")?.addEventListener("change", (e) => {
+    const enabled = Boolean(e.target?.checked);
+    const url = String($("notifyWebhookUrlInput")?.value || state.notifyPrefs.webhook?.url || "").trim();
+    if (enabled && !url) {
+      e.target.checked = false;
+      showToast("请先填写远程推送地址 URL", 2600);
+      $("notifyWebhookUrlInput")?.focus();
+      return;
+    }
+    void persistNotifyConfig({ webhook: { enabled, url } });
+  });
+  $("notifyWebhookPresetRow")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-wh-preset]");
+    if (!btn) return;
+    const preset = btn.dataset.whPreset || "custom";
+    state.notifyPrefs.webhook = { ...(state.notifyPrefs.webhook || {}), preset };
+    renderNotifyWebhookMeta();
+  });
+  $("notifyWebhookSaveBtn")?.addEventListener("click", async () => {
+    const url = String($("notifyWebhookUrlInput")?.value || "").trim();
+    const secret = String($("notifyWebhookSecretInput")?.value || "").trim();
+    const enabled = Boolean($("notifyWebhookSwitch")?.checked && url);
+    if (enabled && !/^https?:\/\//i.test(url)) {
+      showToast("请输入有效的 http:// 或 https:// 地址", 2800);
+      return;
+    }
+    const ok = await persistNotifyConfig({
+      webhook: {
+        enabled,
+        preset: state.notifyPrefs.webhook?.preset || "custom",
+        url,
+        ...(secret ? { secret } : {}),
+      },
+    });
+    if (ok) {
+      if ($("notifyWebhookSecretInput")) $("notifyWebhookSecretInput").value = "";
+      showToast(state.notifyServerSupported ? "推送配置已保存" : "已暂存本地（电脑端重启服务后生效）");
+    }
+  });
+  $("notifyWebhookTestBtn")?.addEventListener("click", async () => {
+    const url = String($("notifyWebhookUrlInput")?.value || state.notifyPrefs.webhook?.url || "").trim();
+    const secret = String($("notifyWebhookSecretInput")?.value || "").trim();
+    if (!url || !/^https?:\/\//i.test(url)) {
+      showToast("请先填写有效的远程推送 URL", 2600);
+      return;
+    }
+    if (!state.notifyServerSupported) {
+      showToast("需先在电脑端重启 Looma 服务后才能发送远程推送", 3200);
+      return;
+    }
+    const btn = $("notifyWebhookTestBtn");
+    btn.disabled = true;
+    btn.textContent = "推送中…";
+    try {
+      const res = await apiPost("/api/notifications/test", {
+        testWebhook: true,
+        webhook: {
+          enabled: true,
+          preset: state.notifyPrefs.webhook?.preset || "custom",
+          url,
+          ...(secret ? { secret } : {}),
+        },
+      });
+      state.notifyLastWebhookStatus = res?.webhookResult || null;
+      renderNotifyWebhookMeta();
+      if (res?.webhookResult?.ok) {
+        showToast("远程测试推送已发送成功");
+      } else {
+        showToast(`远程推送失败：${res?.webhookResult?.detail || "请检查地址"}`, 3400);
+      }
+    } catch (err) {
+      showToast(`远程推送失败：${err.message}`, 3200);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "测试远程推送";
+    }
+  });
+  $("notifyTestBtn")?.addEventListener("click", async () => {
+    if (getDeviceNotificationPermission() === "prompt") {
+      await requestDeviceNotificationPermission();
+    }
+    deliverMobileNotice({
+      kind: "test",
+      severity: "urgent",
+      title: "Looma 通知测试成功",
+      body: "任务完成、权限待审批、模型有问题时都会这样第一时间提醒你。",
+      threadId: state.activeThreadId || "",
+      dedupeKey: `test:${Date.now()}`,
+      createdAtMs: Date.now(),
+    }, { force: true });
+  });
+  $("notifyClearRecentBtn")?.addEventListener("click", () => {
+    state.recentNotices = [];
+    state.unreadNoticeCount = 0;
+    saveRecentNoticesLocal();
+    renderNotifyTrigger();
+    renderNotifyRecentList();
+  });
+  $("notifyRecentList")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-notice-thread]");
+    if (!btn) return;
+    const tid = btn.dataset.noticeThread || "";
+    closeNotifySheet();
+    if (tid) void openThread(tid);
+  });
+  $("noticeBannerMain")?.addEventListener("click", () => {
+    const tid = state.activeBannerNotice?.threadId || "";
+    hideInAppNoticeBanner();
+    if (tid) void openThread(tid);
+  });
+  $("noticeBannerCloseBtn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    hideInAppNoticeBanner();
+  });
+
   /* 连接与原生扫码桥接 */
   $("connectBtn")?.addEventListener("click", openConnSheet);
   $("closeConnSheetBtn")?.addEventListener("click", closeConnSheet);
@@ -6354,6 +7504,19 @@ function bindEvents() {
       void refreshQuotas();
       if (state.activeThreadId) void loadActiveThread(state.activeThreadId, { silent: true });
       if (!state.sseConnected) connectSse();
+      if (state.notifyServerSupported && state.notifyPrefs.enabled && state.lastNoticePollMs > 0) {
+        void apiGet(`/api/notifications/history?since=${state.lastNoticePollMs}&limit=8`)
+          .then((res) => {
+            const list = Array.isArray(res?.notices) ? res.notices : [];
+            if (list.length) {
+              mergeRecentNotices(list);
+              for (const n of list.slice().reverse()) {
+                deliverMobileNotice(n);
+              }
+            }
+          })
+          .catch(() => {});
+      }
       if ($("liveTurnBox")?.querySelector(".agent-cube-canvas")) ensureAgentCubeLoop();
       ensureMobiusLoaderLoop();
     } else {
@@ -6366,6 +7529,7 @@ function bindEvents() {
 async function boot() {
   initTheme();
   bindEvents();
+  initNotifications();
   const hadCache = hydrateCachedThreads();
   if (!hadCache) ensureMobiusLoaderLoop();
   connectSse();

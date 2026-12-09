@@ -1,8 +1,9 @@
-import { common } from '@kit.AbilityKit';
+import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
+import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ConnectionProfile, ConnectionStore } from '../model/ConnectionStore';
@@ -97,6 +98,17 @@ function buildSplashDotSeeds(): Array<SplashDotSeed> {
 
 const SPLASH_DOT_SEEDS: Array<SplashDotSeed> = buildSplashDotSeeds();
 
+interface NativeNoticePayload {
+  id?: string;
+  kind?: string;
+  severity?: string;
+  title?: string;
+  body?: string;
+  threadId?: string;
+  sound?: boolean;
+  vibrate?: boolean;
+}
+
 class HarmonyBridgeProxy {
   private onScan: () => void;
   private onLines: () => void;
@@ -104,6 +116,9 @@ class HarmonyBridgeProxy {
   private onLabel: () => string;
   private onTheme: (isDark: boolean) => void;
   private onDownload: (url: string, fileName: string) => void;
+  private onRequestNotifyPerm: () => void;
+  private onGetNotifyPerm: () => string;
+  private onShowNotify: (payloadJson: string) => void;
 
   constructor(
     onScan: () => void,
@@ -111,7 +126,10 @@ class HarmonyBridgeProxy {
     onReload: () => void,
     onLabel: () => string,
     onTheme: (isDark: boolean) => void,
-    onDownload: (url: string, fileName: string) => void
+    onDownload: (url: string, fileName: string) => void,
+    onRequestNotifyPerm: () => void,
+    onGetNotifyPerm: () => string,
+    onShowNotify: (payloadJson: string) => void
   ) {
     this.onScan = onScan;
     this.onLines = onLines;
@@ -119,6 +137,9 @@ class HarmonyBridgeProxy {
     this.onLabel = onLabel;
     this.onTheme = onTheme;
     this.onDownload = onDownload;
+    this.onRequestNotifyPerm = onRequestNotifyPerm;
+    this.onGetNotifyPerm = onGetNotifyPerm;
+    this.onShowNotify = onShowNotify;
   }
 
   openScanner(): void {
@@ -144,6 +165,18 @@ class HarmonyBridgeProxy {
   downloadFile(url: string, fileName: string): void {
     this.onDownload(url, fileName);
   }
+
+  requestNotificationPermission(): void {
+    this.onRequestNotifyPerm();
+  }
+
+  getNotificationPermission(): string {
+    return this.onGetNotifyPerm();
+  }
+
+  showNotification(payloadJson: string): void {
+    this.onShowNotify(payloadJson);
+  }
 }
 
 @Entry
@@ -152,12 +185,14 @@ struct Index {
   @StorageProp('topRectHeight') topRectHeight: number = 36;
   @StorageProp('bottomRectHeight') bottomRectHeight: number = 24;
   @StorageLink('pendingPairUrl') @Watch('onPendingPairUrlChanged') pendingPairUrl: string = '';
+  @StorageLink('pendingThreadId') @Watch('onPendingThreadIdChanged') pendingThreadId: string = '';
 
   private store: ConnectionStore = new ConnectionStore();
   private webController: webview.WebviewController = new webview.WebviewController();
   private downloadDelegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private downloadSaveTargets: Map<string, string> = new Map<string, string>();
   private pendingDownloadName: string = '';
+  private nextNotificationId: number = 1000;
   private webAttached: boolean = false;
   private pendingLoadUrl: string = '';
   private triedAutoReauthProfileId: string = '';
@@ -207,7 +242,10 @@ struct Index {
     () => { this.reloadCurrent(); },
     () => { return this.activeProfile ? this.activeProfile.label : ''; },
     (isDark: boolean) => { this.applySystemTheme(isDark); },
-    (url: string, fileName: string) => { this.startMediaDownload(url, fileName); }
+    (url: string, fileName: string) => { this.startMediaDownload(url, fileName); },
+    () => { this.requestNotificationEnable(); },
+    () => { return this.getNotificationPermissionState(); },
+    (payloadJson: string) => { this.publishNativeNotification(payloadJson); }
   );
 
   private getAbilityContext(): common.UIAbilityContext {
@@ -248,6 +286,148 @@ struct Index {
       this.pendingPairUrl = '';
       this.handleNewEndpoint(incoming);
     }
+  }
+
+  onPendingThreadIdChanged(): void {
+    this.deliverPendingThreadToWeb();
+  }
+
+  private deliverPendingThreadToWeb(): void {
+    const tid = this.pendingThreadId.trim();
+    if (tid.length === 0 || !this.webAttached || this.currentPageUrl === '' || this.currentPageUrl === 'about:blank') {
+      return;
+    }
+    this.pendingThreadId = '';
+    const script = `window.LoomaOpenThread && window.LoomaOpenThread(${JSON.stringify(tid)});`;
+    try {
+      this.webController.runJavaScript(script).catch(() => {});
+    } catch {
+      // Ignore JS bridge errors if WebView is navigating.
+    }
+  }
+
+  private notifyWebNotificationPermission(status: string): void {
+    if (!this.webAttached) {
+      return;
+    }
+    const script = `window.LoomaNotificationPermissionChanged && window.LoomaNotificationPermissionChanged(${JSON.stringify(status)});`;
+    try {
+      this.webController.runJavaScript(script).catch(() => {});
+    } catch {
+      // Ignore JS bridge errors.
+    }
+  }
+
+  private getNotificationPermissionState(): string {
+    try {
+      return notificationManager.isNotificationEnabledSync() ? 'granted' : 'prompt';
+    } catch {
+      return 'prompt';
+    }
+  }
+
+  private requestNotificationEnable(): void {
+    try {
+      const ctx = this.getAbilityContext();
+      notificationManager.isNotificationEnabled().then((enabled: boolean) => {
+        if (enabled) {
+          this.notifyWebNotificationPermission('granted');
+          return;
+        }
+        notificationManager.requestEnableNotification(ctx).then(() => {
+          this.notifyWebNotificationPermission('granted');
+        }).catch((err: BusinessError) => {
+          hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'requestEnableNotification failed: %{public}d %{public}s', err.code, err.message);
+          const cur = this.getNotificationPermissionState();
+          this.notifyWebNotificationPermission(err.code === 1600004 ? 'denied' : cur);
+        });
+      }).catch(() => {
+        this.notifyWebNotificationPermission(this.getNotificationPermissionState());
+      });
+    } catch (error) {
+      const err = error as BusinessError;
+      hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'requestNotificationEnable error: %{public}s', err.message);
+    }
+  }
+
+  private publishNativeNotification(payloadJson: string): void {
+    let payload: NativeNoticePayload = {};
+    try {
+      payload = JSON.parse(payloadJson) as NativeNoticePayload;
+    } catch {
+      return;
+    }
+    try {
+      if (!notificationManager.isNotificationEnabledSync()) {
+        return;
+      }
+    } catch {
+      return;
+    }
+
+    const title = (payload.title && payload.title.trim().length > 0) ? payload.title.trim() : 'Looma 通知';
+    const body = (payload.body && payload.body.trim().length > 0) ? payload.body.trim() : '请打开 Looma 查看任务状态';
+    const threadId = payload.threadId ? payload.threadId.trim() : '';
+    const isUrgent = payload.severity === 'urgent' || payload.kind === 'approval_required' || payload.kind === 'model_issue';
+    const slotType = isUrgent
+      ? notificationManager.SlotType.SOCIAL_COMMUNICATION
+      : notificationManager.SlotType.SERVICE_INFORMATION;
+    const notifId = ++this.nextNotificationId;
+
+    const ctx = this.getAbilityContext();
+    const bundleName = ctx.abilityInfo ? ctx.abilityInfo.bundleName : 'com.agentremote.harmony';
+    const wantParams: Record<string, Object> = {};
+    if (threadId.length > 0) {
+      wantParams['openThreadId'] = threadId;
+    }
+
+    const agentInfo: wantAgent.WantAgentInfo = {
+      wants: [
+        {
+          bundleName: bundleName,
+          abilityName: 'EntryAbility',
+          parameters: wantParams
+        }
+      ],
+      actionType: wantAgent.OperationType.START_ABILITY,
+      requestCode: notifId,
+      actionFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
+    };
+
+    notificationManager.addSlot(slotType).catch(() => {}).finally(() => {
+      wantAgent.getWantAgent(agentInfo).then((agent: WantAgent) => {
+        const req: notificationManager.NotificationRequest = {
+          id: notifId,
+          notificationSlotType: slotType,
+          tapDismissed: true,
+          wantAgent: agent,
+          content: {
+            notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+            normal: {
+              title: title,
+              text: body
+            }
+          }
+        };
+        notificationManager.publish(req).catch((err: BusinessError) => {
+          hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'publish notification failed: %{public}d %{public}s', err.code, err.message);
+        });
+      }).catch(() => {
+        const fallbackReq: notificationManager.NotificationRequest = {
+          id: notifId,
+          notificationSlotType: slotType,
+          tapDismissed: true,
+          content: {
+            notificationContentType: notificationManager.ContentType.NOTIFICATION_CONTENT_BASIC_TEXT,
+            normal: {
+              title: title,
+              text: body
+            }
+          }
+        };
+        notificationManager.publish(fallbackReq).catch(() => {});
+      });
+    });
   }
 
   private stopSplashCanvasLoop(): void {
@@ -1076,7 +1256,17 @@ struct Index {
               .javaScriptProxy({
                 object: this.nativeBridge,
                 name: 'HarmonyBridge',
-                methodList: ['openScanner', 'openLineManager', 'reloadPage', 'getActiveLabel', 'syncTheme', 'downloadFile'],
+                methodList: [
+                  'openScanner',
+                  'openLineManager',
+                  'reloadPage',
+                  'getActiveLabel',
+                  'syncTheme',
+                  'downloadFile',
+                  'requestNotificationPermission',
+                  'getNotificationPermission',
+                  'showNotification'
+                ],
                 controller: this.webController
               })
               .onControllerAttached(() => {
@@ -1116,6 +1306,7 @@ struct Index {
                   if (event.url !== 'about:blank') {
                     this.splashPageReady = true;
                     this.tryDismissSplash();
+                    this.deliverPendingThreadToWeb();
                   }
                 }
                 try {

@@ -1,12 +1,18 @@
 package com.looma.remote
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -40,6 +46,9 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -47,6 +56,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import org.json.JSONObject
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -56,7 +66,10 @@ class LoomaJsBridge(
     private val onReload: () -> Unit,
     private val onLabel: () -> String,
     private val onTheme: (Boolean) -> Unit,
-    private val onDownload: (String, String) -> Unit
+    private val onDownload: (String, String) -> Unit,
+    private val onRequestNotificationPermission: () -> Unit,
+    private val onGetNotificationPermission: () -> String,
+    private val onShowNotification: (String) -> Unit
 ) {
     @JavascriptInterface
     fun openScanner() = onScan()
@@ -75,6 +88,15 @@ class LoomaJsBridge(
 
     @JavascriptInterface
     fun downloadFile(url: String, fileName: String) = onDownload(url, fileName)
+
+    @JavascriptInterface
+    fun requestNotificationPermission() = onRequestNotificationPermission()
+
+    @JavascriptInterface
+    fun getNotificationPermission(): String = onGetNotificationPermission()
+
+    @JavascriptInterface
+    fun showNotification(payloadJson: String) = onShowNotification(payloadJson)
 }
 
 class MainActivity : AppCompatActivity() {
@@ -101,8 +123,16 @@ class MainActivity : AppCompatActivity() {
     private var splashMinDone: Boolean = false
     private var splashPageReady: Boolean = false
     private var splashDismissed: Boolean = false
+    private var pendingThreadId: String = ""
+    private var nextNotificationId: Int = 2000
 
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        notifyWebNotificationPermission(if (granted) "granted" else "denied")
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -135,6 +165,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = ConnectionStore(this)
+        ensureNotificationChannels()
         WindowCompat.setDecorFitsSystemWindows(window, false)
         applySystemBars(dark = false, splashMode = true)
 
@@ -143,6 +174,10 @@ class MainActivity : AppCompatActivity() {
         setupBackNavigation()
 
         profiles = store.loadProfiles()
+        val incomingThread = intent?.getStringExtra(EXTRA_THREAD_ID)?.trim().orEmpty()
+        if (incomingThread.isNotEmpty()) {
+            pendingThreadId = incomingThread
+        }
         val incomingUrl = extractPairUrl(intent)
         if (incomingUrl.isNotEmpty()) {
             handleIncomingEndpoint(incomingUrl)
@@ -160,6 +195,11 @@ class MainActivity : AppCompatActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        val incomingThread = intent.getStringExtra(EXTRA_THREAD_ID)?.trim().orEmpty()
+        if (incomingThread.isNotEmpty()) {
+            pendingThreadId = incomingThread
+            deliverPendingThreadToWeb()
+        }
         val incomingUrl = extractPairUrl(intent)
         if (incomingUrl.isNotEmpty()) {
             handleIncomingEndpoint(incomingUrl)
@@ -286,7 +326,10 @@ class MainActivity : AppCompatActivity() {
             onReload = { mainHandler.post { reloadCurrentPage() } },
             onLabel = { activeProfile?.label ?: "" },
             onTheme = { dark -> mainHandler.post { applySystemBars(dark, splashMode = false) } },
-            onDownload = { url, fileName -> mainHandler.post { startNativeDownload(url, fileName) } }
+            onDownload = { url, fileName -> mainHandler.post { startNativeDownload(url, fileName) } },
+            onRequestNotificationPermission = { mainHandler.post { requestNativeNotificationPermission() } },
+            onGetNotificationPermission = { getNativeNotificationPermission() },
+            onShowNotification = { payloadJson -> mainHandler.post { showNativeNotification(payloadJson) } }
         )
         // Expose both HarmonyBridge (shared with /m mobile.js) and LoomaBridge
         wv.addJavascriptInterface(bridge, "HarmonyBridge")
@@ -314,6 +357,7 @@ class MainActivity : AppCompatActivity() {
                 if (!url.isNullOrEmpty() && url != "about:blank") {
                     splashPageReady = true
                     tryDismissSplash()
+                    deliverPendingThreadToWeb()
                 }
             }
 
@@ -944,6 +988,111 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    private fun ensureNotificationChannels() {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val urgentChannel = NotificationChannel(
+            CHANNEL_URGENT,
+            "权限审批与模型异常",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "权限待审批、人工确认以及模型报错或额度异常提醒"
+            enableVibration(true)
+        }
+        val doneChannel = NotificationChannel(
+            CHANNEL_COMPLETED,
+            "任务完成提醒",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "AI 任务执行完成或交付成品时的提醒"
+            enableVibration(true)
+        }
+        nm.createNotificationChannel(urgentChannel)
+        nm.createNotificationChannel(doneChannel)
+    }
+
+    private fun getNativeNotificationPermission(): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            return if (granted) "granted" else "prompt"
+        }
+        return if (NotificationManagerCompat.from(this).areNotificationsEnabled()) "granted" else "denied"
+    }
+
+    private fun requestNativeNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                notifyWebNotificationPermission("granted")
+            } else {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else {
+            notifyWebNotificationPermission(getNativeNotificationPermission())
+        }
+    }
+
+    private fun notifyWebNotificationPermission(status: String) {
+        if (!::webView.isInitialized) return
+        val escaped = JSONObject.quote(status)
+        webView.evaluateJavascript(
+            "window.LoomaNotificationPermissionChanged && window.LoomaNotificationPermissionChanged($escaped);",
+            null
+        )
+    }
+
+    private fun deliverPendingThreadToWeb() {
+        val tid = pendingThreadId.trim()
+        if (tid.isEmpty() || !::webView.isInitialized) return
+        val current = webView.url.orEmpty()
+        if (current.isEmpty() || current == "about:blank") return
+        pendingThreadId = ""
+        val escaped = JSONObject.quote(tid)
+        webView.evaluateJavascript(
+            "window.LoomaOpenThread && window.LoomaOpenThread($escaped);",
+            null
+        )
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun showNativeNotification(payloadJson: String) {
+        if (getNativeNotificationPermission() != "granted") return
+        val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
+        val title = obj.optString("title", "Looma 通知").trim().ifEmpty { "Looma 通知" }
+        val body = obj.optString("body", "").trim().ifEmpty { "请打开 Looma 查看任务状态" }
+        val kind = obj.optString("kind", "task_completed")
+        val severity = obj.optString("severity", "normal")
+        val threadId = obj.optString("threadId", "").trim()
+        val isUrgent = severity == "urgent" || kind == "approval_required" || kind == "model_issue"
+        val channelId = if (isUrgent) CHANNEL_URGENT else CHANNEL_COMPLETED
+        val notifId = ++nextNotificationId
+
+        val tapIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (threadId.isNotEmpty()) putExtra(EXTRA_THREAD_ID, threadId)
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pendingIntent = PendingIntent.getActivity(this, notifId, tapIntent, piFlags)
+
+        val builder = NotificationCompat.Builder(this, channelId)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle(title)
+            .setContentText(body)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
+            .setAutoCancel(true)
+            .setContentIntent(pendingIntent)
+            .setPriority(if (isUrgent) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+
+        runCatching {
+            NotificationManagerCompat.from(this).notify(notifId, builder.build())
+        }
+    }
+
     private fun startNativeDownload(rawUrl: String, suggestedName: String) {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return
@@ -1017,5 +1166,8 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val USER_AGENT = "Looma/1.0 (AgentRemote; Android; Mobile)"
+        private const val EXTRA_THREAD_ID = "openThreadId"
+        private const val CHANNEL_URGENT = "looma_alerts_urgent"
+        private const val CHANNEL_COMPLETED = "looma_alerts_completed"
     }
 }

@@ -25,6 +25,13 @@ export default class EntryAbility extends UIAbility {
         AppStorage.setOrCreate<string>('pendingPairUrl', incoming);
       }
     }
+    if (want && want.parameters && typeof want.parameters['openThreadId'] === 'string') {
+      const threadId = (want.parameters['openThreadId'] as string).trim();
+      if (threadId.length > 0) {
+        hilog.info(LOG_DOMAIN, LOG_TAG, 'Received incoming openThreadId via notification Want');
+        AppStorage.setOrCreate<string>('pendingThreadId', threadId);
+      }
+    }
   }
 
   onDestroy(): void {

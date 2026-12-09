@@ -4874,6 +4874,10 @@ export class ProviderHub {
     return this.#metaStore.listThreads();
   }
 
+  getCachedThreadTitle(threadId = "") {
+    return this.#threadTitleCache.get(String(threadId || "")) || "";
+  }
+
   async setThreadTask(compositeId, taskId = "") {
     if (!compositeId) return null;
     const meta = await this.#metaStore.setThreadTask(compositeId, taskId);

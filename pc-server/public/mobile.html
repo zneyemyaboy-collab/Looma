@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m19" />
-  <link rel="stylesheet" href="/mobile.css?v=20261209m37" />
+  <link rel="stylesheet" href="/mobile.css?v=20261209m38" />
 </head>
 <body>
   <div id="app" class="app">
@@ -37,6 +37,10 @@
           <h1 class="header-title">任务</h1>
         </div>
         <div class="header-right">
+          <button type="button" id="notifyBtn" class="icon-btn notify-icon-btn" aria-label="手机通知设置" title="手机通知">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span id="notifyBadgeDot" class="notify-badge-dot" hidden></span>
+          </button>
           <button type="button" id="quotaBtn" class="icon-btn quota-icon-btn" aria-label="额度与余额" title="额度与余额">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4-4"/><path d="M16 17h5M18.5 14.5v5"/></svg>
             <span id="quotaAlertDot" class="quota-alert-dot" hidden></span>
@@ -286,6 +290,124 @@
       </div>
     </div>
 
+    <!-- 手机通知设置与提醒记录抽屉 -->
+    <div id="notifySheetBackdrop" class="sheet-backdrop" hidden>
+      <div class="sheet-panel sheet-scrollable" role="dialog" aria-modal="true" aria-label="手机通知设置">
+        <div class="sheet-handle"></div>
+        <div class="sheet-head">
+          <h2>手机通知</h2>
+          <button type="button" id="closeNotifySheetBtn" class="text-btn">完成</button>
+        </div>
+
+        <div class="notify-master-card">
+          <div class="notify-row-main">
+            <div class="notify-row-title">开启手机通知</div>
+            <div id="notifyPermSub" class="notify-row-desc">在任务完成、需要审批或模型异常时及时提醒</div>
+          </div>
+          <label class="switch-ctrl" aria-label="开启手机通知">
+            <input type="checkbox" id="notifyMasterSwitch" />
+            <span class="switch-slider"></span>
+          </label>
+        </div>
+
+        <div id="notifyPermBar" class="notify-perm-bar" hidden>
+          <span id="notifyPermBadge" class="notify-perm-text"></span>
+          <button type="button" id="notifyGrantBtn" class="inline-accent-btn" hidden>授予系统权限</button>
+        </div>
+
+        <div id="notifyEventsCard" class="notify-group-card">
+          <div class="notify-row">
+            <div class="notify-row-main">
+              <div class="notify-row-title">任务完成</div>
+              <div class="notify-row-desc">AI 完成本轮执行或交付结果时提醒</div>
+            </div>
+            <label class="switch-ctrl" aria-label="任务完成通知">
+              <input type="checkbox" id="notifyTaskCompletedSwitch" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="notify-row">
+            <div class="notify-row-main">
+              <div class="notify-row-title">权限待审批</div>
+              <div class="notify-row-desc">需授权执行命令、改文件或确认选项时立即提醒</div>
+            </div>
+            <label class="switch-ctrl" aria-label="权限待审批通知">
+              <input type="checkbox" id="notifyApprovalSwitch" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="notify-row">
+            <div class="notify-row-main">
+              <div class="notify-row-title">模型有问题</div>
+              <div class="notify-row-desc">模型报错、限流冷却、鉴权失效、额度告急或断联时提醒</div>
+            </div>
+            <label class="switch-ctrl" aria-label="模型异常通知">
+              <input type="checkbox" id="notifyModelIssueSwitch" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+        </div>
+
+        <div class="notify-group-card">
+          <div class="notify-row">
+            <div class="notify-row-main">
+              <div class="notify-row-title">仅离开当前对话时提醒</div>
+              <div class="notify-row-desc">正看着当前任务回复时不重复弹系统通知</div>
+            </div>
+            <label class="switch-ctrl" aria-label="仅离开当前对话时提醒">
+              <input type="checkbox" id="notifyOnlyBgSwitch" checked />
+              <span class="switch-slider"></span>
+            </label>
+          </div>
+          <div class="notify-feedback-row">
+            <span class="notify-row-desc">提醒方式</span>
+            <div class="notify-chip-group">
+              <button type="button" id="notifySoundChip" class="dir-chip is-active" aria-pressed="true">提示音</button>
+              <button type="button" id="notifyVibrateChip" class="dir-chip is-active" aria-pressed="true">震动</button>
+            </div>
+          </div>
+        </div>
+
+        <details id="notifyWebhookDetails" class="notify-webhook-box">
+          <summary class="notify-webhook-summary">
+            <span>熄屏 / 杀后台直推（可选）</span>
+            <span id="notifyWebhookStateTag" class="notify-webhook-tag">未启用</span>
+          </summary>
+          <div class="notify-webhook-body">
+            <p class="sheet-desc notify-webhook-intro">App 在前台或后台存活时自动发手机系统通知；若希望息屏或彻底划掉 App 后仍能通过微信 / 飞书 / 钉钉 / ntfy 秒收通知，可配置电脑端推送通道。</p>
+            <div class="notify-row is-compact">
+              <div class="notify-row-main">
+                <div class="notify-row-title">启用电脑端远程推送</div>
+              </div>
+              <label class="switch-ctrl" aria-label="启用电脑端远程推送">
+                <input type="checkbox" id="notifyWebhookSwitch" />
+                <span class="switch-slider"></span>
+              </label>
+            </div>
+            <div id="notifyWebhookPresetRow" class="dir-chips"></div>
+            <input type="url" id="notifyWebhookUrlInput" class="sheet-input" placeholder="粘贴推送 Webhook 地址，例如 https://sctapi.ftqq.com/..." autocomplete="off" />
+            <div id="notifyWebhookHint" class="notify-webhook-hint"></div>
+            <input type="password" id="notifyWebhookSecretInput" class="sheet-input" placeholder="可选：加签密钥 / Token（钉钉、飞书或自定义接口）" autocomplete="off" />
+            <div class="notify-webhook-actions">
+              <button type="button" id="notifyWebhookSaveBtn" class="secondary-full-btn">保存推送配置</button>
+              <button type="button" id="notifyWebhookTestBtn" class="secondary-full-btn">测试远程推送</button>
+            </div>
+            <div id="notifyWebhookStatusLine" class="notify-webhook-status" hidden></div>
+          </div>
+        </details>
+
+        <button type="button" id="notifyTestBtn" class="secondary-full-btn">发送测试通知</button>
+
+        <div id="notifyRecentWrap" class="notify-recent-wrap" hidden>
+          <div class="field-label-row">
+            <span class="field-label">最近提醒</span>
+            <button type="button" id="notifyClearRecentBtn" class="inline-accent-btn">清空</button>
+          </div>
+          <div id="notifyRecentList" class="notify-recent-list"></div>
+        </div>
+      </div>
+    </div>
+
     <!-- 极简连接/刷新弹窗 -->
     <div id="connSheetBackdrop" class="sheet-backdrop" hidden>
       <div class="sheet-panel" role="dialog" aria-modal="true" aria-label="连接状态">
@@ -336,8 +458,20 @@
       <div id="filePreviewBody" class="file-viewer-body"></div>
     </div>
 
+    <!-- 应用内顶部悬浮通知横幅 -->
+    <div id="noticeBanner" class="notice-banner" hidden role="status" aria-live="polite">
+      <div class="notice-banner-main" id="noticeBannerMain">
+        <span id="noticeBannerIcon" class="notice-banner-icon" aria-hidden="true"></span>
+        <div class="notice-banner-copy">
+          <div id="noticeBannerTitle" class="notice-banner-title"></div>
+          <div id="noticeBannerBody" class="notice-banner-body"></div>
+        </div>
+      </div>
+      <button type="button" id="noticeBannerCloseBtn" class="notice-banner-close" aria-label="关闭通知">×</button>
+    </div>
+
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="/mobile.js?v=20261209m37"></script>
+  <script type="module" src="/mobile.js?v=20261209m38"></script>
 </body>
 </html>
