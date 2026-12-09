@@ -111,6 +111,9 @@ function readAntigravityOauthFingerprint(appDataDir = "") {
   }).join("|");
 }
 
+const AGY_AUTH_WATCH_INTERVAL_MS = 15_000;
+const AGY_CLIENT_IDLE_TTL_MS = 15 * 60_000;
+
 export class AntigravityProvider {
   id = "antigravity";
   label = "Antigravity";
@@ -118,6 +121,10 @@ export class AntigravityProvider {
   #profiles = [];
   #clients = new Map();
   #clientTokenStamps = new Map();
+  #clientHomes = new Map();
+  #clientLastUsedAt = new Map();
+  #pendingAuthRecycleKeys = new Set();
+  #clientWatchTimer = null;
   #activePrompts = new Map();
   #preparingSessions = new Set();
   #recentlyEndedPrompts = new Map();
@@ -231,19 +238,19 @@ export class AntigravityProvider {
     }
     const profile = await this.#getProfile(profileId);
     const resolvedProfileId = profile.id;
+    const nowMs = Date.now();
     const key = this.#clientKey(resolvedProfileId, Boolean(skipPermissions));
     const tokenStamp = readAntigravityOauthFingerprint(profile.home);
     const existing = this.#clients.get(key);
     if (existing) {
       const prevStamp = this.#clientTokenStamps.get(key) ?? "";
-      if (tokenStamp && prevStamp && tokenStamp !== prevStamp && this.#activePrompts.size === 0 && this.#preparingSessions.size === 0) {
-        this.#clients.delete(key);
-        this.#clientTokenStamps.delete(key);
-        for (const [sessKey, mappedClient] of this.#sessionClients.entries()) {
-          if (mappedClient === existing) this.#sessionClients.delete(sessKey);
-        }
-        await existing.close().catch(() => {});
+      const tokenChanged = Boolean(tokenStamp && prevStamp && tokenStamp !== prevStamp);
+      const isIdle = this.#activePrompts.size === 0 && this.#preparingSessions.size === 0;
+      if ((tokenChanged || this.#pendingAuthRecycleKeys.has(key)) && isIdle) {
+        await this.#disposeClientKey(key);
       } else {
+        if (tokenChanged) this.#pendingAuthRecycleKeys.add(key);
+        this.#clientLastUsedAt.set(key, nowMs);
         return existing;
       }
     }
@@ -264,7 +271,72 @@ export class AntigravityProvider {
     });
     this.#clients.set(key, client);
     this.#clientTokenStamps.set(key, tokenStamp);
+    this.#clientHomes.set(key, profile.home);
+    this.#clientLastUsedAt.set(key, nowMs);
+    this.#pendingAuthRecycleKeys.delete(key);
+    this.#ensureClientWatchTimer();
     return client;
+  }
+
+  async #disposeClientKey(key) {
+    const client = this.#clients.get(key);
+    this.#clients.delete(key);
+    this.#clientTokenStamps.delete(key);
+    this.#clientHomes.delete(key);
+    this.#clientLastUsedAt.delete(key);
+    this.#pendingAuthRecycleKeys.delete(key);
+    if (client) {
+      for (const [sessKey, mappedClient] of this.#sessionClients.entries()) {
+        if (mappedClient === client) this.#sessionClients.delete(sessKey);
+      }
+      await client.close().catch(() => {});
+    }
+    if (this.#clients.size === 0) {
+      this.#stopClientWatchTimer();
+    }
+  }
+
+  #ensureClientWatchTimer() {
+    if (this.#closed || this.#clientWatchTimer || this.#clients.size === 0) return;
+    this.#clientWatchTimer = setInterval(() => {
+      void this.#checkAndRecycleStaleClients();
+    }, AGY_AUTH_WATCH_INTERVAL_MS);
+    if (typeof this.#clientWatchTimer.unref === "function") {
+      this.#clientWatchTimer.unref();
+    }
+  }
+
+  #stopClientWatchTimer() {
+    if (!this.#clientWatchTimer) return;
+    clearInterval(this.#clientWatchTimer);
+    this.#clientWatchTimer = null;
+  }
+
+  async #checkAndRecycleStaleClients() {
+    if (this.#closed || this.#clients.size === 0) {
+      this.#stopClientWatchTimer();
+      return;
+    }
+    const nowMs = Date.now();
+    const isIdle = this.#activePrompts.size === 0 && this.#preparingSessions.size === 0;
+    const toDispose = [];
+    for (const key of this.#clients.keys()) {
+      const home = this.#clientHomes.get(key) || "";
+      const prevStamp = this.#clientTokenStamps.get(key) ?? "";
+      const curStamp = home ? readAntigravityOauthFingerprint(home) : "";
+      const tokenChanged = Boolean(curStamp && prevStamp && curStamp !== prevStamp);
+      if (tokenChanged) {
+        this.#pendingAuthRecycleKeys.add(key);
+      }
+      const lastUsedAt = this.#clientLastUsedAt.get(key) || nowMs;
+      const idleExpired = (nowMs - lastUsedAt) >= AGY_CLIENT_IDLE_TTL_MS;
+      if (isIdle && (tokenChanged || this.#pendingAuthRecycleKeys.has(key) || idleExpired)) {
+        toDispose.push(key);
+      }
+    }
+    for (const key of toDispose) {
+      await this.#disposeClientKey(key);
+    }
   }
 
   #handleSessionUpdate(profileId, params) {
@@ -1128,6 +1200,12 @@ export class AntigravityProvider {
       if (this.#activePrompts.get(rawId) === activeEntry) {
         this.#activePrompts.delete(rawId);
       }
+      if (activeEntry?.clientKey && this.#clientLastUsedAt.has(activeEntry.clientKey)) {
+        this.#clientLastUsedAt.set(activeEntry.clientKey, Date.now());
+      }
+      if (this.#pendingAuthRecycleKeys.size > 0 && this.#activePrompts.size === 0 && this.#preparingSessions.size === 0) {
+        void this.#checkAndRecycleStaleClients();
+      }
       this.#recordEndedPrompt(profile, rawId, { interrupted: status === "interrupted" });
       this.#onEvent({
         type: "turn_completed",
@@ -1345,21 +1423,29 @@ export class AntigravityProvider {
 
   async recycleIdleClients() {
     if (this.#closed || this.#activePrompts.size > 0) return;
+    this.#stopClientWatchTimer();
     for (const client of this.#clients.values()) {
       await client.close().catch(() => {});
     }
     this.#clients.clear();
     this.#clientTokenStamps.clear();
+    this.#clientHomes.clear();
+    this.#clientLastUsedAt.clear();
+    this.#pendingAuthRecycleKeys.clear();
     this.#sessionClients.clear();
   }
 
   async close() {
     this.#closed = true;
+    this.#stopClientWatchTimer();
     for (const client of this.#clients.values()) {
       await client.close();
     }
     this.#clients.clear();
     this.#clientTokenStamps.clear();
+    this.#clientHomes.clear();
+    this.#clientLastUsedAt.clear();
+    this.#pendingAuthRecycleKeys.clear();
     this.#activePrompts.clear();
     this.#recentlyEndedPrompts.clear();
     this.#legacyProfiles.clear();

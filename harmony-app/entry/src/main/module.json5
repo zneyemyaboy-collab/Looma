@@ -37,6 +37,113 @@
             "actions": [
               "ohos.want.action.home"
             ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.sendData"
+            ],
+            "uris": [
+              {
+                "type": "text/plain"
+              },
+              {
+                "scheme": "file",
+                "utd": "general.plain-text",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "general.image",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "general.video",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "general.audio",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "com.adobe.pdf",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "general.zip-archive",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "general.object",
+                "maxFileSupported": 10
+              }
+            ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "utd": "general.image",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "com.adobe.pdf",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "org.openxmlformats.presentationml.presentation",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "com.microsoft.powerpoint.ppt",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "org.openxmlformats.wordprocessingml.document",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "com.microsoft.word.doc",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "org.openxmlformats.spreadsheetml.sheet",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "com.microsoft.excel.xls",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "general.zip-archive",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "general.plain-text",
+                "maxFileSupported": 10
+              },
+              {
+                "scheme": "file",
+                "utd": "general.html",
+                "maxFileSupported": 10
+              }
+            ]
           }
         ]
       }

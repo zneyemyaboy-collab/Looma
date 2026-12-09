@@ -65,6 +65,7 @@ import { buildFollowUpContextFromThread, extractHeuristicFollowUpNote } from "./
 import { IqBenchService } from "./iq-bench-service.mjs";
 import { renderIqBenchShareHtml } from "./iq-bench-share-html.mjs";
 import { SpritePhoneArchive } from "./sprite-phone-archive.mjs";
+import { WeChatImportService } from "./wechat-import-service.mjs";
 
 function sendIqShareHtmlResponse(response, run, method = "GET") {
   const isHead = String(method || "GET").toUpperCase() === "HEAD";
@@ -455,6 +456,8 @@ export async function createAgentControlServer({
     onNotice: (notice) => broadcastSse("mobile_notice", { notice }),
   });
   await notificationService.load();
+
+  const wechatImportService = new WeChatImportService({ dataDir });
 
   const usageAnalytics = new UsageAnalyticsStore({
     dataDir,
@@ -3337,6 +3340,14 @@ export async function createAgentControlServer({
         sendJson(response, 200, {
           notices: notificationService.listRecent({ since, limit }),
         }, { requestId });
+        return;
+      }
+
+      if (pathname === "/api/wechat/capture" && request.method === "POST") {
+        const body = await readJsonBody(request).catch(() => ({}));
+        const mode = String(body?.mode || "window").trim().toLowerCase() === "clipboard" ? "clipboard" : "window";
+        const result = await wechatImportService.captureFromDesktop({ mode });
+        sendJson(response, 200, result, { requestId });
         return;
       }
 

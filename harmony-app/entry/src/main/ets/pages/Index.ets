@@ -1,4 +1,5 @@
 import { common, wantAgent, WantAgent } from '@kit.AbilityKit';
+import { util } from '@kit.ArkTS';
 import { window } from '@kit.ArkUI';
 import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
@@ -119,6 +120,9 @@ class HarmonyBridgeProxy {
   private onRequestNotifyPerm: () => void;
   private onGetNotifyPerm: () => string;
   private onShowNotify: (payloadJson: string) => void;
+  private onConsumeShare: () => string;
+  private onReadShareChunk: (token: string, offset: number, length: number) => string;
+  private onReleaseShareFiles: (tokensJson: string) => void;
 
   constructor(
     onScan: () => void,
@@ -129,7 +133,10 @@ class HarmonyBridgeProxy {
     onDownload: (url: string, fileName: string) => void,
     onRequestNotifyPerm: () => void,
     onGetNotifyPerm: () => string,
-    onShowNotify: (payloadJson: string) => void
+    onShowNotify: (payloadJson: string) => void,
+    onConsumeShare: () => string,
+    onReadShareChunk: (token: string, offset: number, length: number) => string,
+    onReleaseShareFiles: (tokensJson: string) => void
   ) {
     this.onScan = onScan;
     this.onLines = onLines;
@@ -140,6 +147,9 @@ class HarmonyBridgeProxy {
     this.onRequestNotifyPerm = onRequestNotifyPerm;
     this.onGetNotifyPerm = onGetNotifyPerm;
     this.onShowNotify = onShowNotify;
+    this.onConsumeShare = onConsumeShare;
+    this.onReadShareChunk = onReadShareChunk;
+    this.onReleaseShareFiles = onReleaseShareFiles;
   }
 
   openScanner(): void {
@@ -177,6 +187,18 @@ class HarmonyBridgeProxy {
   showNotification(payloadJson: string): void {
     this.onShowNotify(payloadJson);
   }
+
+  consumePendingShare(): string {
+    return this.onConsumeShare();
+  }
+
+  readSharedFileChunk(token: string, offset: number, length: number): string {
+    return this.onReadShareChunk(token, offset, length);
+  }
+
+  releaseSharedFiles(tokensJson: string): void {
+    this.onReleaseShareFiles(tokensJson);
+  }
 }
 
 @Entry
@@ -186,6 +208,8 @@ struct Index {
   @StorageProp('bottomRectHeight') bottomRectHeight: number = 24;
   @StorageLink('pendingPairUrl') @Watch('onPendingPairUrlChanged') pendingPairUrl: string = '';
   @StorageLink('pendingThreadId') @Watch('onPendingThreadIdChanged') pendingThreadId: string = '';
+  @StorageLink('pendingSharePayload') @Watch('onPendingSharePayloadChanged') pendingSharePayload: string = '';
+  private base64Helper: util.Base64Helper = new util.Base64Helper();
 
   private store: ConnectionStore = new ConnectionStore();
   private webController: webview.WebviewController = new webview.WebviewController();
@@ -245,7 +269,10 @@ struct Index {
     (url: string, fileName: string) => { this.startMediaDownload(url, fileName); },
     () => { this.requestNotificationEnable(); },
     () => { return this.getNotificationPermissionState(); },
-    (payloadJson: string) => { this.publishNativeNotification(payloadJson); }
+    (payloadJson: string) => { this.publishNativeNotification(payloadJson); },
+    () => { return this.consumePendingSharePayload(); },
+    (token: string, offset: number, length: number) => { return this.readStagedSharedFileChunk(token, offset, length); },
+    (tokensJson: string) => { this.releaseStagedSharedFiles(tokensJson); }
   );
 
   private getAbilityContext(): common.UIAbilityContext {
@@ -290,6 +317,89 @@ struct Index {
 
   onPendingThreadIdChanged(): void {
     this.deliverPendingThreadToWeb();
+  }
+
+  onPendingSharePayloadChanged(): void {
+    this.notifyWebPendingShare();
+  }
+
+  private notifyWebPendingShare(): void {
+    if (this.pendingSharePayload.trim().length === 0 || !this.webAttached || this.currentPageUrl === '' || this.currentPageUrl === 'about:blank') {
+      return;
+    }
+    const script = 'window.LoomaImportPendingShare && window.LoomaImportPendingShare();';
+    try {
+      this.webController.runJavaScript(script).catch(() => {});
+    } catch {
+      // Ignore JS bridge errors while WebView navigates.
+    }
+  }
+
+  private isValidShareToken(token: string): boolean {
+    return /^sh_[0-9_]{6,48}$/.test(token);
+  }
+
+  private consumePendingSharePayload(): string {
+    const raw = this.pendingSharePayload.trim();
+    if (raw.length === 0) {
+      return '';
+    }
+    this.pendingSharePayload = '';
+    return raw;
+  }
+
+  private readStagedSharedFileChunk(token: string, offset: number, length: number): string {
+    const cleanToken = (token || '').trim();
+    if (!this.isValidShareToken(cleanToken)) {
+      return '';
+    }
+    const safeOffset = Math.max(0, Math.floor(offset));
+    const safeLen = Math.max(0, Math.min(1024 * 1024, Math.floor(length)));
+    if (safeLen <= 0) {
+      return '';
+    }
+    const ctx = this.getAbilityContext();
+    const targetPath = `${ctx.filesDir}/shared_inbox/${cleanToken}.bin`;
+    let file: fileIo.File | null = null;
+    try {
+      file = fileIo.openSync(targetPath, fileIo.OpenMode.READ_ONLY);
+      const buf = new ArrayBuffer(safeLen);
+      const readLen = fileIo.readSync(file.fd, buf, { offset: safeOffset, length: safeLen });
+      if (readLen <= 0) {
+        return '';
+      }
+      const view = new Uint8Array(buf, 0, readLen);
+      return this.base64Helper.encodeToStringSync(view);
+    } catch {
+      return '';
+    } finally {
+      if (file !== null) {
+        try { fileIo.closeSync(file); } catch {}
+      }
+    }
+  }
+
+  private releaseStagedSharedFiles(tokensJson: string): void {
+    try {
+      const parsed = JSON.parse(tokensJson) as string[];
+      if (!Array.isArray(parsed)) {
+        return;
+      }
+      const ctx = this.getAbilityContext();
+      for (let i = 0; i < parsed.length; i++) {
+        const tk = typeof parsed[i] === 'string' ? parsed[i].trim() : '';
+        if (!this.isValidShareToken(tk)) {
+          continue;
+        }
+        try {
+          fileIo.unlinkSync(`${ctx.filesDir}/shared_inbox/${tk}.bin`);
+        } catch {
+          // Ignore missing staged file.
+        }
+      }
+    } catch {
+      // Ignore malformed JSON.
+    }
   }
 
   private deliverPendingThreadToWeb(): void {
@@ -1265,7 +1375,10 @@ struct Index {
                   'downloadFile',
                   'requestNotificationPermission',
                   'getNotificationPermission',
-                  'showNotification'
+                  'showNotification',
+                  'consumePendingShare',
+                  'readSharedFileChunk',
+                  'releaseSharedFiles'
                 ],
                 controller: this.webController
               })
@@ -1307,6 +1420,7 @@ struct Index {
                     this.splashPageReady = true;
                     this.tryDismissSplash();
                     this.deliverPendingThreadToWeb();
+                    this.notifyWebPendingShare();
                   }
                 }
                 try {

@@ -4162,3 +4162,180 @@ button, input, textarea, select {
   background: var(--surface-pill);
   color: var(--text);
 }
+
+/* 导入微信需求弹层（方案 B + C） */
+.label-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.inline-toggle-chip {
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.inline-toggle-chip.is-active {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+}
+
+.ctrl-chip.is-wx-import {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 65%, var(--surface-subtle));
+}
+
+.wx-capture-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 13px;
+  border-radius: 14px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.wx-capture-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.wx-capture-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.wx-capture-sub {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.wx-capture-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.wx-capture-status {
+  font-size: 12px;
+  line-height: 1.48;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--text-secondary);
+}
+
+.wx-capture-status.is-ok {
+  border-color: color-mix(in srgb, var(--status-ok, #2f855a) 38%, var(--border));
+  color: var(--text);
+}
+
+.wx-capture-status.is-warn {
+  border-color: color-mix(in srgb, var(--status-wait, #c07a1c) 45%, var(--border));
+  color: var(--text);
+}
+
+.wx-textarea {
+  min-height: 126px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.wx-parse-meta {
+  font-size: 12px;
+  color: var(--accent);
+  margin-top: 2px;
+}
+
+.wx-captured-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wx-captured-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+}
+
+.wx-captured-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.wx-captured-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.wx-captured-size {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.wx-captured-rm {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 17px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.wx-tip-box {
+  margin-top: 4px;
+  border-radius: 11px;
+  border: 1px dashed var(--border);
+  padding: 8px 11px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.wx-tip-box summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  font-weight: 500;
+}
+
+.wx-tip-box p {
+  margin: 6px 0 0;
+}
+
+.wx-submit-row {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.wx-submit-row > button {
+  flex: 1;
+}

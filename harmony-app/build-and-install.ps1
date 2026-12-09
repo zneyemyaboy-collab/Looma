@@ -45,6 +45,7 @@ if (-not $InstallOnly) {
   try {
     Write-Host '正在编译并打包鸿蒙 .hap 安装包...' -ForegroundColor Green
     & $Hvigorw assembleHap --mode module -p product=default --no-daemon --no-parallel
+    if ($LASTEXITCODE -ne 0) { throw "hvigorw 编译失败 (ExitCode=$LASTEXITCODE)" }
   } finally {
     Pop-Location
   }
@@ -80,5 +81,6 @@ if (-not $BuildOnly) {
   $targetId = $targets[0]
   Write-Host "正在通过 hdc 安装到你的鸿蒙 7.0 手机 ($targetId)..." -ForegroundColor Green
   & $Hdc -t $targetId install -r $OutHap
+  if ($LASTEXITCODE -ne 0) { throw "hdc 安装失败 (ExitCode=$LASTEXITCODE)" }
   Write-Host '[完成] Looma 已安装到你的华为鸿蒙 7.0 手机！' -ForegroundColor Green
 }
