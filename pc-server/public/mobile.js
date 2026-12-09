@@ -1138,6 +1138,10 @@ function isPlausibleMdLinkTarget(target, { fromAngle = false } = {}) {
   return /[\\/.:#]/.test(s);
 }
 
+const SOURCE_HTML_DIR_RE = /(?:^|[\\/])(?:src|public|tests?|__tests__|spec|scripts|lib|components|pages|views|templates|layouts|entry|app|android-app|harmony-app|pc-server|node_modules|\.github)[\\/]/i;
+const SOURCE_HTML_NAME_RE = /^(?:index|mobile|desktop|app|main|404|500|error|loaders-showcase|template|layout|popup|options|background|devtools)\.html?$/i;
+const EXPLICIT_ATTACHMENT_LABEL_RE = /^(?:下载|附件|导出|获取|点击下载|保存|download\b|attachment\b)/i;
+
 function isLikelyLocalFileRef(rawTarget) {
   const { cleanTarget } = splitLocalFileAnchor(rawTarget);
   if (!cleanTarget) return false;
@@ -1148,6 +1152,45 @@ function isLikelyLocalFileRef(rawTarget) {
   const base = shortenLocalPathLabel(localPath);
   if (!base || base.startsWith(".")) return false;
   return /\.[a-zA-Z0-9][a-zA-Z0-9_-]{0,11}$/.test(base);
+}
+
+function shouldAutoPromoteFileCard(rawTarget, { label = "", explicit = false } = {}) {
+  if (explicit) return true;
+  const { cleanTarget, lineAnchor } = splitLocalFileAnchor(rawTarget);
+  if (!cleanTarget || lineAnchor) return false;
+  if (/^(?:https?:|mailto:|tel:|data:|javascript:|#)/i.test(cleanTarget)) return false;
+  if (/[\\/]$/.test(cleanTarget)) return false;
+  const localPath = normalizeLocalMediaPath(cleanTarget);
+  if (!localPath || BLOCKED_LOCAL_FILE_RE.test(localPath)) return false;
+  if (MEDIA_EXT_RE.test(localPath)) {
+    if (/\.ico$/i.test(localPath)) return false;
+    if (/\.svg$/i.test(localPath) && SOURCE_HTML_DIR_RE.test(localPath)) return false;
+    return true;
+  }
+  const cleanLabel = String(label || "").trim();
+  if (cleanLabel && EXPLICIT_ATTACHMENT_LABEL_RE.test(cleanLabel)) {
+    return isLikelyLocalFileRef(cleanTarget);
+  }
+  if (!DELIVERABLE_BARE_EXT_RE.test(localPath)) return false;
+  if (/\.html?$/i.test(localPath)) {
+    const base = shortenLocalPathLabel(localPath);
+    if (SOURCE_HTML_NAME_RE.test(base) || SOURCE_HTML_DIR_RE.test(localPath)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildPromotedMediaPathSet(mediaItems) {
+  const set = new Set();
+  if (!Array.isArray(mediaItems) || !mediaItems.length) return set;
+  for (const item of mediaItems) {
+    if (!item || item.verifyRequired) continue;
+    const fp = String(item.filePath || "").trim();
+    if (!fp) continue;
+    set.add(fp.replace(/\\/g, "/").toLowerCase());
+  }
+  return set;
 }
 
 function buildMediaUrls(rawTarget, threadId, opts = {}) {
@@ -1253,7 +1296,7 @@ function extractMediaFromText(rawText, threadId) {
   }
   let prose = nonUploadLines.join("\n");
 
-  // 1. Markdown 图片、媒体或本地文件链接 ![alt](target) / [label](target)（支持含空格与括号的路径）
+  // 1. Markdown 图片、媒体或本地可交付文件链接 ![alt](target) / [label](target)（源码/配置引用保留行内胶囊，不刷屏弹出底部附件卡）
   prose = prose.replace(MD_LINK_RE, (full, _bang = "", label = "", angleTarget = "", plainTarget = "") => {
     const target = String(angleTarget || plainTarget || "").trim();
     if (!isPlausibleMdLinkTarget(target, { fromAngle: Boolean(angleTarget) })) {
@@ -1261,26 +1304,24 @@ function extractMediaFromText(rawText, threadId) {
     }
     const cleanLabel = String(label || "").trim().replace(/^`([^`]+)`$/, "$1");
     const cleanNoQuery = target.split(/[?#]/)[0];
-    const isMedia = MEDIA_EXT_RE.test(cleanNoQuery) || /^data:image\//i.test(target);
-    if (isMedia) {
+    const isImgSyntax = _bang === "!";
+    const isRemoteMedia = /^https?:\/\/|^data:image\//i.test(target) && (MEDIA_EXT_RE.test(cleanNoQuery) || /^data:image\//i.test(target));
+    if (isImgSyntax || isRemoteMedia) {
       push(target, { label: cleanLabel });
       return " ";
     }
     if (/^(?:打开|查看|定位|进入|浏览).*(?:目录|文件夹|路径|本地|资源管理器)$/.test(cleanLabel)) {
       return " ";
     }
-    const { lineAnchor } = splitLocalFileAnchor(target);
-    if (!lineAnchor && isLikelyLocalFileRef(target)) {
+    if (shouldAutoPromoteFileCard(target, { label: cleanLabel })) {
       push(target, { label: cleanLabel });
     }
     return " ";
   });
 
-  // 2. 裸露 file:///... 本地文件/媒体链接（优先支持含空格文件名，再兜底无空格 URI）
+  // 2. 裸露 file:///... 本地可交付文件/媒体链接（优先支持含空格文件名，再兜底无空格 URI）
   const handleBareFileUri = (rawUri) => {
-    const isMedia = MEDIA_EXT_RE.test(rawUri.split(/[?#]/)[0]);
-    const { lineAnchor } = splitLocalFileAnchor(rawUri);
-    if (isMedia || (!lineAnchor && isLikelyLocalFileRef(rawUri))) {
+    if (shouldAutoPromoteFileCard(rawUri)) {
       push(rawUri);
     }
     return " ";
@@ -1288,13 +1329,13 @@ function extractMediaFromText(rawText, threadId) {
   prose = prose.replace(BARE_FILE_URI_WITH_EXT_RE, handleBareFileUri);
   prose = prose.replace(BARE_FILE_URI_RE, handleBareFileUri);
 
-  // 3. 反引号内的本地绝对路径（支持含空格文件名）、工作区相对路径或可交付文件名
+  // 3. 反引号内的本地绝对路径（支持含空格文件名）、工作区相对路径或可交付文件名（仅交付类格式自动出卡）
   const codeRefRe = /`([^`\n]{2,360})`/g;
   prose = prose.replace(codeRefRe, (_, rawInner = "") => {
     const inner = String(rawInner).trim();
     if (!inner || /[;&|><$]/.test(inner)) return " ";
     const { cleanTarget, lineAnchor } = splitLocalFileAnchor(inner);
-    if (lineAnchor || !isLikelyLocalFileRef(cleanTarget)) return " ";
+    if (lineAnchor || !shouldAutoPromoteFileCard(cleanTarget)) return " ";
     const isAbs = /^(?:\\\\\?\\)?(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)/.test(cleanTarget);
     if (isAbs) {
       push(cleanTarget);
@@ -1304,18 +1345,18 @@ function extractMediaFromText(rawText, threadId) {
       push(cleanTarget, { verifyRequired: true });
       return " ";
     }
-    if (!/\s/.test(cleanTarget) && DELIVERABLE_BARE_EXT_RE.test(cleanTarget)) {
+    if (!/\s/.test(cleanTarget)) {
       push(cleanTarget, { verifyRequired: true });
     }
     return " ";
   });
 
-  // 4. 正文中的裸露本地绝对路径（全格式文件与媒体，不含空格避免跨句误吞，排除 #L 行号锚点）
+  // 4. 正文中的裸露本地绝对路径（仅可交付文件与媒体，不含空格避免跨句误吞，排除 #L 行号锚点）
   const absLocalRe = /(?<![A-Za-z])(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)[^\s`"'<>|*?)）\]】，。；！？、,;]+?\.[A-Za-z0-9][A-Za-z0-9_-]{0,11}(?![A-Za-z0-9_-]|#L\d|:\d)/gi;
   let m;
   while ((m = absLocalRe.exec(prose)) !== null) {
     const cand = m[0].trim();
-    if (isLikelyLocalFileRef(cand)) {
+    if (shouldAutoPromoteFileCard(cand)) {
       push(cand);
     }
   }
@@ -1898,15 +1939,48 @@ function closeFilePreviewModal() {
   state.filePreview = null;
 }
 
-/* 判断一行文本是否属于已被下方卡片替代的纯图片 Markdown 语法 */
-function isMobileUnpreviewableLine(line) {
+/* 判断一行文本是否属于已被下方卡片替代的纯图片或纯附件链接行 */
+function isMobileUnpreviewableLine(line, promotedPaths = null) {
   const t = String(line || "").trim();
   if (!t) return false;
-  // 整行是纯 Markdown 图片标签（下方媒体卡片已直接预览，无需再留一行文字占位）
-  const imgMatch = t.match(/^(?:[-*•]\s+)?!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:\([^()\n]*\)|(?!\]\()[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)$/);
+  const withoutBullet = t.replace(/^(?:[-*+•]|\d+[.)])\s+/, "").trim();
+  const unwrapped = withoutBullet
+    .replace(/^(?:\*\*|__)(.+)(?:\*\*|__)$/, "$1")
+    .trim()
+    .replace(/[\s（(]+\d+(?:\.\d+)?\s*(?:B|KB|MB|GB)[\s）)]*$/i, "")
+    .trim();
+
+  // 1. 整行是纯 Markdown 图片标签（下方媒体卡片已直接预览，无需再留一行文字占位）
+  const imgMatch = unwrapped.match(/^!\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:\([^()\n]*\)|(?!\]\()[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)$/);
   if (imgMatch && isPlausibleMdLinkTarget(imgMatch[1] || imgMatch[2] || "", { fromAngle: Boolean(imgMatch[1]) })) {
     return true;
   }
+
+  if (!promotedPaths || promotedPaths.size === 0) return false;
+
+  const isPromotedTarget = (rawTarget) => {
+    const { cleanTarget, lineAnchor } = splitLocalFileAnchor(rawTarget);
+    if (!cleanTarget || lineAnchor) return false;
+    const localPath = normalizeLocalMediaPath(cleanTarget);
+    if (!localPath) return false;
+    return promotedPaths.has(localPath.replace(/\\/g, "/").toLowerCase());
+  };
+
+  // 2. 整行是纯 Markdown 本地文件链接，且下方已有对应附件卡片（避免正文与底部附件卡双重重复）
+  const linkMatch = unwrapped.match(/^\[[^\]\n]*\]\(\s*(?:<([^>\n]+)>|((?:\([^()\n]*\)|(?!\]\()[^()\n])+?))(?:\s+"[^"\n]*")?\s*\)$/);
+  if (linkMatch) {
+    const target = String(linkMatch[1] || linkMatch[2] || "").trim();
+    if (isPlausibleMdLinkTarget(target, { fromAngle: Boolean(linkMatch[1]) }) && isPromotedTarget(target)) {
+      return true;
+    }
+  }
+
+  // 3. 整行是纯 file:///... 或纯本地绝对路径（可带反引号），且下方已有对应附件卡片
+  const bareTarget = unwrapped.replace(/^`([^`\n]+)`$/, "$1").trim();
+  if (/^(?:file:\/\/\/|(?:\\\\\?\\)?[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)/i.test(bareTarget)) {
+    if (isPromotedTarget(bareTarget)) return true;
+  }
+
   return false;
 }
 
@@ -1931,7 +2005,7 @@ const MD_ALERT_META = {
   caution: { label: "警告", cls: "is-caution" },
 };
 
-function renderMdFileChip(label, rawTarget = "", { isDir = false } = {}) {
+function renderMdFileChip(label, rawTarget = "", { isDir = false, promotedPaths = null } = {}) {
   const text = String(label || "").trim();
   if (!text) return "";
   const { cleanTarget, lineAnchor } = splitLocalFileAnchor(rawTarget);
@@ -1939,14 +2013,21 @@ function renderMdFileChip(label, rawTarget = "", { isDir = false } = {}) {
     ? normalizeLocalMediaPath(cleanTarget)
     : "";
   const dirMode = Boolean(isDir || (localPath && (/[\\/]$/.test(cleanTarget) || !isLikelyLocalFileRef(cleanTarget))));
+  const isCardRef = Boolean(
+    !dirMode
+    && !lineAnchor
+    && localPath
+    && promotedPaths
+    && promotedPaths.has(localPath.replace(/\\/g, "/").toLowerCase()),
+  );
   const iconSvg = dirMode ? MD_FOLDER_CHIP_SVG : MD_FILE_CHIP_SVG;
-  const dirCls = dirMode ? " is-dir" : "";
+  const extraCls = `${dirMode ? " is-dir" : ""}${isCardRef ? " is-card-ref" : ""}`;
   if (localPath && !BLOCKED_LOCAL_FILE_RE.test(localPath)) {
     const fileName = shortenLocalPathLabel(localPath) || text;
     const hint = dirMode ? `浏览文件夹 ${fileName}` : `预览或下载 ${fileName}`;
-    return `<button type="button" class="md-file-chip is-clickable${dirCls}" data-file-preview-path="${escapeHtml(localPath)}" data-file-preview-name="${escapeHtml(fileName)}"${lineAnchor ? ` data-file-preview-line="${lineAnchor}"` : ""} title="${escapeHtml(hint)}">${iconSvg}<span>${escapeHtml(text)}</span></button>`;
+    return `<button type="button" class="md-file-chip is-clickable${extraCls}" data-file-preview-path="${escapeHtml(localPath)}" data-file-preview-name="${escapeHtml(fileName)}"${lineAnchor ? ` data-file-preview-line="${lineAnchor}"` : ""} title="${escapeHtml(hint)}">${iconSvg}<span>${escapeHtml(text)}</span></button>`;
   }
-  return `<span class="md-file-chip${dirCls}">${iconSvg}<span>${escapeHtml(text)}</span></span>`;
+  return `<span class="md-file-chip${extraCls}">${iconSvg}<span>${escapeHtml(text)}</span></span>`;
 }
 
 function applyInlineEmphasis(escaped) {
@@ -1966,7 +2047,8 @@ function applyInlineEmphasis(escaped) {
   return out;
 }
 
-function renderInlineMarkdown(text) {
+function renderInlineMarkdown(text, opts = {}) {
+  const promotedPaths = opts && opts.promotedPaths instanceof Set ? opts.promotedPaths : null;
   let raw = String(text ?? "");
   if (!raw) return "";
   const tokens = [];
@@ -2013,13 +2095,13 @@ function renderInlineMarkdown(text) {
       : (/^[A-Za-z]:[\\/]|^\/(?:Users|home|var|tmp)\//i.test(unwrappedLabel)
         ? shortenLocalPathLabel(unwrappedLabel)
         : (unwrappedLabel || shortenLocalPathLabel(target)));
-    return display ? stash(renderMdFileChip(display, target, { isDir: isDirActionLabel || isDirTarget })) : "";
+    return display ? stash(renderMdFileChip(display, target, { isDir: isDirActionLabel || isDirTarget, promotedPaths })) : "";
   });
 
   // 4. 处理裸露的 file:///... 本地链接（图片/视频/音频下方已有卡片，其余文件/目录转为可点击胶囊，支持含空格文件名）
   const replaceBareFileUri = (m) => {
     if (MEDIA_EXT_RE.test(m.split(/[?#]/)[0])) return "";
-    return stash(renderMdFileChip(shortenLocalPathLabel(m), m));
+    return stash(renderMdFileChip(shortenLocalPathLabel(m), m, { promotedPaths }));
   };
   raw = raw.replace(BARE_FILE_URI_WITH_EXT_RE, replaceBareFileUri);
   raw = raw.replace(BARE_FILE_URI_RE, replaceBareFileUri);
@@ -2048,7 +2130,7 @@ function renderInlineMarkdown(text) {
 
   // 6. 缩短正文里残留的冗长 Windows 绝对路径（点击可直接预览/下载）
   raw = raw.replace(/(?<![A-Za-z])(?:[A-Za-z]:(?:\\|\/)[^\s,，。；;：:()（）<>「」"']+)/g, (m) => (
-    m.length > 28 ? stash(renderMdFileChip(shortenLocalPathLabel(m), m)) : m
+    m.length > 28 ? stash(renderMdFileChip(shortenLocalPathLabel(m), m, { promotedPaths })) : m
   ));
 
   let out = applyInlineEmphasis(escapeHtml(raw));
@@ -2144,7 +2226,7 @@ function classifyTableColumnClasses(headerCells, bodyRows, colCount) {
   return classes;
 }
 
-function renderMdTableHtml({ headerCells = null, bodyRows = [], alignments = [] }) {
+function renderMdTableHtml({ headerCells = null, bodyRows = [], alignments = [], promotedPaths = null }) {
   const colCount = Math.max(
     headerCells ? headerCells.length : 0,
     alignments.length,
@@ -2171,7 +2253,7 @@ function renderMdTableHtml({ headerCells = null, bodyRows = [], alignments = [] 
       const align = alignments[c] || "";
       const styleAttr = align ? ` style="text-align:${align}"` : "";
       const cls = colClasses[c] || "";
-      return `<th class="${cls}"${styleAttr}>${renderInlineMarkdown(headerCells[c] || "")}</th>`;
+      return `<th class="${cls}"${styleAttr}>${renderInlineMarkdown(headerCells[c] || "", { promotedPaths })}</th>`;
     }).join("")}</tr></thead>`
     : "";
 
@@ -2182,7 +2264,7 @@ function renderMdTableHtml({ headerCells = null, bodyRows = [], alignments = [] 
         const styleAttr = align ? ` style="text-align:${align}"` : "";
         const cls = colClasses[c] || "";
         const labelAttr = ` data-label="${escapeHtml(plainHeaders[c])}"`;
-        return `<td class="${cls}"${labelAttr}${styleAttr}>${renderInlineMarkdown(cells[c] || "")}</td>`;
+        return `<td class="${cls}"${labelAttr}${styleAttr}>${renderInlineMarkdown(cells[c] || "", { promotedPaths })}</td>`;
       }).join("")}</tr>`
     )).join("")}</tbody>`
     : "";
@@ -2213,7 +2295,7 @@ function renderMdTableHtml({ headerCells = null, bodyRows = [], alignments = [] 
   return `<div class="${cardCls}">${toolbarHtml}<div class="md-table-scroll"><table class="${tableCls}">${thead}${tbody}</table></div></div>`;
 }
 
-function renderMdListItemsHtml(items) {
+function renderMdListItemsHtml(items, promotedPaths = null) {
   if (!items.length) return "";
   const html = [];
   const stack = [];
@@ -2249,7 +2331,7 @@ function renderMdListItemsHtml(items) {
       }
     }
 
-    const bodyHtml = item.lines.map(renderInlineMarkdown).filter(Boolean).join("<br />");
+    const bodyHtml = item.lines.map((ln) => renderInlineMarkdown(ln, { promotedPaths })).filter(Boolean).join("<br />");
     if (isTask) {
       const checkedCls = item.taskChecked ? " is-checked" : "";
       html.push(
@@ -2269,10 +2351,10 @@ function renderMdListItemsHtml(items) {
   return html.join("");
 }
 
-function isMdBlockBoundary(lines, index) {
+function isMdBlockBoundary(lines, index, promotedPaths = null) {
   const line = lines[index] ?? "";
   const trimmed = line.trim();
-  if (!trimmed || isMobileUnpreviewableLine(trimmed)) return true;
+  if (!trimmed || isMobileUnpreviewableLine(trimmed, promotedPaths)) return true;
   if (MD_FENCE_OPEN_RE.test(line)) return true;
   if (MD_HR_RE.test(line)) return true;
   if (MD_HEADING_RE.test(line)) return true;
@@ -2347,7 +2429,7 @@ function stripAgentInternalMarkup(raw, { allowIncomplete = false } = {}) {
   return segments.join("").replace(/\n{3,}/g, "\n\n").trim();
 }
 
-function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
+function renderMarkdown(raw, { isStreaming = false, depth = 0, promotedPaths = null } = {}) {
   const src = stripAgentInternalMarkup(raw, { allowIncomplete: isStreaming })
     .replace(/<!--\s*GOAL_COMPLETE\s*-->/g, "")
     .replace(/\r\n?/g, "\n")
@@ -2362,8 +2444,8 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
     const line = lines[i];
     const trimmed = line.trim();
 
-    // 1. 空行或手机不可预览的纯本地目录行
-    if (!trimmed || isMobileUnpreviewableLine(trimmed)) {
+    // 1. 空行或已被下方附件卡片替代的纯图片/纯附件链接行
+    if (!trimmed || isMobileUnpreviewableLine(trimmed, promotedPaths)) {
       i += 1;
       continue;
     }
@@ -2435,9 +2517,9 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
             innerLines.splice(firstNonEmpty, 1);
           }
         }
-        const bodyHtml = renderMarkdown(innerLines.join("\n"), { isStreaming, depth: depth + 1 });
+        const bodyHtml = renderMarkdown(innerLines.join("\n"), { isStreaming, depth: depth + 1, promotedPaths });
         const openAttr = detailsOpen[1] ? " open" : "";
-        html.push(`<details class="md-details"${openAttr}><summary>${renderInlineMarkdown(summaryText)}</summary><div class="md-details-body">${bodyHtml}</div></details>`);
+        html.push(`<details class="md-details"${openAttr}><summary>${renderInlineMarkdown(summaryText, { promotedPaths })}</summary><div class="md-details-body">${bodyHtml}</div></details>`);
         i = closeIdx + 1;
         continue;
       }
@@ -2457,7 +2539,7 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
           bodyRows.push(splitMdTableCells(rowLine));
           i += 1;
         }
-        html.push(renderMdTableHtml({ headerCells, bodyRows, alignments: nextAligns }));
+        html.push(renderMdTableHtml({ headerCells, bodyRows, alignments: nextAligns, promotedPaths }));
         continue;
       }
     }
@@ -2476,7 +2558,7 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
         rows.push(cells);
         i += 1;
       }
-      html.push(renderMdTableHtml({ headerCells: null, bodyRows: rows, alignments: [] }));
+      html.push(renderMdTableHtml({ headerCells: null, bodyRows: rows, alignments: [], promotedPaths }));
       continue;
     }
 
@@ -2491,7 +2573,7 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
     const headingMatch = line.match(MD_HEADING_RE);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      html.push(`<h${level}>${renderInlineMarkdown(headingMatch[2])}</h${level}>`);
+      html.push(`<h${level}>${renderInlineMarkdown(headingMatch[2], { promotedPaths })}</h${level}>`);
       i += 1;
       continue;
     }
@@ -2511,12 +2593,12 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
           ...(alertMatch[2] ? [alertMatch[2]] : []),
           ...quoteLines.slice(1),
         ].join("\n").trim();
-        const bodyHtml = rest ? renderMarkdown(rest, { isStreaming, depth: depth + 1 }) : "";
+        const bodyHtml = rest ? renderMarkdown(rest, { isStreaming, depth: depth + 1, promotedPaths }) : "";
         html.push(`<div class="md-alert ${meta.cls}"><div class="md-alert-title">${escapeHtml(meta.label)}</div>${bodyHtml ? `<div class="md-alert-body">${bodyHtml}</div>` : ""}</div>`);
       } else {
         const innerHtml = depth < 4
-          ? renderMarkdown(quoteLines.join("\n"), { isStreaming, depth: depth + 1 })
-          : `<p>${quoteLines.map(renderInlineMarkdown).filter(Boolean).join("<br />")}</p>`;
+          ? renderMarkdown(quoteLines.join("\n"), { isStreaming, depth: depth + 1, promotedPaths })
+          : `<p>${quoteLines.map((ln) => renderInlineMarkdown(ln, { promotedPaths })).filter(Boolean).join("<br />")}</p>`;
         if (innerHtml) html.push(`<blockquote>${innerHtml}</blockquote>`);
       }
       continue;
@@ -2529,7 +2611,7 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
         const cur = lines[i];
         const lm = cur.match(MD_LIST_START_RE);
         if (lm) {
-          if (isMobileUnpreviewableLine(cur.trim())) {
+          if (isMobileUnpreviewableLine(cur.trim(), promotedPaths)) {
             i += 1;
             continue;
           }
@@ -2554,28 +2636,28 @@ function renderMarkdown(raw, { isStreaming = false, depth = 0 } = {}) {
           }
           break;
         }
-        if (listItems.length > 0 && /^\s{2,}\S/.test(cur) && !isMdBlockBoundary(lines, i)) {
+        if (listItems.length > 0 && /^\s{2,}\S/.test(cur) && !isMdBlockBoundary(lines, i, promotedPaths)) {
           listItems[listItems.length - 1].lines.push(cur.trim());
           i += 1;
           continue;
         }
         break;
       }
-      if (listItems.length) html.push(renderMdListItemsHtml(listItems));
+      if (listItems.length) html.push(renderMdListItemsHtml(listItems, promotedPaths));
       continue;
     }
 
     // 11. 普通段落（合并连续文本行）
     const paraLines = [];
-    while (i < lines.length && !isMdBlockBoundary(lines, i)) {
+    while (i < lines.length && !isMdBlockBoundary(lines, i, promotedPaths)) {
       paraLines.push(lines[i]);
       i += 1;
     }
     if (paraLines.length) {
-      const rendered = paraLines.map(renderInlineMarkdown).filter(Boolean);
+      const rendered = paraLines.map((ln) => renderInlineMarkdown(ln, { promotedPaths })).filter(Boolean);
       if (rendered.length) html.push(`<p>${rendered.join("<br />")}</p>`);
     } else {
-      const single = renderInlineMarkdown(lines[i]);
+      const single = renderInlineMarkdown(lines[i], { promotedPaths });
       if (single) html.push(`<p>${single}</p>`);
       i += 1;
     }
@@ -3791,12 +3873,13 @@ function renderChatStream({ forceDom = false } = {}) {
           if (!pendingTraces.length && aNorm && aNorm === lastAgentNorm) {
             continue;
           }
-          const renderedMd = renderMarkdown(aText, { isStreaming: false });
           const mediaItems = extractMediaFromText(aText, t.id);
+          const promotedPaths = buildPromotedMediaPathSet(mediaItems);
+          const renderedMd = renderMarkdown(aText, { isStreaming: false, promotedPaths });
           if (renderedMd || mediaItems.length) {
             flushTraces();
             lastAgentNorm = aNorm;
-            parts.push(`<div class="msg-agent"><div class="msg-agent-body">${renderedMd}</div>${renderMediaCardsHtml(mediaItems)}</div>`);
+            parts.push(`<div class="msg-agent">${renderedMd ? `<div class="msg-agent-body">${renderedMd}</div>` : ""}${renderMediaCardsHtml(mediaItems)}</div>`);
           }
         }
         continue;
@@ -3917,8 +4000,12 @@ function renderLiveTurn() {
     thoughtSlot.innerHTML = "";
   }
 
-  const nextTextHtml = showText
-    ? `<div class="msg-agent"><div class="msg-agent-body">${renderMarkdown(textTrim, { isStreaming: true })}</div>${renderMediaCardsHtml(extractMediaFromText(textTrim, t.id))}</div>`
+  const liveMediaItems = showText ? extractMediaFromText(textTrim, t.id) : [];
+  const liveRenderedMd = showText
+    ? renderMarkdown(textTrim, { isStreaming: true, promotedPaths: buildPromotedMediaPathSet(liveMediaItems) })
+    : "";
+  const nextTextHtml = (liveRenderedMd || liveMediaItems.length)
+    ? `<div class="msg-agent">${liveRenderedMd ? `<div class="msg-agent-body">${liveRenderedMd}</div>` : ""}${renderMediaCardsHtml(liveMediaItems)}</div>`
     : "";
   if (nextTextHtml !== state.lastLiveBodyHtml) {
     textSlot.innerHTML = nextTextHtml;

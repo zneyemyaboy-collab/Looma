@@ -965,7 +965,7 @@ button, input, textarea, select {
 
 .msg-agent .md-file-chip {
   display: inline-flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 5px;
   max-width: 100%;
   padding: 2px 8px 2px 6px;
@@ -986,6 +986,21 @@ button, input, textarea, select {
   min-width: 0;
   overflow-wrap: anywhere;
   word-break: break-word;
+}
+
+.msg-agent .md-file-chip.is-card-ref {
+  border-color: transparent;
+  background: transparent;
+  padding: 0 2px;
+  border-radius: 4px;
+  color: var(--text-secondary);
+}
+
+.msg-agent .md-file-chip.is-card-ref > span {
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--border);
 }
 
 .msg-agent .md-file-chip.is-dir {
@@ -1013,6 +1028,7 @@ button, input, textarea, select {
 
 .msg-agent .md-file-chip-icon {
   flex-shrink: 0;
+  margin-top: 3px;
   opacity: 0.72;
 }
 

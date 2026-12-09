@@ -16,7 +16,7 @@ function loadMobileMarkdownHelpers() {
     src.slice(0, constEnd),
     "const state = { fileProbeCache: new Map(), fileProbeInFlight: new Set(), filePreview: null };",
     src.slice(start, end),
-    "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
+    "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, buildPromotedMediaPathSet, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",
   ].join("\n");
 
   const sandbox = { globalThis: {} };
@@ -189,4 +189,47 @@ test("mobile handles unencoded spaces, CJK punctuation, underscores, parentheses
   assert.ok(mdHtml.includes('class="md-file-chip is-clickable is-dir"'), "folder link renders as clickable folder chip instead of dangling blank");
   assert.ok(mdHtml.includes("内部底稿_无水印"), "folder chip displays folder name");
   assert.ok(mdHtml.includes("[注](暂不推荐)"), "non-link prose brackets stay untouched");
+});
+
+test("mobile does not auto-promote source code files to bottom cards and deduplicates standalone file-link bullets", () => {
+  const { renderMarkdown, extractMediaFromText, buildPromotedMediaPathSet } = loadMobileMarkdownHelpers();
+  const tid = "antigravity:desktop:dedup-test";
+
+  // 1. 源码/配置/项目网页文件引用不自动弹出底部附件卡；仅独立交付物或显式下载链接才弹出
+  const devReply = [
+    "已完成修复，涉及以下文件：",
+    "- [mobile.js](file:///C:/repo/pc-server/public/mobile.js)",
+    "- [mobile.css](file:///C:/repo/pc-server/public/mobile.css)",
+    "- [mobile.html](file:///C:/repo/pc-server/public/mobile.html)",
+    "- [provider-hub.mjs](file:///C:/repo/pc-server/src/provider-hub.mjs)",
+    "- [package.json](file:///C:/repo/pc-server/package.json)",
+    "- [README.md](file:///C:/repo/README.md)",
+    "- 也支持反引号路径 `pc-server/public/mobile.js` 不误弹出卡片。",
+  ].join("\n");
+  const devCards = extractMediaFromText(devReply, tid);
+  assert.equal(devCards.length, 0, "source/config/repo-doc citations must not spawn unsolicited bottom attachment cards");
+
+  // 2. 独立交付物（PPTX/DOCX/PDF/独立HTML）照常弹出附件卡，同时隐藏正文引用块/列表里的纯重复链接行
+  const deliverReply = [
+    "> - 电脑本地原件目录：[打开目录](file:///C:/Users/demo/Desktop/ppt作品集/内部底稿_无水印)",
+    ">   - [《Wonderful Nature in Shandong：探秘黄河三角洲》20页完整示范课件_无水印终版.pptx](file:///C:/Users/demo/Desktop/ppt作品集/内部底稿_无水印/《Wonderful Nature in Shandong：探秘黄河三角洲》20页完整示范课件_无水印终版.pptx)",
+    ">   - [《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.docx](file:///C:/Users/demo/Desktop/ppt作品集/内部底稿_无水印/《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.docx)",
+    ">   - [《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.pdf](file:///C:/Users/demo/Desktop/ppt作品集/内部底稿_无水印/《Wonderful Nature in Shandong：探秘黄河三角洲》单元整体教学设计_底稿.pdf)",
+    "",
+    "此外可打开 `V8发动机试验台.html` 或点击 [下载配置.json](file:///C:/Users/demo/Desktop/config.json)。",
+  ].join("\n");
+
+  const cards = extractMediaFromText(deliverReply, tid);
+  const names = cards.map((it) => it.name);
+  assert.equal(cards.length, 5, "extracts pptx, docx, pdf, standalone html deliverable, and explicit download link");
+  assert.ok(names.includes("V8发动机试验台.html"), "keeps standalone interactive html deliverable card");
+  assert.ok(names.includes("config.json"), "allows explicit download-labeled non-office file");
+
+  const promotedPaths = buildPromotedMediaPathSet(cards);
+  const mdHtml = renderMarkdown(deliverReply, { isStreaming: false, promotedPaths });
+  assert.ok(mdHtml.includes("内部底稿_无水印"), "keeps clickable folder chip in blockquote");
+  assert.ok(!mdHtml.includes("20页完整示范课件_无水印终版.pptx"), "hides redundant standalone pptx link bullet already shown as bottom card");
+  assert.ok(!mdHtml.includes("单元整体教学设计_底稿.docx"), "hides redundant standalone docx link bullet");
+  assert.ok(!mdHtml.includes("单元整体教学设计_底稿.pdf"), "hides redundant standalone pdf link bullet");
+  assert.ok(mdHtml.includes("is-card-ref"), "styles inline promoted file references subtly instead of heavy duplicate boxes");
 });
