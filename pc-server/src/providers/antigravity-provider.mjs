@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import os from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { formatCompositeThreadId } from "../composite-id.mjs";
 import { isBypassPermissionMode, normalizePermissionMode } from "../permissions.mjs";
 import { resolveUserHome } from "../platform.mjs";
@@ -92,12 +92,32 @@ function buildAskQuestionSignature(questions = []) {
   );
 }
 
+function readAntigravityOauthFingerprint(appDataDir = "") {
+  const cleanDir = String(appDataDir || "").trim();
+  if (!cleanDir) return "";
+  const geminiRoot = dirname(cleanDir);
+  const candidates = [
+    resolve(geminiRoot, "jetski-standalone-oauth-token"),
+    resolve(geminiRoot, "antigravity-cli", "antigravity-oauth-token"),
+    resolve(cleanDir, "antigravity-oauth-token"),
+  ];
+  return candidates.map((filePath) => {
+    try {
+      const st = statSync(filePath);
+      return st.isFile() ? `${Math.trunc(st.mtimeMs)}:${st.size}` : "";
+    } catch {
+      return "";
+    }
+  }).join("|");
+}
+
 export class AntigravityProvider {
   id = "antigravity";
   label = "Antigravity";
   #env;
   #profiles = [];
   #clients = new Map();
+  #clientTokenStamps = new Map();
   #activePrompts = new Map();
   #preparingSessions = new Set();
   #recentlyEndedPrompts = new Map();
@@ -212,8 +232,21 @@ export class AntigravityProvider {
     const profile = await this.#getProfile(profileId);
     const resolvedProfileId = profile.id;
     const key = this.#clientKey(resolvedProfileId, Boolean(skipPermissions));
+    const tokenStamp = readAntigravityOauthFingerprint(profile.home);
     const existing = this.#clients.get(key);
-    if (existing) return existing;
+    if (existing) {
+      const prevStamp = this.#clientTokenStamps.get(key) ?? "";
+      if (tokenStamp && prevStamp && tokenStamp !== prevStamp && this.#activePrompts.size === 0 && this.#preparingSessions.size === 0) {
+        this.#clients.delete(key);
+        this.#clientTokenStamps.delete(key);
+        for (const [sessKey, mappedClient] of this.#sessionClients.entries()) {
+          if (mappedClient === existing) this.#sessionClients.delete(sessKey);
+        }
+        await existing.close().catch(() => {});
+      } else {
+        return existing;
+      }
+    }
     const client = new AntigravityAcpClient({
       appDataDir: profile.home,
       env: this.#env,
@@ -230,6 +263,7 @@ export class AntigravityProvider {
       });
     });
     this.#clients.set(key, client);
+    this.#clientTokenStamps.set(key, tokenStamp);
     return client;
   }
 
@@ -1315,6 +1349,7 @@ export class AntigravityProvider {
       await client.close().catch(() => {});
     }
     this.#clients.clear();
+    this.#clientTokenStamps.clear();
     this.#sessionClients.clear();
   }
 
@@ -1324,6 +1359,7 @@ export class AntigravityProvider {
       await client.close();
     }
     this.#clients.clear();
+    this.#clientTokenStamps.clear();
     this.#activePrompts.clear();
     this.#recentlyEndedPrompts.clear();
     this.#legacyProfiles.clear();
