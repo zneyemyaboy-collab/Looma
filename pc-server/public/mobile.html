@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m19" />
-  <link rel="stylesheet" href="/mobile.css?v=20261209m45" />
+  <link rel="stylesheet" href="/mobile.css?v=20261209m46" />
 </head>
 <body>
   <div id="app" class="app">
@@ -433,9 +433,10 @@
 
         <div class="wx-capture-card">
           <div class="wx-capture-head">
-            <span class="wx-capture-title">手机转「文件传输助手」→ 无人值守抓取</span>
-            <span class="wx-capture-sub">自动翻页读合并记录、含图截屏并匹配附件，不碰加密库</span>
+            <span class="wx-capture-title">手机转「文件传输助手」→ 一键抓取</span>
+            <button type="button" id="wxShotToggleChip" class="inline-toggle-chip is-active" aria-pressed="true">含图自动截屏</button>
           </div>
+          <span class="wx-capture-sub">自动翻页读合并记录、展开嵌套记录并匹配本地图片与文件，不碰加密库</span>
           <button type="button" id="wxCaptureTransferBtn" class="primary-full-btn wx-transfer-btn">一键抓取「文件传输助手」最新记录</button>
           <div id="wxProgressWrap" class="wx-progress-wrap" hidden role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
             <div class="wx-progress-head">
@@ -445,24 +446,6 @@
             <div class="wx-progress-track">
               <div id="wxProgressFill" class="wx-progress-fill" style="width:0%"></div>
             </div>
-          </div>
-          <div class="wx-watch-row">
-            <div class="wx-watch-copy">
-              <div class="wx-watch-title">自动监听新转发</div>
-              <div id="wxWatchDesc" class="wx-watch-desc">电脑空闲时自动抓取并推手机通知（不抢打字焦点）</div>
-            </div>
-            <label class="switch-ctrl" aria-label="自动监听文件传输助手">
-              <input type="checkbox" id="wxAutoWatchSwitch" />
-              <span class="switch-slider"></span>
-            </label>
-          </div>
-  <div class="wx-watch-opts">
-            <div class="dir-chips" id="wxIntervalChips">
-              <button type="button" class="dir-chip" data-wx-interval="30">30 秒</button>
-              <button type="button" class="dir-chip is-active" data-wx-interval="45">45 秒</button>
-              <button type="button" class="dir-chip" data-wx-interval="90">90 秒</button>
-            </div>
-            <button type="button" id="wxShotToggleChip" class="inline-toggle-chip is-active" aria-pressed="true">含图自动截屏</button>
           </div>
           <div id="wxCaptureStatus" class="wx-capture-status" hidden></div>
         </div>
@@ -491,16 +474,6 @@
           <label class="field-label">已抓回的图片与文件</label>
           <div id="wxAttachStrip" class="attach-strip is-sheet" hidden></div>
           <div id="wxCapturedFilesList" class="wx-captured-list" hidden></div>
-        </div>
-
-        <div class="sheet-field">
-          <label class="field-label">处理方式</label>
-          <div id="wxPresetChips" class="dir-chips">
-            <button type="button" class="dir-chip is-active" data-wx-preset="brief">拆解需求清单</button>
-            <button type="button" class="dir-chip" data-wx-preset="ppt">整理 PPT 大纲</button>
-            <button type="button" class="dir-chip" data-wx-preset="execute">直接按需求处理</button>
-            <button type="button" class="dir-chip" data-wx-preset="raw">仅整理转发</button>
-          </div>
         </div>
 
         <div class="sheet-field" id="wxTargetField" hidden>
@@ -582,6 +555,6 @@
 
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="/mobile.js?v=20261209m45"></script>
+  <script type="module" src="/mobile.js?v=20261209m46"></script>
 </body>
 </html>

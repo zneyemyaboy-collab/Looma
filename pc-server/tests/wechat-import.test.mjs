@@ -34,7 +34,7 @@ test("parseWeChatChatText leaves unstructured plain notes intact", () => {
   assert.equal(formatByteSize(2 * 1024 * 1024), "2.0 MB");
 });
 
-test("parseWeChatChatText preserves Weixin 4.2 single-line inline-timestamp messages without dropping lines", () => {
+test("parseWeChatChatText preserves Weixin 4.2 single-line inline-timestamp messages without fake senders or split dates", () => {
   const sample = [
     "聊天记录某联系人A的聊天记录某联系人A: 字体有点小",
     "某联系人A: 字体最小能稍微在24号吗 2026年12月9日 17:33",
@@ -42,11 +42,35 @@ test("parseWeChatChatText preserves Weixin 4.2 single-line inline-timestamp mess
     "选择题的 2026年12月9日 17:37",
     "字儿太小 2026年12月9日 17:37",
     "👌 2026年12月9日 17:39",
+    "聊天记录某联系人A的聊天记录某联系人A: [图片]",
+    "某联系人A: 图片可以缩小吗 2026年12月9日 18:09",
+    "等下 2026年12月9日 19:14",
+    "【嵌套记录：某联系人A的聊天记录】",
+    "图片 2026年12月9日 18:08",
+    "【/嵌套记录】",
   ].join("\n");
   const parsed = parseWeChatChatText(sample);
-  assert.match(parsed.formatted, /有答题的页面呀/);
-  assert.match(parsed.formatted, /选择题的/);
-  assert.match(parsed.formatted, /字儿太小/);
-  assert.match(parsed.formatted, /👌/);
+  assert.deepEqual(parsed.senders, []);
+  assert.equal(parsed.formatted.includes("**👌"), false);
+  assert.equal(parsed.formatted.includes("**等下"), false);
+  assert.match(parsed.formatted, /（2026年12月9日 17:37）有答题的页面呀/);
+  assert.match(parsed.formatted, /（2026年12月9日 17:37）选择题的/);
+  assert.match(parsed.formatted, /（2026年12月9日 17:37）字儿太小/);
+  assert.match(parsed.formatted, /（2026年12月9日 17:39）👌/);
+  assert.match(parsed.formatted, /（2026年12月9日 19:14）等下/);
+  assert.match(parsed.formatted, /（2026年12月9日 18:08）图片/);
   assert.match(parsed.formatted, /24号吗/);
+});
+
+test("parseWeChatChatText still detects alternating multi-sender Chinese-date headers", () => {
+  const sample = [
+    "张老师 2026年12月9日 14:20",
+    "第一句需求说明",
+    "助教小李 2026年12月9日 14:23",
+    "收到，今晚补充素材",
+  ].join("\n");
+  const parsed = parseWeChatChatText(sample);
+  assert.deepEqual(parsed.senders, ["张老师", "助教小李"]);
+  assert.match(parsed.formatted, /\*\*张老师\*\*（2026年12月9日 14:20）：第一句需求说明/);
+  assert.match(parsed.formatted, /\*\*助教小李\*\*（2026年12月9日 14:23）：收到，今晚补充素材/);
 });

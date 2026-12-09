@@ -235,15 +235,9 @@ const state = {
   wxCapturedFiles: [],
   wxInboxItems: [],
   wxConfig: {
-    autoWatch: false,
-    intervalSec: 45,
     captureScreenshots: true,
-    recentCount: 6,
-    lastPollAt: "",
-    lastPollNote: "",
     unreadCount: 0,
   },
-  wxPreset: "brief",
   wxTarget: "new",
   wxAutoFormat: true,
   sending: false,
@@ -6314,18 +6308,15 @@ function closeConnSheet() {
   $("connSheetBackdrop").hidden = true;
 }
 
-/* 导入微信需求 / 合并聊天记录（方案 B + C + 鸿蒙系统分享接收） */
-const WX_HEADER_RE = /^([^\r\n:：]{1,42})\s+((?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+)?\d{1,2}:\d{2}(?::\d{2})?)$/;
+/* 导入微信需求 / 合并聊天记录（文件传输助手一键抓取 + 鸿蒙系统分享接收） */
+const WX_HEADER_RE = /^([^\r\n:：]{1,200}?)\s+((?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+)?\d{1,2}:\d{2}(?::\d{2})?)$/;
+const WX_CN_DATE_TAIL_RE = /\s+\d{4}年\d{1,2}月\d{1,2}日\s+\d{1,2}:\d{2}(?::\d{2})?$/;
+const WX_NON_BODY_NEXT_RE = /^(?:聊天记录|【嵌套记录|【\/嵌套记录】|(?:文件|图片|视频|语音|动画表情)$|未下载(?:\s|$))/;
 const WX_COLON_HEADER_RE = /^([^\r\n:：]{1,36})[：:]\s*$/;
 const WX_DATE_SEP_RE = /^[—\-–=_]{2,}\s*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?.*\s*[—\-–=_]{0,}$/;
 const WX_MEDIA_TAG_RE = /\[(?:图片|文件|视频|语音|动画表情|链接|聊天记录|位置|小程序|音乐)(?:[^\]]{0,80})\]/g;
 
-const WX_PRESET_PROMPTS = {
-  brief: "以下是从微信转发/导入的客户聊天记录与附带素材，请先通读文字与全部图片/文档，提炼一份清晰的结构化需求清单（项目目标、核心内容与硬性要求、交付物格式、时间节点、尚待与客户确认的模糊点）：",
-  ppt: "以下是从微信转发/导入的客户 PPT 需求聊天记录与附带素材，请先通读文字与全部图片/文档，梳理核心诉求、推荐风格方向，并给出逐页大纲与素材缺口清单：",
-  execute: "以下是从微信转发/导入的客户最新聊天记录与附带素材，请结合文字与图片/文档直接理解需求并着手处理：",
-  raw: "以下是从微信导入的客户聊天记录与附带素材：",
-};
+const WX_DEFAULT_PROMPT = "以下是从微信转发/导入的客户聊天记录与附带素材，请先通读文字与全部图片/文档，提炼一份清晰的结构化需求清单（项目目标、核心内容与硬性要求、交付物格式、时间节点、尚待与客户确认的模糊点）：";
 
 function parseWeChatTextClient(rawText = "") {
   const normalized = String(rawText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
@@ -6333,6 +6324,14 @@ function parseWeChatTextClient(rawText = "") {
     return { formatted: "", senders: [], mediaCount: 0, messageCount: 0, isStructured: false };
   }
   const lines = normalized.split("\n");
+  const nonEmptyLines = lines.map((l) => l.trim()).filter(Boolean);
+  let isWeixin4InlineStream = false;
+  for (let i = 1; i < nonEmptyLines.length; i += 1) {
+    if (WX_CN_DATE_TAIL_RE.test(nonEmptyLines[i - 1]) && WX_CN_DATE_TAIL_RE.test(nonEmptyLines[i])) {
+      isWeixin4InlineStream = true;
+      break;
+    }
+  }
   const messages = [];
   const senderSet = new Set();
   let mediaCount = 0;
@@ -6372,9 +6371,13 @@ function parseWeChatTextClient(rawText = "") {
       const rawTime = hm[2].trim();
       const time = currentDate && !/\d{4}/.test(rawTime) ? `${currentDate} ${rawTime}` : rawTime;
       const looksLikeInlineMsg = !nextNonEmpty
+        || (isWeixin4InlineStream && WX_CN_DATE_TAIL_RE.test(trimmed))
         || WX_HEADER_RE.test(nextNonEmpty)
         || WX_DATE_SEP_RE.test(nextNonEmpty)
-        || /[，。！？?!,]|^(?:聊天记录|【嵌套记录|【\/嵌套记录】)/.test(headText)
+        || WX_NON_BODY_NEXT_RE.test(nextNonEmpty)
+        || WX_NON_BODY_NEXT_RE.test(headText)
+        || !/[\p{L}\p{N}]/u.test(headText)
+        || /[，。！？?!,]/.test(headText)
         || headText.length > 18;
       flush();
       if (looksLikeInlineMsg) {
@@ -6461,25 +6464,13 @@ function renderWxBadge() {
   const dot = $("wxInboxBadgeDot");
   if (!btn || !dot) return;
   const unread = state.wxInboxItems.filter((it) => !it.imported).length || Number(state.wxConfig?.unreadCount || 0);
-  const watching = Boolean(state.wxConfig?.autoWatch);
-  btn.classList.toggle("is-enabled", watching);
+  btn.classList.remove("is-enabled");
   btn.classList.toggle("has-unread", unread > 0);
-  dot.hidden = !watching && unread <= 0;
+  dot.hidden = unread <= 0;
 }
 
 function renderWxConfigUi() {
   const cfg = state.wxConfig || {};
-  const sw = $("wxAutoWatchSwitch");
-  if (sw) sw.checked = Boolean(cfg.autoWatch);
-  const desc = $("wxWatchDesc");
-  if (desc) {
-    desc.textContent = cfg.lastPollNote
-      || (cfg.autoWatch ? "已开启 · 电脑空闲 15 秒后自动检查「文件传输助手」" : "电脑空闲时自动抓取并推手机通知（不抢打字焦点）");
-  }
-  const curInterval = Number(cfg.intervalSec || 45);
-  $("wxIntervalChips")?.querySelectorAll("[data-wx-interval]").forEach((btn) => {
-    btn.classList.toggle("is-active", Number(btn.dataset.wxInterval) === curInterval);
-  });
   const shotBtn = $("wxShotToggleChip");
   const shotOn = cfg.captureScreenshots !== false;
   if (shotBtn) {
@@ -6616,9 +6607,6 @@ function renderWxImportControls() {
   $("wxTargetSeg")?.querySelectorAll("[data-wx-target]").forEach((btn) => {
     btn.classList.toggle("is-active", btn.dataset.wxTarget === state.wxTarget);
   });
-  $("wxPresetChips")?.querySelectorAll("[data-wx-preset]").forEach((btn) => {
-    btn.classList.toggle("is-active", btn.dataset.wxPreset === state.wxPreset);
-  });
   const fmtChip = $("wxFormatChip");
   if (fmtChip) {
     fmtChip.classList.toggle("is-active", state.wxAutoFormat);
@@ -6659,7 +6647,7 @@ function buildWeChatComposedPrompt() {
   const raw = String($("wxRawTextInput")?.value || "").trim();
   const parsed = parseWeChatTextClient(raw);
   const body = state.wxAutoFormat ? parsed.formatted : raw;
-  const header = WX_PRESET_PROMPTS[state.wxPreset] || WX_PRESET_PROMPTS.brief;
+  const header = WX_DEFAULT_PROMPT;
   const sections = [];
   if (body || state.wxAttachments.length || state.wxCapturedFiles.length) {
     sections.push(header);
@@ -6794,7 +6782,10 @@ async function triggerPcWeChatCapture() {
     const parts = [];
     if (res?.sourceWindow) parts.push(`来源：${res.sourceWindow}`);
     if (res?.isMergedRecord) parts.push("已展开合并聊天记录");
-    if (incomingText) parts.push(`已获取 ${res.messageCount || 1} 段文本`);
+    if (incomingText) {
+      const clientParsed = parseWeChatTextClient(incomingText);
+      parts.push(`已获取 ${clientParsed.messageCount || res.messageCount || 1} 段文本`);
+    }
     if (incomingFiles.length) {
       const shots = incomingFiles.filter((f) => f.kind === "screenshot").length;
       const docs = incomingFiles.length - shots;
@@ -8334,17 +8325,6 @@ function bindEvents() {
     if (e.target === $("wechatImportBackdrop")) closeWechatImportSheet();
   });
   $("wxCaptureTransferBtn")?.addEventListener("click", () => void triggerPcWeChatCapture());
-  $("wxAutoWatchSwitch")?.addEventListener("change", async (e) => {
-    const enabled = Boolean(e.target?.checked);
-    const ok = await updateWeChatWatchConfig({ autoWatch: enabled });
-    if (ok) showToast(enabled ? "已开启自动监听「文件传输助手」" : "已关闭自动监听");
-  });
-  $("wxIntervalChips")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-wx-interval]");
-    if (!btn) return;
-    const sec = Number(btn.dataset.wxInterval || 45);
-    void updateWeChatWatchConfig({ intervalSec: sec });
-  });
   $("wxShotToggleChip")?.addEventListener("click", () => {
     void updateWeChatWatchConfig({ captureScreenshots: state.wxConfig?.captureScreenshots === false });
   });
@@ -8394,12 +8374,6 @@ function bindEvents() {
       state.wxCapturedFiles.splice(idx, 1);
       renderWxCapturedFiles();
     }
-  });
-  $("wxPresetChips")?.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-wx-preset]");
-    if (!btn) return;
-    state.wxPreset = btn.dataset.wxPreset || "brief";
-    renderWxImportControls();
   });
   $("wxTargetSeg")?.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-wx-target]");

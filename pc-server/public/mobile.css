@@ -4205,7 +4205,7 @@ button, input, textarea, select {
 
 .wx-capture-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
@@ -4279,43 +4279,6 @@ button, input, textarea, select {
 
 .wx-progress-wrap.is-error .wx-progress-pct {
   color: var(--status-err, #c53030);
-}
-
-.wx-watch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding-top: 8px;
-  margin-top: 1px;
-  border-top: 1px solid var(--border);
-}
-
-.wx-watch-copy {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.wx-watch-title {
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--text);
-}
-
-.wx-watch-desc {
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: var(--text-muted);
-}
-
-.wx-watch-opts {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  flex-wrap: wrap;
 }
 
 .wx-inbox-list {
