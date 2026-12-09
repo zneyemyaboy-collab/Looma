@@ -233,6 +233,16 @@ const state = {
   newAttachments: [],
   wxAttachments: [],
   wxCapturedFiles: [],
+  wxInboxItems: [],
+  wxConfig: {
+    autoWatch: false,
+    intervalSec: 45,
+    captureScreenshots: true,
+    recentCount: 6,
+    lastPollAt: "",
+    lastPollNote: "",
+    unreadCount: 0,
+  },
   wxPreset: "brief",
   wxTarget: "new",
   wxAutoFormat: true,
@@ -6428,6 +6438,116 @@ function renderWxParseMeta() {
   metaEl.textContent = bits.join(" · ");
 }
 
+function renderWxBadge() {
+  const btn = $("wechatImportBtn");
+  const dot = $("wxInboxBadgeDot");
+  if (!btn || !dot) return;
+  const unread = state.wxInboxItems.filter((it) => !it.imported).length || Number(state.wxConfig?.unreadCount || 0);
+  const watching = Boolean(state.wxConfig?.autoWatch);
+  btn.classList.toggle("is-enabled", watching);
+  btn.classList.toggle("has-unread", unread > 0);
+  dot.hidden = !watching && unread <= 0;
+}
+
+function renderWxConfigUi() {
+  const cfg = state.wxConfig || {};
+  const sw = $("wxAutoWatchSwitch");
+  if (sw) sw.checked = Boolean(cfg.autoWatch);
+  const desc = $("wxWatchDesc");
+  if (desc) {
+    desc.textContent = cfg.lastPollNote
+      || (cfg.autoWatch ? "已开启 · 电脑空闲 15 秒后自动检查「文件传输助手」" : "电脑空闲时自动抓取并推手机通知（不抢打字焦点）");
+  }
+  const curInterval = Number(cfg.intervalSec || 45);
+  $("wxIntervalChips")?.querySelectorAll("[data-wx-interval]").forEach((btn) => {
+    btn.classList.toggle("is-active", Number(btn.dataset.wxInterval) === curInterval);
+  });
+  const shotBtn = $("wxShotToggleChip");
+  const shotOn = cfg.captureScreenshots !== false;
+  if (shotBtn) {
+    shotBtn.classList.toggle("is-active", shotOn);
+    shotBtn.setAttribute("aria-pressed", shotOn ? "true" : "false");
+  }
+  renderWxBadge();
+}
+
+function renderWxInboxList() {
+  const sec = $("wxInboxSection");
+  const listEl = $("wxInboxList");
+  if (!sec || !listEl) return;
+  const items = state.wxInboxItems.slice(0, 8);
+  if (!items.length) {
+    sec.hidden = true;
+    listEl.innerHTML = "";
+    return;
+  }
+  sec.hidden = false;
+  listEl.innerHTML = items.map((it) => {
+    const title = it.recordTitle || it.sourceWindow || "微信转发记录";
+    const preview = String(it.text || "").replace(/\s+/g, " ").trim().slice(0, 92)
+      || (it.files?.length ? `包含 ${it.files.length} 个截图/文件` : "点击载入查看");
+    const fileTag = it.files?.length ? ` · ${it.files.length} 附件` : "";
+    const unixSec = Math.floor(Number(it.createdAtMs || Date.now()) / 1000);
+    const timeLabel = formatRelativeTime(unixSec) || "刚刚";
+    return `
+      <button type="button" class="wx-inbox-item ${it.imported ? "" : "is-unread"}" data-load-wx-inbox="${escapeHtml(it.id)}">
+        <span class="wx-inbox-dot" aria-hidden="true"></span>
+        <div class="wx-inbox-body">
+          <div class="wx-inbox-head">
+            <span class="wx-inbox-title">${escapeHtml(title)}${escapeHtml(fileTag)}</span>
+            <span class="wx-inbox-time">${escapeHtml(timeLabel)}</span>
+          </div>
+          <div class="wx-inbox-preview">${escapeHtml(preview)}</div>
+        </div>
+      </button>
+    `;
+  }).join("");
+}
+
+async function syncWeChatInboxFromServer() {
+  try {
+    const res = await apiGet("/api/wechat/inbox");
+    if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
+    if (Array.isArray(res?.items)) state.wxInboxItems = res.items;
+    renderWxConfigUi();
+    renderWxInboxList();
+  } catch {}
+}
+
+async function updateWeChatWatchConfig(patch = {}) {
+  state.wxConfig = { ...state.wxConfig, ...patch };
+  renderWxConfigUi();
+  try {
+    const res = await apiPost("/api/wechat/config", patch);
+    if (res?.config) {
+      state.wxConfig = { ...state.wxConfig, ...res.config };
+      renderWxConfigUi();
+    }
+    return true;
+  } catch (err) {
+    showToast(Number(err?.status) === 404 ? "请先重启电脑端 Looma 服务以启用自动监听" : `保存失败：${err.message}`, 3000);
+    return false;
+  }
+}
+
+function loadWeChatInboxEntry(itemId) {
+  const item = state.wxInboxItems.find((x) => x.id === itemId);
+  if (!item) return;
+  const textarea = $("wxRawTextInput");
+  if (textarea) textarea.value = String(item.text || "").trim();
+  state.wxCapturedFiles = Array.isArray(item.files) ? item.files.slice(0, 10) : [];
+  renderWxCapturedFiles();
+  renderWxParseMeta();
+  const title = item.recordTitle || item.sourceWindow || "文件传输助手";
+  setWxCaptureStatus(`已载入：${title}${item.files?.length ? `（含 ${item.files.length} 个截图/文件）` : ""}`, "ok");
+  if (!item.imported) {
+    item.imported = true;
+    renderWxInboxList();
+    renderWxBadge();
+    void apiPost("/api/wechat/inbox/ack", { action: "imported", id: item.id }).catch(() => {});
+  }
+}
+
 function renderWxCapturedFiles() {
   const listEl = $("wxCapturedFilesList");
   if (!listEl) return;
@@ -6437,15 +6557,25 @@ function renderWxCapturedFiles() {
     return;
   }
   listEl.hidden = false;
-  listEl.innerHTML = state.wxCapturedFiles.map((f, idx) => `
-    <div class="wx-captured-item">
-      <div class="wx-captured-info">
-        <span class="wx-captured-name">${escapeHtml(f.name || "已采集文件")}</span>
-        <span class="wx-captured-size">电脑已暂存 · ${escapeHtml(f.sizeLabel || formatAttachBytes(f.size || 0))}</span>
+  listEl.innerHTML = state.wxCapturedFiles.map((f, idx) => {
+    const isImg = Boolean(f.isImage || f.kind === "screenshot");
+    const kindLabel = f.kind === "screenshot" ? "自动视窗截屏" : "电脑微信原文件";
+    const thumbHtml = isImg && f.previewUrl
+      ? `<img class="wx-captured-thumb" src="${escapeHtml(f.previewUrl)}" alt="${escapeHtml(f.name || "截屏")}" data-preview-wx-img="${idx}" />`
+      : "";
+    return `
+      <div class="wx-captured-item">
+        <div class="wx-captured-left">
+          ${thumbHtml}
+          <div class="wx-captured-info">
+            <span class="wx-captured-name">${escapeHtml(f.name || "已采集文件")}</span>
+            <span class="wx-captured-size">${kindLabel} · ${escapeHtml(f.sizeLabel || formatAttachBytes(f.size || 0))}</span>
+          </div>
+        </div>
+        <button type="button" class="wx-captured-rm" data-rm-wx-captured="${idx}" aria-label="移除已采集文件">×</button>
       </div>
-      <button type="button" class="wx-captured-rm" data-rm-wx-captured="${idx}" aria-label="移除已采集文件">×</button>
-    </div>
-  `).join("");
+    `;
+  }).join("");
 }
 
 function renderWxImportControls() {
@@ -6473,6 +6603,8 @@ function renderWxImportControls() {
     if (fillBtn) fillBtn.hidden = true;
     if (submitBtn) submitBtn.textContent = "导入到新建任务";
   }
+  renderWxConfigUi();
+  renderWxInboxList();
   renderAttachStrip("wx");
   renderWxCapturedFiles();
   renderWxParseMeta();
@@ -6486,6 +6618,7 @@ function openWechatImportSheet({ preferredTarget = "" } = {}) {
   }
   renderWxImportControls();
   $("wechatImportBackdrop").hidden = false;
+  void syncWeChatInboxFromServer();
 }
 
 function closeWechatImportSheet() {
@@ -6541,47 +6674,82 @@ async function handleWxAddLocalFiles(fileList) {
   }
 }
 
-async function triggerPcWeChatCapture(mode = "window") {
+async function triggerPcWeChatCapture(mode = "transfer") {
+  const trBtn = $("wxCaptureTransferBtn");
   const winBtn = $("wxCaptureWindowBtn");
   const clipBtn = $("wxCaptureClipBtn");
+  const origTrLabel = trBtn?.textContent || "一键抓取「文件传输助手」最新记录";
+  if (trBtn) {
+    trBtn.disabled = true;
+    if (mode === "transfer") trBtn.textContent = "正在自动唤起微信并翻页抓取…";
+  }
   if (winBtn) winBtn.disabled = true;
   if (clipBtn) clipBtn.disabled = true;
-  setWxCaptureStatus(mode === "clipboard" ? "正在读取电脑剪贴板…" : "正在采集电脑微信当前窗口…");
+  setWxCaptureStatus(
+    mode === "transfer"
+      ? "正在无人值守定位电脑微信「文件传输助手」（若为合并转发将自动点开并翻页读取）…"
+      : (mode === "clipboard" ? "正在读取电脑剪贴板…" : "正在采集电脑微信当前窗口…"),
+  );
   try {
-    const res = await apiPost("/api/wechat/capture", { mode });
+    const res = await apiPost("/api/wechat/capture", {
+      mode,
+      captureScreenshots: state.wxConfig?.captureScreenshots !== false,
+    });
+    if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
+    if (Array.isArray(res?.items)) state.wxInboxItems = res.items;
+    renderWxConfigUi();
+    renderWxInboxList();
+
     const incomingText = String(res?.text || "").trim();
     const textarea = $("wxRawTextInput");
     if (incomingText && textarea) {
-      const existing = textarea.value.trim();
-      textarea.value = existing && existing !== incomingText ? `${existing}\n\n${incomingText}` : incomingText;
+      textarea.value = mode === "transfer"
+        ? incomingText
+        : (textarea.value.trim() && textarea.value.trim() !== incomingText ? `${textarea.value.trim()}\n\n${incomingText}` : incomingText);
     }
     const incomingFiles = Array.isArray(res?.files) ? res.files : [];
-    for (const f of incomingFiles) {
-      if (!f?.path) continue;
-      if (state.wxCapturedFiles.some((x) => x.path === f.path)) continue;
-      if (state.wxCapturedFiles.length >= 10) break;
-      state.wxCapturedFiles.push(f);
+    if (mode === "transfer" && (incomingText || incomingFiles.length)) {
+      state.wxCapturedFiles = incomingFiles.slice(0, 10);
+    } else {
+      for (const f of incomingFiles) {
+        if (!f?.path) continue;
+        if (state.wxCapturedFiles.some((x) => x.path === f.path)) continue;
+        if (state.wxCapturedFiles.length >= 10) break;
+        state.wxCapturedFiles.push(f);
+      }
     }
     renderWxCapturedFiles();
     renderWxParseMeta();
     const parts = [];
     if (res?.sourceWindow) parts.push(`来源：${res.sourceWindow}`);
+    if (res?.isMergedRecord) parts.push("已展开合并聊天记录");
     if (incomingText) parts.push(`已获取 ${res.messageCount || 1} 段文本`);
-    if (incomingFiles.length) parts.push(`已暂存 ${incomingFiles.length} 个文件`);
+    if (incomingFiles.length) {
+      const shots = incomingFiles.filter((f) => f.kind === "screenshot").length;
+      const docs = incomingFiles.length - shots;
+      const fBits = [];
+      if (shots) fBits.push(`${shots} 张截屏`);
+      if (docs) fBits.push(`${docs} 个文件`);
+      parts.push(`附 ${fBits.join(" + ")}`);
+    }
     if (res?.warning) {
       setWxCaptureStatus(parts.length ? `${parts.join(" · ")}。${res.warning}` : res.warning, incomingText || incomingFiles.length ? "ok" : "warn");
     } else if (parts.length) {
       setWxCaptureStatus(parts.join(" · "), "ok");
     } else {
-      setWxCaptureStatus("未获取到新内容，请先在电脑微信打开合并聊天记录窗口或复制后再试。", "warn");
+      setWxCaptureStatus("未获取到新内容，请先在手机微信转发到「文件传输助手」后再试。", "warn");
     }
   } catch (err) {
     if (Number(err?.status) === 404) {
-      setWxCaptureStatus("电脑端守护服务尚未加载微信采集接口，重启服务（install-daemon.bat -Restart）后即可一键采集。", "warn");
+      setWxCaptureStatus("电脑端守护服务尚未加载微信采集接口，重启服务（install-daemon.bat -Restart）后生效。", "warn");
     } else {
       setWxCaptureStatus(`采集失败：${err.message}`, "warn");
     }
   } finally {
+    if (trBtn) {
+      trBtn.disabled = false;
+      trBtn.textContent = origTrLabel;
+    }
     if (winBtn) winBtn.disabled = false;
     if (clipBtn) clipBtn.disabled = false;
   }
@@ -6929,6 +7097,29 @@ function connectSse() {
         saveNotifyPrefsLocal();
         renderNotifyTrigger();
         if (!$("notifySheetBackdrop")?.hidden) renderNotifySheet();
+      }
+    } catch {}
+  });
+
+  es.addEventListener("wechat_inbox_item", (ev) => {
+    try {
+      const data = JSON.parse(ev.data || "{}");
+      if (data.config) state.wxConfig = { ...state.wxConfig, ...data.config };
+      if (data.item?.id) {
+        state.wxInboxItems = [data.item, ...state.wxInboxItems.filter((x) => x.id !== data.item.id && x.signature !== data.item.signature)].slice(0, 20);
+        renderWxConfigUi();
+        renderWxInboxList();
+        showToast(`已自动抓回微信需求：${data.item.recordTitle || "文件传输助手"}`, 3200);
+      }
+    } catch {}
+  });
+
+  es.addEventListener("wechat_inbox_config", (ev) => {
+    try {
+      const { config } = JSON.parse(ev.data || "{}");
+      if (config) {
+        state.wxConfig = { ...state.wxConfig, ...config };
+        renderWxConfigUi();
       }
     } catch {}
   });
@@ -8060,8 +8251,34 @@ function bindEvents() {
   $("wechatImportBackdrop")?.addEventListener("click", (e) => {
     if (e.target === $("wechatImportBackdrop")) closeWechatImportSheet();
   });
+  $("wxCaptureTransferBtn")?.addEventListener("click", () => void triggerPcWeChatCapture("transfer"));
   $("wxCaptureWindowBtn")?.addEventListener("click", () => void triggerPcWeChatCapture("window"));
   $("wxCaptureClipBtn")?.addEventListener("click", () => void triggerPcWeChatCapture("clipboard"));
+  $("wxAutoWatchSwitch")?.addEventListener("change", async (e) => {
+    const enabled = Boolean(e.target?.checked);
+    const ok = await updateWeChatWatchConfig({ autoWatch: enabled });
+    if (ok) showToast(enabled ? "已开启自动监听「文件传输助手」" : "已关闭自动监听");
+  });
+  $("wxIntervalChips")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-wx-interval]");
+    if (!btn) return;
+    const sec = Number(btn.dataset.wxInterval || 45);
+    void updateWeChatWatchConfig({ intervalSec: sec });
+  });
+  $("wxShotToggleChip")?.addEventListener("click", () => {
+    void updateWeChatWatchConfig({ captureScreenshots: state.wxConfig?.captureScreenshots === false });
+  });
+  $("wxInboxList")?.addEventListener("click", (e) => {
+    const row = e.target.closest("[data-load-wx-inbox]");
+    if (row) loadWeChatInboxEntry(row.dataset.loadWxInbox);
+  });
+  $("wxClearInboxBtn")?.addEventListener("click", async () => {
+    state.wxInboxItems = [];
+    state.wxConfig.unreadCount = 0;
+    renderWxInboxList();
+    renderWxBadge();
+    await apiPost("/api/wechat/inbox/ack", { action: "clear" }).catch(() => {});
+  });
   $("wxRawTextInput")?.addEventListener("input", renderWxParseMeta);
   $("wxFormatChip")?.addEventListener("click", () => {
     state.wxAutoFormat = !state.wxAutoFormat;
@@ -8088,6 +8305,13 @@ function bindEvents() {
     if (rm) removeAttachment("wx", rm.dataset.removeAttach);
   });
   $("wxCapturedFilesList")?.addEventListener("click", (e) => {
+    const thumb = e.target.closest("[data-preview-wx-img]");
+    if (thumb) {
+      const idx = Number(thumb.dataset.previewWxImg);
+      const file = state.wxCapturedFiles[idx];
+      if (file?.previewUrl) openLightbox(file.previewUrl, file.previewUrl, file.name || "微信截屏");
+      return;
+    }
     const rm = e.target.closest("[data-rm-wx-captured]");
     if (!rm) return;
     const idx = Number(rm.dataset.rmWxCaptured);
@@ -8173,6 +8397,7 @@ async function boot() {
   connectSse();
   startLiveActivityPolling();
   void consumeNativeSharedPayload();
+  void syncWeChatInboxFromServer();
 
   const params = new URLSearchParams(window.location.search);
   const initialThread = params.get("thread");

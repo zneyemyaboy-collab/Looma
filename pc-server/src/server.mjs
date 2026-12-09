@@ -457,7 +457,29 @@ export async function createAgentControlServer({
   });
   await notificationService.load();
 
-  const wechatImportService = new WeChatImportService({ dataDir });
+  const wechatImportService = new WeChatImportService({
+    dataDir,
+    onNewItem: (item) => {
+      broadcastSse("wechat_inbox_item", {
+        item,
+        config: wechatImportService.getPublicConfig(),
+      });
+      const preview = String(item.recordTitle || item.text || "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 68);
+      const fileHint = item.files?.length ? `（附 ${item.files.length} 个截图/文件）` : "";
+      notificationService.emitExternalNotice({
+        kind: "task_completed",
+        severity: "urgent",
+        title: "收到微信新需求 · 文件传输助手",
+        body: `${preview || "已自动抓取最新转发内容"}${fileHint}`,
+        dedupeKey: `wx_inbox:${item.signature || item.id}`,
+        createdAtMs: item.createdAtMs || Date.now(),
+      });
+    },
+  });
+  await wechatImportService.load();
 
   const usageAnalytics = new UsageAnalyticsStore({
     dataDir,
@@ -3343,10 +3365,57 @@ export async function createAgentControlServer({
         return;
       }
 
+      if (pathname === "/api/wechat/inbox" && request.method === "GET") {
+        sendJson(response, 200, {
+          ok: true,
+          config: wechatImportService.getPublicConfig(),
+          items: wechatImportService.listItems(),
+        }, { requestId });
+        return;
+      }
+
+      if (pathname === "/api/wechat/config" && request.method === "POST") {
+        const body = await readJsonBody(request).catch(() => ({}));
+        const config = await wechatImportService.updateConfig(body || {});
+        broadcastSse("wechat_inbox_config", { config });
+        sendJson(response, 200, { ok: true, config }, { requestId });
+        return;
+      }
+
+      if (pathname === "/api/wechat/inbox/ack" && request.method === "POST") {
+        const body = await readJsonBody(request).catch(() => ({}));
+        const res = await wechatImportService.ackInbox({
+          action: String(body?.action || "imported").trim(),
+          id: String(body?.id || "").trim(),
+        });
+        sendJson(response, 200, res, { requestId });
+        return;
+      }
+
+      if (pathname === "/api/wechat/file" && request.method === "GET") {
+        const batchId = url.searchParams.get("batch") || "";
+        const fileName = url.searchParams.get("name") || "";
+        const info = await wechatImportService.resolveInboxFile(batchId, fileName);
+        const mime = lookupFileMimeType(info.name);
+        response.writeHead(200, {
+          "Content-Type": mime,
+          "Content-Length": info.size,
+          "Cache-Control": "private, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+        });
+        createReadStream(info.path).pipe(response);
+        return;
+      }
+
       if (pathname === "/api/wechat/capture" && request.method === "POST") {
         const body = await readJsonBody(request).catch(() => ({}));
-        const mode = String(body?.mode || "window").trim().toLowerCase() === "clipboard" ? "clipboard" : "window";
-        const result = await wechatImportService.captureFromDesktop({ mode });
+        const rawMode = String(body?.mode || "transfer").trim().toLowerCase();
+        const mode = rawMode === "clipboard" ? "clipboard" : (rawMode === "window" ? "window" : "transfer");
+        const result = await wechatImportService.captureFromDesktop({
+          mode,
+          captureScreenshots: body?.captureScreenshots,
+          recentCount: body?.recentCount,
+        });
         sendJson(response, 200, result, { requestId });
         return;
       }

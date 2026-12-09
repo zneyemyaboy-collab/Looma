@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
-import { copyFile, mkdir, stat } from "node:fs/promises";
-import { basename, dirname, extname, resolve } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFile, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
@@ -9,7 +10,18 @@ const DEFAULT_SCRIPT_PATH = resolve(REPO_ROOT, "scripts", "capture-wechat-record
 
 const MAX_CAPTURED_FILES = 10;
 const MAX_SINGLE_FILE_BYTES = 45 * 1024 * 1024;
-const CAPTURE_TIMEOUT_MS = 18_000;
+const MAX_INBOX_ITEMS = 20;
+const CAPTURE_TIMEOUT_MS = 34_000;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
+const BATCH_ID_RE = /^[0-9T_-]{10,36}$/;
+
+const DEFAULT_CONFIG = Object.freeze({
+  autoWatch: false,
+  intervalSec: 45,
+  captureScreenshots: true,
+  recentCount: 6,
+  skipIfUserActiveSec: 15,
+});
 
 const WECHAT_HEADER_RE = /^([^\r\n:：]{1,42})\s+((?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+)?\d{1,2}:\d{2}(?::\d{2})?)$/;
 const WECHAT_COLON_HEADER_RE = /^([^\r\n:：]{1,36})[：:]\s*$/;
@@ -23,6 +35,35 @@ function sanitizeFileName(rawName, fallback = "wechat-file") {
     .trim();
   if (!cleaned || cleaned === "." || cleaned === "..") return fallback;
   return cleaned.slice(0, 140);
+}
+
+function normalizeConfig(raw = {}, base = DEFAULT_CONFIG) {
+  const src = raw && typeof raw === "object" ? raw : {};
+  const b = base && typeof base === "object" ? base : DEFAULT_CONFIG;
+  const intervalRaw = Number(src.intervalSec ?? b.intervalSec ?? 45);
+  const recentRaw = Number(src.recentCount ?? b.recentCount ?? 6);
+  const idleRaw = Number(src.skipIfUserActiveSec ?? b.skipIfUserActiveSec ?? 15);
+  return {
+    autoWatch: Boolean(src.autoWatch ?? b.autoWatch ?? false),
+    intervalSec: Number.isFinite(intervalRaw) ? Math.max(20, Math.min(300, Math.round(intervalRaw))) : 45,
+    captureScreenshots: (src.captureScreenshots ?? b.captureScreenshots ?? true) !== false,
+    recentCount: Number.isFinite(recentRaw) ? Math.max(1, Math.min(20, Math.round(recentRaw))) : 6,
+    skipIfUserActiveSec: Number.isFinite(idleRaw) ? Math.max(0, Math.min(120, Math.round(idleRaw))) : 15,
+  };
+}
+
+function computeCaptureSignature({ recordTitle = "", text = "", files = [] }) {
+  const h = createHash("sha256");
+  h.update(String(recordTitle || "").trim());
+  h.update("\0");
+  h.update(String(text || "").replace(/\s+/g, " ").trim());
+  h.update("\0");
+  const fileNames = files
+    .filter((f) => f && f.kind !== "screenshot")
+    .map((f) => `${f.name}:${f.size || 0}`)
+    .sort();
+  h.update(fileNames.join("|"));
+  return h.digest("hex").slice(0, 24);
 }
 
 export function formatByteSize(bytes) {
@@ -70,8 +111,7 @@ export function parseWeChatChatText(rawText = "") {
   };
 
   for (const rawLine of lines) {
-    const line = rawLine.trimEnd();
-    const trimmed = line.trim();
+    const trimmed = rawLine.trim();
     if (!trimmed) {
       if (current && current.lines.length && current.lines[current.lines.length - 1] !== "") {
         current.lines.push("");
@@ -140,7 +180,14 @@ export function parseWeChatChatText(rawText = "") {
   };
 }
 
-function runPowerShellCapture({ scriptPath, mode, inboxDir }) {
+function runPowerShellCapture({
+  scriptPath,
+  mode,
+  inboxDir,
+  recentCount = 6,
+  captureScreenshots = true,
+  skipIfUserActiveSec = 0,
+}) {
   return new Promise((resolvePromise, rejectPromise) => {
     const args = [
       "-NoProfile",
@@ -153,7 +200,13 @@ function runPowerShellCapture({ scriptPath, mode, inboxDir }) {
       mode,
       "-InboxDir",
       inboxDir,
+      "-RecentCount",
+      String(recentCount),
     ];
+    if (captureScreenshots) args.push("-CaptureScreenshots");
+    if (skipIfUserActiveSec > 0) {
+      args.push("-SkipIfUserActiveSec", String(skipIfUserActiveSec));
+    }
     execFile(
       "powershell.exe",
       args,
@@ -172,7 +225,7 @@ function runPowerShellCapture({ scriptPath, mode, inboxDir }) {
             resolvePromise(parsed);
             return;
           } catch {
-            // Fall through to error branch below.
+            // Fall through below.
           }
         }
         const detail = String(stderr || err?.message || cleanOut || "采集脚本无输出").trim().slice(0, 260);
@@ -186,23 +239,193 @@ export class WeChatImportService {
   #dataDir;
   #scriptPath;
   #platform;
+  #onNewItem;
+  #config = { ...DEFAULT_CONFIG };
+  #items = [];
+  #lastSeenSignature = "";
+  #lastPollAt = "";
+  #lastPollNote = "";
+  #timer = null;
+  #closed = false;
+  #inFlight = null;
 
-  constructor({ dataDir, scriptPath = DEFAULT_SCRIPT_PATH, platform = process.platform } = {}) {
+  constructor({
+    dataDir,
+    scriptPath = DEFAULT_SCRIPT_PATH,
+    platform = process.platform,
+    onNewItem = () => {},
+  } = {}) {
     this.#dataDir = String(dataDir || "").trim();
     this.#scriptPath = scriptPath;
     this.#platform = platform;
+    this.#onNewItem = onNewItem;
   }
 
   getInboxRoot() {
     return resolve(this.#dataDir, "wechat-inbox");
   }
 
-  async captureFromDesktop({ mode = "window" } = {}) {
+  #stateFilePath() {
+    return resolve(this.getInboxRoot(), "state.json");
+  }
+
+  async load() {
+    try {
+      const raw = await readFile(this.#stateFilePath(), "utf8");
+      const parsed = JSON.parse(raw);
+      this.#config = normalizeConfig(parsed?.config, DEFAULT_CONFIG);
+      this.#items = Array.isArray(parsed?.items) ? parsed.items.slice(0, MAX_INBOX_ITEMS) : [];
+      this.#lastSeenSignature = String(parsed?.lastSeenSignature || "").trim();
+    } catch {
+      this.#config = { ...DEFAULT_CONFIG };
+      this.#items = [];
+      this.#lastSeenSignature = "";
+    }
+    this.#syncWatchTimer();
+  }
+
+  async #saveState() {
+    const root = this.getInboxRoot();
+    await mkdir(root, { recursive: true });
+    const target = this.#stateFilePath();
+    const tmp = `${target}.${randomUUID().slice(0, 8)}.tmp`;
+    const body = JSON.stringify({
+      config: this.#config,
+      lastSeenSignature: this.#lastSeenSignature,
+      items: this.#items.slice(0, MAX_INBOX_ITEMS),
+    }, null, 2);
+    await writeFile(tmp, body, "utf8");
+    await rename(tmp, target);
+  }
+
+  getPublicConfig() {
+    return {
+      ...this.#config,
+      lastPollAt: this.#lastPollAt,
+      lastPollNote: this.#lastPollNote,
+      unreadCount: this.#items.filter((it) => !it.imported).length,
+    };
+  }
+
+  listItems() {
+    return this.#items.slice(0, MAX_INBOX_ITEMS);
+  }
+
+  async updateConfig(patch = {}) {
+    const prevWatch = this.#config.autoWatch;
+    this.#config = normalizeConfig(patch, this.#config);
+    if (!prevWatch && this.#config.autoWatch) {
+      this.#lastPollNote = "已开启自动监听，将在电脑空闲时轮询「文件传输助手」";
+    } else if (prevWatch && !this.#config.autoWatch) {
+      this.#lastPollNote = "已关闭自动监听（仍可随时点按钮一键抓取）";
+    }
+    await this.#saveState();
+    this.#syncWatchTimer();
+    return this.getPublicConfig();
+  }
+
+  async ackInbox({ action = "imported", id = "" } = {}) {
+    const cleanId = String(id || "").trim();
+    if (action === "clear") {
+      this.#items = [];
+    } else if (action === "delete" && cleanId) {
+      this.#items = this.#items.filter((it) => it.id !== cleanId);
+    } else if (cleanId) {
+      for (const it of this.#items) {
+        if (it.id === cleanId) it.imported = true;
+      }
+    }
+    await this.#saveState();
+    return {
+      ok: true,
+      config: this.getPublicConfig(),
+      items: this.listItems(),
+    };
+  }
+
+  async resolveInboxFile(batchId = "", fileName = "") {
+    const cleanBatch = String(batchId || "").trim();
+    const cleanName = basename(String(fileName || "").trim());
+    if (!BATCH_ID_RE.test(cleanBatch) || !cleanName || cleanName === "." || cleanName === "..") {
+      throw Object.assign(new Error("无效的微信暂存文件参数"), { status: 400 });
+    }
+    const root = resolve(this.getInboxRoot());
+    const full = resolve(root, cleanBatch, cleanName);
+    if (!full.toLowerCase().startsWith(`${root.toLowerCase()}${sep}`)) {
+      throw Object.assign(new Error("禁止越界访问暂存目录外文件"), { status: 403 });
+    }
+    const st = await stat(full).catch(() => null);
+    if (!st?.isFile()) {
+      throw Object.assign(new Error("暂存文件不存在或已清理"), { status: 404 });
+    }
+    return { path: full, name: cleanName, size: st.size };
+  }
+
+  #syncWatchTimer() {
+    if (this.#timer) {
+      clearInterval(this.#timer);
+      this.#timer = null;
+    }
+    if (this.#closed || !this.#config.autoWatch || this.#platform !== "win32") return;
+    const ms = this.#config.intervalSec * 1000;
+    this.#timer = setInterval(() => {
+      if (this.#inFlight || this.#closed) return;
+      void this.captureFromDesktop({
+        mode: "transfer",
+        captureScreenshots: this.#config.captureScreenshots,
+        recentCount: this.#config.recentCount,
+        skipIfUserActiveSec: this.#config.skipIfUserActiveSec,
+        fromWatcher: true,
+      }).catch((err) => {
+        this.#lastPollAt = new Date().toISOString();
+        this.#lastPollNote = `轮询异常：${String(err?.message || "").slice(0, 80)}`;
+      });
+    }, ms);
+    if (typeof this.#timer.unref === "function") {
+      this.#timer.unref();
+    }
+  }
+
+  close() {
+    this.#closed = true;
+    if (this.#timer) {
+      clearInterval(this.#timer);
+      this.#timer = null;
+    }
+  }
+
+  async captureFromDesktop({
+    mode = "transfer",
+    captureScreenshots,
+    recentCount,
+    skipIfUserActiveSec = 0,
+    fromWatcher = false,
+  } = {}) {
+    if (this.#inFlight) {
+      if (fromWatcher) return { ok: true, skipped: true, skipReason: "busy" };
+      return this.#inFlight;
+    }
+    const job = this.#runCapture({
+      mode,
+      captureScreenshots: captureScreenshots !== undefined ? Boolean(captureScreenshots) : this.#config.captureScreenshots,
+      recentCount: Number.isFinite(Number(recentCount)) ? Number(recentCount) : this.#config.recentCount,
+      skipIfUserActiveSec: Math.max(0, Number(skipIfUserActiveSec || 0)),
+      fromWatcher: Boolean(fromWatcher),
+    });
+    this.#inFlight = job;
+    try {
+      return await job;
+    } finally {
+      if (this.#inFlight === job) this.#inFlight = null;
+    }
+  }
+
+  async #runCapture({ mode, captureScreenshots, recentCount, skipIfUserActiveSec, fromWatcher }) {
     if (this.#platform !== "win32") {
       throw Object.assign(new Error("电脑微信合规采集当前仅支持 Windows 桌面端"), { status: 400 });
     }
-    const cleanMode = mode === "clipboard" ? "clipboard" : "window";
-    const batchId = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const cleanMode = mode === "clipboard" ? "clipboard" : (mode === "window" ? "window" : "transfer");
+    const batchId = `${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}_${randomUUID().slice(0, 4)}`;
     const batchDir = resolve(this.getInboxRoot(), batchId);
     await mkdir(batchDir, { recursive: true });
 
@@ -210,7 +433,16 @@ export class WeChatImportService {
       scriptPath: this.#scriptPath,
       mode: cleanMode,
       inboxDir: batchDir,
+      recentCount,
+      captureScreenshots,
+      skipIfUserActiveSec,
     });
+
+    this.#lastPollAt = new Date().toISOString();
+    if (raw?.skipped) {
+      this.#lastPollNote = "检测到你正在使用电脑，本轮自动轮询已避让";
+      return { ok: true, skipped: true, skipReason: String(raw.skipReason || "skipped") };
+    }
 
     const rawFiles = Array.isArray(raw?.files) ? raw.files : [];
     const stagedFiles = [];
@@ -237,20 +469,34 @@ export class WeChatImportService {
         finalPath = resolve(batchDir, fileName);
         await copyFile(srcPath, finalPath);
       }
+      const kind = item?.kind === "screenshot" ? "screenshot" : "file";
+      const isImage = kind === "screenshot" || IMAGE_EXT_RE.test(fileName);
       stagedFiles.push({
         path: finalPath,
+        batchId,
         name: fileName,
         size: st.size,
         sizeLabel: formatByteSize(st.size),
+        kind,
+        isImage,
+        previewUrl: `/api/wechat/file?batch=${encodeURIComponent(batchId)}&name=${encodeURIComponent(fileName)}`,
       });
     }
 
     const rawText = String(raw?.text || "").trim();
+    const recordTitle = String(raw?.recordTitle || "").trim();
     const parsed = parseWeChatChatText(rawText);
-    return {
-      ok: Boolean(raw?.ok || rawText || stagedFiles.length),
+    const hasContent = Boolean(rawText || stagedFiles.length);
+    const signature = hasContent ? computeCaptureSignature({ recordTitle, text: rawText, files: stagedFiles }) : "";
+
+    const entry = {
+      id: `wx_${randomUUID().slice(0, 10)}`,
+      signature,
+      ok: Boolean(raw?.ok || hasContent),
       mode: cleanMode,
       sourceWindow: String(raw?.sourceWindow || "").trim(),
+      recordTitle,
+      isMergedRecord: Boolean(raw?.isMergedRecord),
       text: rawText,
       formattedText: parsed.formatted,
       senders: parsed.senders,
@@ -260,7 +506,47 @@ export class WeChatImportService {
       files: stagedFiles,
       inboxDir: stagedFiles.length ? batchDir : "",
       warning: String(raw?.warning || "").trim(),
-      capturedAt: new Date().toISOString(),
+      capturedAt: this.#lastPollAt,
+      createdAtMs: Date.now(),
+      imported: !fromWatcher,
+    };
+
+    if (fromWatcher) {
+      if (!hasContent) {
+        this.#lastPollNote = entry.warning ? entry.warning.slice(0, 64) : "文件传输助手暂无新内容";
+        return entry;
+      }
+      if (!this.#lastSeenSignature) {
+        this.#lastSeenSignature = signature;
+        this.#lastPollNote = "已建立基线，等待你转发下一条新需求";
+        await this.#saveState();
+        return { ...entry, seeded: true };
+      }
+      if (signature === this.#lastSeenSignature) {
+        this.#lastPollNote = "监听正常，暂无新消息";
+        return { ...entry, unchanged: true };
+      }
+      this.#lastSeenSignature = signature;
+      this.#items = [entry, ...this.#items.filter((it) => it.signature !== signature)].slice(0, MAX_INBOX_ITEMS);
+      this.#lastPollNote = `已自动抓回：${recordTitle || entry.sourceWindow || "新消息"}`;
+      await this.#saveState();
+      this.#onNewItem(entry);
+      return { ...entry, isNew: true };
+    }
+
+    if (hasContent) {
+      if (cleanMode === "transfer") this.#lastSeenSignature = signature;
+      this.#items = [entry, ...this.#items.filter((it) => it.signature !== signature)].slice(0, MAX_INBOX_ITEMS);
+      this.#lastPollNote = `手动抓回：${recordTitle || entry.sourceWindow || "新内容"}`;
+      await this.#saveState();
+    } else if (entry.warning) {
+      this.#lastPollNote = entry.warning.slice(0, 64);
+    }
+
+    return {
+      ...entry,
+      config: this.getPublicConfig(),
+      items: this.listItems(),
     };
   }
 }

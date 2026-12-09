@@ -452,6 +452,15 @@ export class MobileNotificationService {
     });
   }
 
+  emitExternalNotice(rawNotice, opts = {}) {
+    if (!this.#config.enabled && !opts.forceEmit) return null;
+    return this.#emitNotice(rawNotice, {
+      forceEmit: Boolean(this.#config.enabled || opts.forceEmit),
+      ttlMs: opts.ttlMs ?? 15 * 60_000,
+      dispatchWebhook: opts.dispatchWebhook !== false,
+    });
+  }
+
   #emitNotice(rawNotice, { forceEmit = false, ttlMs = 30 * 60_000, dispatchWebhook = true } = {}) {
     if (!rawNotice || typeof rawNotice !== "object") return null;
     const kind = String(rawNotice.kind || "").trim();
