@@ -3334,7 +3334,7 @@ export class ProviderHub {
       const inRealTemp = isSubpathOrEqual(realTmpDir, realTarget);
       const inRealAgy = Boolean(realAgyBrainDir && isSubpathOrEqual(realAgyBrainDir, realTarget));
       const inRealDsh = Boolean(realDshAttachmentsDir && isSubpathOrEqual(realDshAttachmentsDir, realTarget));
-      const inRealUploads = isSubpathOrEqual(realUploadsDir, realTarget);
+      const inRealUploads = isSubpathOrEqual(realUploadsDir, realTarget) || isSubpathOrEqual(realWechatInboxDir, realTarget);
       const inRealInlinePreview = isSubpathOrEqual(realInlinePreviewDir, realTarget);
       if (!inRealTemp && !inRealAgy && !inRealDsh && !inRealUploads && !inRealInlinePreview) {
         throw Object.assign(new Error("禁止访问目录外符号链接文件"), { status: 403 });
