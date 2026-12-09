@@ -538,11 +538,20 @@ export async function createAgentControlServer({
   });
   await tunnelAuth.load();
 
+  let lastLoggedPublicUrl = "";
   const quickTunnel = new QuickTunnelManager({
     env,
     authGateway: tunnelAuth,
     disabled: disableTunnel,
-    onStateChange: (snapshot) => broadcastSse("tunnel_status", snapshot),
+    onStateChange: (snapshot) => {
+      if (snapshot?.state === "running" && snapshot.publicUrl && snapshot.publicUrl !== lastLoggedPublicUrl) {
+        lastLoggedPublicUrl = snapshot.publicUrl;
+        process.stdout.write(`[Looma] Public tunnel ready: ${snapshot.publicUrl}\n`);
+      } else if (snapshot?.state === "error" || snapshot?.state === "stopped") {
+        lastLoggedPublicUrl = "";
+      }
+      broadcastSse("tunnel_status", snapshot);
+    },
   });
 
   const tailscaleFunnel = new TailscaleFunnelManager({
@@ -4073,7 +4082,6 @@ if (isMain) {
           try {
             const st = await control.quickTunnel.start();
             if (st?.publicUrl) {
-              process.stdout.write(`[Looma] Public tunnel ready: ${st.publicUrl}\n`);
               return;
             }
           } catch (err) {

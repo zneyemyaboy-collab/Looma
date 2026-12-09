@@ -978,7 +978,7 @@ export class QuickTunnelManager {
         ];
         try {
           await this.#runTunnelAttempt(binPath, cfArgs, {
-            waitReadyMs: Math.min(waitReadyMs, 12_000),
+            waitReadyMs,
             providerLabel: "cloudflared",
           });
           return;
