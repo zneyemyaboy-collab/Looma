@@ -25,7 +25,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/fonts/antigravity-fonts.css?v=20261208m19" />
-  <link rel="stylesheet" href="/mobile.css?v=20261209m38" />
+  <link rel="stylesheet" href="/mobile.css?v=20261209m39" />
 </head>
 <body>
   <div id="app" class="app">
@@ -87,6 +87,10 @@
         </div>
         <div class="chat-header-right">
           <div id="chatStateBadge" class="chat-state-badge" hidden></div>
+          <button type="button" id="chatNotifyBtn" class="chat-notify-btn notify-icon-btn" aria-label="手机通知设置" title="手机通知">
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+            <span id="chatNotifyBadgeDot" class="notify-badge-dot" hidden></span>
+          </button>
           <button type="button" id="chatQuotaBtn" class="chat-quota-btn" aria-label="额度与余额" title="额度与余额">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21a9 9 0 1 1 9-9"/><path d="M12 12l4-4"/><path d="M16 17h5M18.5 14.5v5"/></svg>
             <span id="chatQuotaLabel" class="chat-quota-label">额度</span>
@@ -352,7 +356,7 @@
           <div class="notify-row">
             <div class="notify-row-main">
               <div class="notify-row-title">仅离开当前对话时提醒</div>
-              <div class="notify-row-desc">正看着当前任务回复时不重复弹系统通知</div>
+              <div class="notify-row-desc">关闭后，留在当前对话内收到回复也会弹横幅与提示音</div>
             </div>
             <label class="switch-ctrl" aria-label="仅离开当前对话时提醒">
               <input type="checkbox" id="notifyOnlyBgSwitch" checked />
@@ -472,6 +476,6 @@
 
     <div id="toast" class="toast" hidden></div>
   </div>
-  <script type="module" src="/mobile.js?v=20261209m38"></script>
+  <script type="module" src="/mobile.js?v=20261209m39"></script>
 </body>
 </html>

@@ -222,6 +222,8 @@ const state = {
   unreadNoticeCount: 0,
   seenNoticeKeys: new Map(),
   lastThreadIssueAt: new Map(),
+  lastCompletedNoticeAtByThread: new Map(),
+  runningThreadsSnapshot: new Map(),
   lastNoticePollMs: 0,
   quotaAlertSeeded: false,
   lastQuotaAlertAt: new Map(),
@@ -4965,6 +4967,7 @@ async function refreshThreads() {
     const thData = await apiGet("/api/threads?limit=80");
     state.threads = (Array.isArray(thData.threads) ? thData.threads : [])
       .filter((t) => ALLOWED_PROVIDERS.has(t.provider));
+    syncRunningThreadsFromList(state.threads);
     try {
       localStorage.setItem(THREADS_CACHE_KEY, JSON.stringify(state.threads.slice(0, 60)));
     } catch {}
@@ -5091,6 +5094,7 @@ async function handleSendPrompt() {
         media: optimisticMedia,
       });
       state.livePhaseByThread.set(thread.id, `${providerName(thread.provider)} 正在处理…`);
+      trackRunningThread(thread.id, { provider: thread.provider, title: thread.name });
       state.streamingText = "";
       state.streamingThought = "";
       if (state.activeThread) state.activeThread.live = true;
@@ -5120,6 +5124,7 @@ async function handleSendPrompt() {
         scheduleActiveThreadReload(650, { force: true });
       } catch (sendErr) {
         if (pendingEntry) removePendingUserMessage(thread.id, pendingEntry.id);
+        untrackRunningThread(thread.id);
         state.livePhaseByThread.delete(thread.id);
         if (state.activeThread?.id === thread.id) state.activeThread.live = false;
         input.value = rawText;
@@ -5157,6 +5162,7 @@ async function handleStopTurn() {
   if (stopBtn) stopBtn.disabled = true;
 
   // 0ms 即时反馈：先切换状态文字与顶栏徽章，避免等待公网往返和后端 2s 轮询时像“没点上”
+  untrackRunningThread(tid);
   const prevPhase = state.livePhaseByThread.get(tid) || `${providerName(thread.provider)} 正在处理…`;
   state.livePhaseByThread.set(tid, "正在停止…");
   const badge = $("chatStateBadge");
@@ -5340,6 +5346,7 @@ async function submitNewTask() {
         media: optimisticMedia,
       });
       state.livePhaseByThread.set(newId, `${providerName(provider)} 正在处理…`);
+      trackRunningThread(newId, { provider, title: newThread?.name || prompt.slice(0, 42) });
       await openThread(newId, {
         seedThread: newThread || {
           id: newId,
@@ -5437,6 +5444,90 @@ function saveRecentNoticesLocal() {
 
 function hasNativeNotificationBridge() {
   return Boolean(window.HarmonyBridge && typeof window.HarmonyBridge.showNotification === "function");
+}
+
+function isLegacyNativeShell() {
+  return Boolean(window.HarmonyBridge && typeof window.HarmonyBridge.showNotification !== "function");
+}
+
+function trackRunningThread(threadId, meta = {}) {
+  const tid = String(threadId || "").trim();
+  if (!tid) return;
+  const prev = state.runningThreadsSnapshot.get(tid);
+  state.runningThreadsSnapshot.set(tid, {
+    provider: String(meta.provider || prev?.provider || "").trim(),
+    title: String(meta.title || prev?.title || "").trim(),
+    startedAt: prev?.startedAt || Date.now(),
+  });
+}
+
+function untrackRunningThread(threadId) {
+  const tid = String(threadId || "").trim();
+  if (!tid) return;
+  state.runningThreadsSnapshot.delete(tid);
+}
+
+function triggerPollingTurnCompleted(threadId, meta = {}) {
+  const tid = String(threadId || "").trim();
+  if (!tid) return;
+  untrackRunningThread(tid);
+  const lastAt = state.lastCompletedNoticeAtByThread.get(tid) || 0;
+  if (Date.now() - lastAt < 15_000) return;
+
+  const pName = providerName(meta.provider || (state.activeThread?.id === tid ? state.activeThread.provider : ""));
+  const titleLabel = resolveLocalThreadTitle(tid, meta.title);
+  let rawMsg = "";
+  if (state.activeThread?.id === tid && Array.isArray(state.activeThread.turns)) {
+    const turns = state.activeThread.turns;
+    for (let i = turns.length - 1; i >= 0 && !rawMsg; i -= 1) {
+      const items = Array.isArray(turns[i]?.items) ? turns[i].items : [];
+      for (let j = items.length - 1; j >= 0; j -= 1) {
+        if (items[j]?.type === "agentMessage" && items[j].text) {
+          rawMsg = String(items[j].text);
+          break;
+        }
+      }
+    }
+  }
+  const preview = rawMsg
+    .replace(/```[\s\S]*?```/g, " [代码] ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/[`*_#>]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 68);
+  deliverMobileNotice({
+    kind: "task_completed",
+    severity: "normal",
+    title: `任务已完成 · ${pName}`,
+    body: `「${titleLabel}」${preview || "已执行完毕，点击查看结果"}`,
+    threadId: tid,
+    provider: String(meta.provider || ""),
+    dedupeKey: `completed:${tid}:poll_${Math.floor(Date.now() / 12_000)}`,
+    createdAtMs: Date.now(),
+  });
+}
+
+function syncRunningThreadsFromList(threads = []) {
+  const now = Date.now();
+  const byId = new Map();
+  for (const t of threads) {
+    if (!t?.id) continue;
+    byId.set(t.id, t);
+    if (t.live) {
+      trackRunningThread(t.id, { provider: t.provider, title: t.name });
+    }
+  }
+  for (const [tid, prev] of Array.from(state.runningThreadsSnapshot.entries())) {
+    const found = byId.get(tid);
+    if (!found || found.live) continue;
+    const hasPending = Boolean(state.pendingUserMessages.get(tid)?.length);
+    if (hasPending || (now - Number(prev.startedAt || 0)) < 3_500) continue;
+    triggerPollingTurnCompleted(tid, {
+      provider: found.provider || prev.provider,
+      title: found.name || prev.title,
+    });
+  }
 }
 
 function getDeviceNotificationPermission() {
@@ -5769,6 +5860,10 @@ function deliverMobileNotice(rawNotice, { force = false } = {}) {
   };
 
   state.lastNoticePollMs = Math.max(state.lastNoticePollMs, nowMs);
+  if (kind === "task_completed" && notice.threadId) {
+    state.lastCompletedNoticeAtByThread.set(notice.threadId, nowMs);
+    untrackRunningThread(notice.threadId);
+  }
   if (kind !== "test") {
     mergeRecentNotices([notice]);
   }
@@ -5986,14 +6081,16 @@ function checkClientQuotaLowAlerts(quotas = []) {
 }
 
 function renderNotifyTrigger() {
-  const btn = $("notifyBtn");
-  const dot = $("notifyBadgeDot");
-  if (!btn || !dot) return;
   const enabled = Boolean(state.notifyPrefs.enabled);
   const hasUnread = state.unreadNoticeCount > 0;
-  btn.classList.toggle("is-enabled", enabled);
-  btn.classList.toggle("has-unread", hasUnread);
-  dot.hidden = !enabled && !hasUnread;
+  for (const [btnId, dotId] of [["notifyBtn", "notifyBadgeDot"], ["chatNotifyBtn", "chatNotifyBadgeDot"]]) {
+    const btn = $(btnId);
+    const dot = $(dotId);
+    if (!btn || !dot) continue;
+    btn.classList.toggle("is-enabled", enabled);
+    btn.classList.toggle("has-unread", hasUnread);
+    dot.hidden = !enabled && !hasUnread;
+  }
 }
 
 function renderNotifyRecentList() {
@@ -6129,6 +6226,11 @@ function renderNotifySheet() {
       permBar.classList.add("is-warn");
       permBadge.textContent = "尚未授予系统通知权限，授权后可在手机通知栏弹出横幅";
       grantBtn.hidden = false;
+    } else if (isLegacyNativeShell()) {
+      permBar.hidden = false;
+      permBar.classList.add("is-warn");
+      permBadge.textContent = "检测到旧版鸿蒙安装包，缺少系统通知栏权限：用数据线重装新版即可弹系统通知（当前仅应用内横幅生效）";
+      grantBtn.hidden = true;
     } else {
       permBar.hidden = false;
       permBadge.textContent = "当前环境使用应用内横幅 + 提示音提醒（需要息屏推送可展开下方远程推送）";
@@ -6227,6 +6329,10 @@ function startLiveActivityPolling() {
 
             if (act.live) {
               if (state.activeThread) state.activeThread.live = true;
+              trackRunningThread(targetId, {
+                provider: state.activeThread?.provider,
+                title: state.activeThread?.name,
+              });
               const rawPhaseText = String(act.activity?.phase || "").trim();
               const phaseText = rawPhaseText ? formatLivePhaseLabel(rawPhaseText, state.activeThread?.provider) : "";
               if (phaseText) {
@@ -6279,6 +6385,7 @@ function startLiveActivityPolling() {
             } else if (!hasVeryFreshPending) {
               // 后端明确已结束：立刻清除运行态并把最终完整回复拉满
               if (wasRunning || prevLive || state.livePhaseByThread.has(targetId)) {
+                const trackedRunning = state.runningThreadsSnapshot.get(targetId);
                 state.livePhaseByThread.delete(targetId);
                 state.streamingText = "";
                 state.streamingThought = "";
@@ -6286,6 +6393,12 @@ function startLiveActivityPolling() {
                 if (state.activeThread) state.activeThread.live = false;
                 renderChatHeader();
                 renderLiveTurn();
+                if (trackedRunning) {
+                  triggerPollingTurnCompleted(targetId, {
+                    provider: state.activeThread?.provider || trackedRunning.provider,
+                    title: state.activeThread?.name || trackedRunning.title,
+                  });
+                }
                 scheduleActiveThreadReload(80, { force: true });
                 scheduleRefreshThreads(300);
               } else if (act.changed) {
@@ -6524,6 +6637,7 @@ function connectSse() {
       const { method, params } = evt;
       if (method === "turn/started") {
         state.livePhaseByThread.set(tid, "Codex 正在执行…");
+        trackRunningThread(tid, { provider: evt.provider || "codex", title: evt.title });
         if (isActive) {
           state.streamingText = "";
           state.streamingThought = "";
@@ -6584,6 +6698,7 @@ function connectSse() {
       } else if (method === "item/completed") {
         if (isActive) scheduleActiveThreadReload(420, { force: false });
       } else if (method === "turn/completed") {
+        untrackRunningThread(tid);
         state.livePhaseByThread.delete(tid);
         if (isActive) {
           state.streamingText = "";
@@ -6602,6 +6717,7 @@ function connectSse() {
 
     if (evt.type === "turn_started") {
       state.livePhaseByThread.set(tid, `${pName} 正在执行…`);
+      trackRunningThread(tid, { provider: evt.provider, title: evt.title });
       if (isActive) {
         state.streamingText = "";
         state.streamingThought = "";
@@ -6658,6 +6774,7 @@ function connectSse() {
         fallbackTitle: evt.title,
       });
     } else if (evt.type === "turn_completed") {
+      untrackRunningThread(tid);
       state.livePhaseByThread.delete(tid);
       if (isActive) {
         state.streamingText = "";
@@ -7322,6 +7439,7 @@ function bindEvents() {
 
   /* 手机通知设置抽屉 & 悬浮横幅 */
   $("notifyBtn")?.addEventListener("click", openNotifySheet);
+  $("chatNotifyBtn")?.addEventListener("click", openNotifySheet);
   $("closeNotifySheetBtn")?.addEventListener("click", closeNotifySheet);
   $("notifySheetBackdrop")?.addEventListener("click", (e) => {
     if (e.target === $("notifySheetBackdrop")) closeNotifySheet();
@@ -7452,6 +7570,21 @@ function bindEvents() {
       dedupeKey: `test:${Date.now()}`,
       createdAtMs: Date.now(),
     }, { force: true });
+    const perm = getDeviceNotificationPermission();
+    if (hasNativeNotificationBridge()) {
+      showToast(
+        perm === "granted"
+          ? "已发送手机系统通知 + 应用内横幅"
+          : "已弹出应用内横幅（开启系统通知权限后可弹手机通知栏）",
+        2800,
+      );
+    } else if (isLegacyNativeShell()) {
+      showToast("已弹出应用内横幅（系统通知栏需先连数据线安装新版鸿蒙安装包）", 3400);
+    } else if (perm === "granted") {
+      showToast("已发送浏览器系统通知 + 应用内横幅", 2600);
+    } else {
+      showToast("已弹出应用内横幅", 2200);
+    }
   });
   $("notifyClearRecentBtn")?.addEventListener("click", () => {
     state.recentNotices = [];

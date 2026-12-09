@@ -505,6 +505,46 @@ button, input, textarea, select {
   flex-shrink: 0;
 }
 
+.chat-notify-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex-shrink: 0;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.chat-notify-btn:active {
+  transform: scale(0.95);
+}
+
+.chat-notify-btn.is-enabled {
+  color: var(--text);
+  border-color: color-mix(in srgb, var(--accent) 42%, var(--border));
+}
+
+.chat-notify-btn .notify-badge-dot {
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+}
+
+.chat-notify-btn.has-unread .notify-badge-dot {
+  top: 3.5px;
+  right: 3.5px;
+  width: 6.5px;
+  height: 6.5px;
+}
+
 .chat-quota-btn {
   position: relative;
   display: inline-flex;
