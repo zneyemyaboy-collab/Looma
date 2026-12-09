@@ -3797,16 +3797,21 @@ function removePendingUserMessage(threadId, entryId) {
 }
 
 function reconcilePendingUserMessages(thread, turns) {
-  const list = state.pendingUserMessages.get(thread.id);
+  const tid = typeof thread === "string" ? thread : thread?.id;
+  if (!tid) return [];
+  const threadRef = typeof thread === "string"
+    ? (state.activeThread?.id === thread ? state.activeThread : { id: thread })
+    : thread;
+  const list = state.pendingUserMessages.get(tid);
   if (!list || !list.length) return [];
   const now = Date.now();
-  const running = isThreadRunning(thread);
+  const running = isThreadRunning(threadRef);
   const maxAge = running ? 600_000 : 90_000;
   const kept = [];
   for (const entry of list) {
     if ((now - entry.sentAt) >= maxAge) continue;
     // 1. 总匹配次数严格大于发送前基线（完美兼容连续发送相同短句如“继续”）
-    const curCount = countMatchingUserMessages(turns, entry.normText, thread.id);
+    const curCount = countMatchingUserMessages(turns, entry.normText, tid);
     if (curCount > entry.baseMatchCount) continue;
     // 2. 仅在发送后新增的 turn 中做宽松包含匹配（兼容引擎附带前缀/换行改写）
     let foundInNewTurn = false;
@@ -3815,7 +3820,7 @@ function reconcilePendingUserMessages(thread, turns) {
         const items = Array.isArray(turns[ti]?.items) ? turns[ti].items : [];
         for (const item of items) {
           if (item?.type !== "userMessage") continue;
-          const { text } = extractUserMessageParts(item, thread.id);
+          const { text } = extractUserMessageParts(item, tid);
           const nt = normalizeMsgText(text);
           if (nt && (nt === entry.normText || nt.includes(entry.normText) || entry.normText.includes(nt))) {
             foundInNewTurn = true;
@@ -3828,8 +3833,8 @@ function reconcilePendingUserMessages(thread, turns) {
     if (foundInNewTurn) continue;
     kept.push(entry);
   }
-  if (kept.length) state.pendingUserMessages.set(thread.id, kept);
-  else state.pendingUserMessages.delete(thread.id);
+  if (kept.length) state.pendingUserMessages.set(tid, kept);
+  else state.pendingUserMessages.delete(tid);
   return kept;
 }
 
@@ -4731,7 +4736,7 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   const serverRunning = Boolean(threadObj?.live) || lastTurn?.status === "inProgress";
 
   // 先核对乐观消息是否已落盘，再决定是否需要保留“正在处理”保护
-  const remainingPending = reconcilePendingUserMessages(threadId, turns);
+  const remainingPending = reconcilePendingUserMessages({ ...threadObj, id: threadId }, turns);
   const lastPending = remainingPending.length ? remainingPending[remainingPending.length - 1] : null;
   const hasFreshPending = Boolean(lastPending && (Date.now() - lastPending.sentAt) < 10_000);
 

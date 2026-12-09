@@ -373,6 +373,78 @@ export function decodeAntigravityErrorStepPayload(payloadBuf, metadataBuf = null
   };
 }
 
+function extractStepMetadataCreatedAtSec(metadataBuf) {
+  const meta = Buffer.isBuffer(metadataBuf) ? metadataBuf : (metadataBuf ? Buffer.from(metadataBuf) : null);
+  if (!meta?.length) return 0;
+  for (const mf of iterProtobufFields(meta)) {
+    if (mf.fieldNo === 1) {
+      const sec = decodeProtobufTimestampSeconds(mf.bytes);
+      if (sec > 0) return sec;
+    }
+  }
+  return 0;
+}
+
+function rowToTailError(row) {
+  const decoded = decodeAntigravityErrorStepPayload(row?.step_payload, row?.metadata);
+  if (!decoded?.message) return null;
+  return {
+    stepIndex: Number(row.idx),
+    message: decoded.message,
+    shortError: decoded.shortError,
+    detail: decoded.detail,
+    model: decoded.model,
+    reason: decoded.reason,
+    isRetryAttempt: decoded.isRetryAttempt,
+    createdAt: decoded.createdAt,
+    createdAtSec: decoded.createdAtSec,
+  };
+}
+
+function queryAntigravityTailError(db) {
+  const rows = db.prepare(
+    "SELECT idx, step_type, metadata, step_payload FROM steps ORDER BY idx DESC LIMIT 6",
+  ).all();
+  let tailErr = null;
+  let latestNonErrorTs = 0;
+  for (const row of rows) {
+    const stepType = Number(row?.step_type);
+    if (stepType === 101) continue;
+    if (stepType === 17) {
+      tailErr = rowToTailError(row);
+    } else {
+      latestNonErrorTs = extractStepMetadataCreatedAtSec(row?.metadata);
+    }
+    break;
+  }
+
+  // 当 Antigravity 因回退/重建导致 step_index 回绕（新步骤覆写较小 idx、旧尾步残留较大 idx）时，
+  // 仅看 ORDER BY idx DESC 会漏掉覆写在中间位置的最新 ERROR_MESSAGE（step_type = 17）。
+  const errRows = db.prepare(
+    "SELECT idx, step_type, metadata, step_payload FROM steps WHERE step_type = 17 ORDER BY idx DESC LIMIT 16",
+  ).all();
+  let newestErr = tailErr;
+  for (const row of errRows) {
+    const candidateTs = extractStepMetadataCreatedAtSec(row?.metadata);
+    const curTs = Number(newestErr?.createdAtSec || 0);
+    if (candidateTs <= 0) continue;
+    if (candidateTs > curTs || (candidateTs === curTs && Number(row.idx) > Number(newestErr?.stepIndex ?? -1))) {
+      const parsed = rowToTailError(row);
+      if (parsed) newestErr = parsed;
+    }
+  }
+  if (!newestErr) return null;
+  if (tailErr && newestErr.stepIndex === tailErr.stepIndex) return tailErr;
+  if (latestNonErrorTs > 0 && newestErr.createdAtSec > latestNonErrorTs) {
+    const laterRows = db.prepare(
+      "SELECT idx, metadata FROM steps WHERE idx > ? AND step_type NOT IN (17, 101) ORDER BY idx ASC LIMIT 12",
+    ).all(newestErr.stepIndex);
+    const superseded = laterRows.some((lr) => extractStepMetadataCreatedAtSec(lr?.metadata) >= newestErr.createdAtSec);
+    if (!superseded) return newestErr;
+  }
+  return tailErr;
+}
+
 export function readAntigravityTailErrorSync(appDataDir, rawId) {
   const cleanId = String(rawId || "").trim();
   if (!appDataDir || !cleanId) return null;
@@ -412,31 +484,7 @@ export function readAntigravityTailErrorSync(appDataDir, rawId) {
   let db;
   try {
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    const rows = db.prepare(
-      "SELECT idx, step_type, metadata, step_payload FROM steps ORDER BY idx DESC LIMIT 6",
-    ).all();
-    let tailErr = null;
-    for (const row of rows) {
-      const stepType = Number(row?.step_type);
-      if (stepType === 101) continue;
-      if (stepType === 17) {
-        const decoded = decodeAntigravityErrorStepPayload(row?.step_payload, row?.metadata);
-        if (decoded?.message) {
-          tailErr = {
-            stepIndex: Number(row.idx),
-            message: decoded.message,
-            shortError: decoded.shortError,
-            detail: decoded.detail,
-            model: decoded.model,
-            reason: decoded.reason,
-            isRetryAttempt: decoded.isRetryAttempt,
-            createdAt: decoded.createdAt,
-            createdAtSec: decoded.createdAtSec,
-          };
-        }
-      }
-      break;
-    }
+    const tailErr = queryAntigravityTailError(db);
     setBoundedLruCache(tailErrorCache, MAX_TAIL_ERROR_CACHE, cacheKey, {
       dbMtimeMs: dbSt.mtimeMs,
       dbSize: dbSt.size,
@@ -484,31 +532,7 @@ export async function readAntigravityTailError(appDataDir, rawId) {
   let db;
   try {
     db = new DatabaseSync(dbPath, { open: true, readOnly: true });
-    const rows = db.prepare(
-      "SELECT idx, step_type, metadata, step_payload FROM steps ORDER BY idx DESC LIMIT 6",
-    ).all();
-    let tailErr = null;
-    for (const row of rows) {
-      const stepType = Number(row?.step_type);
-      if (stepType === 101) continue;
-      if (stepType === 17) {
-        const decoded = decodeAntigravityErrorStepPayload(row?.step_payload, row?.metadata);
-        if (decoded?.message) {
-          tailErr = {
-            stepIndex: Number(row.idx),
-            message: decoded.message,
-            shortError: decoded.shortError,
-            detail: decoded.detail,
-            model: decoded.model,
-            reason: decoded.reason,
-            isRetryAttempt: decoded.isRetryAttempt,
-            createdAt: decoded.createdAt,
-            createdAtSec: decoded.createdAtSec,
-          };
-        }
-      }
-      break;
-    }
+    const tailErr = queryAntigravityTailError(db);
     setBoundedLruCache(tailErrorCache, MAX_TAIL_ERROR_CACHE, cacheKey, {
       dbMtimeMs: dbSt.mtimeMs,
       dbSize: dbSt.size,
@@ -1769,37 +1793,106 @@ function exactTranscriptStepKey(step) {
   return `${step.step_index}|${step.type || ""}|${step.created_at || ""}`;
 }
 
+function parseStepCreatedAtMs(step) {
+  const raw = step?.created_at;
+  if (!raw) return 0;
+  const ms = Date.parse(String(raw));
+  return Number.isFinite(ms) ? ms : 0;
+}
+
 function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = null, detail = "full", extraSteps = [] } = {}) {
   const steps = [];
-  const seenIndexes = new Set();
+  const seenExactKeys = new Set();
+  const seenByIndex = new Map();
+  let maxSeenIndex = -1;
+  let hasStepIndexRewind = false;
   for (const line of lines) {
     if (!line.trim()) continue;
     try {
       const parsed = JSON.parse(line);
       steps.push(parsed);
-      if (Number.isInteger(Number(parsed?.step_index))) {
-        seenIndexes.add(Number(parsed.step_index));
+      const exactKey = exactTranscriptStepKey(parsed);
+      if (exactKey) seenExactKeys.add(exactKey);
+      const idxNum = Number(parsed?.step_index);
+      if (Number.isInteger(idxNum)) {
+        if (idxNum < maxSeenIndex) hasStepIndexRewind = true;
+        else maxSeenIndex = idxNum;
+        const prev = seenByIndex.get(idxNum);
+        const curTs = parseStepCreatedAtMs(parsed);
+        if (!prev || curTs >= prev.ts) {
+          seenByIndex.set(idxNum, { type: String(parsed?.type || ""), ts: curTs });
+        }
       }
     } catch {
       // Ignore partial line.
     }
   }
   if (Array.isArray(extraSteps) && extraSteps.length > 0) {
-    let inserted = false;
+    const accepted = [];
     for (const extra of extraSteps) {
       if (!extra || typeof extra !== "object") continue;
+      const exactKey = exactTranscriptStepKey(extra);
+      if (exactKey && seenExactKeys.has(exactKey)) continue;
       const idxNum = Number(extra.step_index);
-      if (Number.isInteger(idxNum) && seenIndexes.has(idxNum)) continue;
-      steps.push(extra);
-      if (Number.isInteger(idxNum)) seenIndexes.add(idxNum);
-      inserted = true;
+      const extraTs = parseStepCreatedAtMs(extra);
+      if (Number.isInteger(idxNum) && seenByIndex.has(idxNum)) {
+        const existing = seenByIndex.get(idxNum);
+        const isNewerErrorOverwritingOldStep = extra.type === "ERROR_MESSAGE"
+          && existing.type !== "ERROR_MESSAGE"
+          && extraTs > 0
+          && (existing.ts <= 0 || extraTs > existing.ts);
+        if (!isNewerErrorOverwritingOldStep) continue;
+      }
+      accepted.push(extra);
+      if (exactKey) seenExactKeys.add(exactKey);
+      if (Number.isInteger(idxNum)) {
+        seenByIndex.set(idxNum, { type: String(extra.type || ""), ts: extraTs });
+      }
     }
-    if (inserted) {
-      steps.sort((a, b) => {
-        const ai = Number.isFinite(Number(a?.step_index)) ? Number(a.step_index) : Number.MAX_SAFE_INTEGER;
-        const bi = Number.isFinite(Number(b?.step_index)) ? Number(b.step_index) : Number.MAX_SAFE_INTEGER;
-        return ai - bi;
-      });
+    if (accepted.length > 0) {
+      if (!hasStepIndexRewind) {
+        for (const extra of accepted) steps.push(extra);
+        steps.sort((a, b) => {
+          const ai = Number.isFinite(Number(a?.step_index)) ? Number(a.step_index) : Number.MAX_SAFE_INTEGER;
+          const bi = Number.isFinite(Number(b?.step_index)) ? Number(b.step_index) : Number.MAX_SAFE_INTEGER;
+          return ai - bi;
+        });
+      } else {
+        // 发生 step_index 回绕时严禁按 step_index 全局重排（否则新消息会被倒插回旧回复之前“凭空消失”）；
+        // 保持 transcript.jsonl 真实追加顺序，把每条 DB 异常按前驱步骤/时间戳精准插回对应位置。
+        accepted.sort((a, b) => {
+          const at = parseStepCreatedAtMs(a);
+          const bt = parseStepCreatedAtMs(b);
+          if (at !== bt) return at - bt;
+          return (Number(a?.step_index) || 0) - (Number(b?.step_index) || 0);
+        });
+        for (const extra of accepted) {
+          const idxNum = Number(extra.step_index);
+          const extraTs = parseStepCreatedAtMs(extra);
+          let insertAt = -1;
+          if (Number.isInteger(idxNum)) {
+            for (let i = steps.length - 1; i >= 0; i -= 1) {
+              if (Number(steps[i]?.step_index) !== idxNum - 1) continue;
+              const stTs = parseStepCreatedAtMs(steps[i]);
+              if (!extraTs || !stTs || stTs <= extraTs + 5_000) {
+                insertAt = i + 1;
+                break;
+              }
+            }
+          }
+          if (insertAt < 0 && extraTs > 0) {
+            for (let i = steps.length - 1; i >= 0; i -= 1) {
+              const stTs = parseStepCreatedAtMs(steps[i]);
+              if (stTs > 0 && stTs <= extraTs) {
+                insertAt = i + 1;
+                break;
+              }
+            }
+          }
+          if (insertAt < 0) steps.push(extra);
+          else steps.splice(insertAt, 0, extra);
+        }
+      }
     }
   }
 
