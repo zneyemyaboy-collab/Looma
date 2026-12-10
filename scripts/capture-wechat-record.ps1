@@ -40,6 +40,8 @@ public static class WxNative {
   public const int SW_RESTORE = 9;
   public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
   public const uint MOUSEEVENTF_LEFTUP = 0x0004;
+  public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
+  public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
   public const uint MOUSEEVENTF_WHEEL = 0x0800;
   public const uint PW_RENDERFULLCONTENT = 0x00000002;
   public const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
@@ -129,6 +131,21 @@ public static class WxNative {
     }
   }
 
+  public static void RightClickAt(int x, int y) {
+    SetCursorPos(x, y);
+    System.Threading.Thread.Sleep(55);
+    mouse_event(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, UIntPtr.Zero);
+    mouse_event(MOUSEEVENTF_RIGHTUP, 0, 0, 0, UIntPtr.Zero);
+  }
+
+  public static void PressEscape() {
+    const byte VK_ESCAPE = 0x1B;
+    const uint KEYEVENTF_KEYUP = 0x0002;
+    keybd_event(VK_ESCAPE, 0, 0, UIntPtr.Zero);
+    System.Threading.Thread.Sleep(25);
+    keybd_event(VK_ESCAPE, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+  }
+
   public static void WheelScrollAt(int x, int y, int delta, int steps) {
     SetCursorPos(x, y);
     System.Threading.Thread.Sleep(40);
@@ -180,9 +197,16 @@ $result = [ordered]@{
 $capturedFiles = New-Object System.Collections.Generic.List[object]
 $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
+$script:RunTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $script:TotalShotCount = 0
 $script:NestedOpenedCount = 0
+$script:AutoDownloadCount = 0
+$script:MaxAutoDownloads = 2
+$script:AutoDownloadDeadlineSec = 42
 $script:VisitedNestedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+$script:AttemptedDownloadKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:PendingDownloadNames = New-Object System.Collections.Generic.List[string]
+$script:SkippedLargeFiles = New-Object System.Collections.Generic.List[string]
 
 function Emit-Progress {
   param([int]$Pct, [string]$Label)
@@ -791,6 +815,177 @@ function Collect-MatchingReceivedFiles {
   }
 }
 
+function Find-MatchingLocalFileInfo {
+  param(
+    [string]$FileName,
+    [double]$ExpectedMb = -1.0,
+    [datetime]$MinWriteTime = ([datetime]::MinValue)
+  )
+  $dirs = Get-WeChatReceivedFileDirs
+  if ($dirs.Count -eq 0 -or [string]::IsNullOrWhiteSpace($FileName)) { return $null }
+  $targetLower = $FileName.Trim().ToLowerInvariant()
+  $targetStem = [System.IO.Path]::GetFileNameWithoutExtension($targetLower)
+  $targetExt = [System.IO.Path]::GetExtension($targetLower)
+  $targetBase = "$([regex]::Replace($targetStem, '\(\d+\)$', '').Trim())$targetExt"
+  $cutoff = if ($MinWriteTime -gt [datetime]::MinValue) { $MinWriteTime } else { (Get-Date).AddDays(-30) }
+  $best = $null
+  foreach ($d in $dirs) {
+    $isVideoDir = ($d -match '(?:msg|FileStorage)\\video$')
+    Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+      $nm = $_.Name
+      if ($nm -match '\.(?:tmp|part|crdownload|downloading|dat|db|db-wal|db-shm|bak|ini|lnk)$') { return }
+      if ($isVideoDir -and $nm -match '\.(?:jpe?g|png|webp)$') { return }
+      if ($_.Length -le 0 -or $_.LastWriteTime -lt $cutoff) { return }
+      $ln = $nm.ToLowerInvariant()
+      $st = [System.IO.Path]::GetFileNameWithoutExtension($ln)
+      $ex = [System.IO.Path]::GetExtension($ln)
+      $base = "$([regex]::Replace($st, '\(\d+\)$', '').Trim())$ex"
+      if ($ln -ne $targetLower -and $base -ne $targetBase) { return }
+      if ($ExpectedMb -gt 0) {
+        $fMb = $_.Length / 1048576.0
+        $tol = [Math]::Max(0.08, $ExpectedMb * 0.03)
+        if ([Math]::Abs($fMb - $ExpectedMb) -gt $tol) { return }
+      }
+      if ($null -eq $best -or $_.LastWriteTime -gt $best.LastWriteTime) {
+        $best = $_
+      }
+    }
+  }
+  return $best
+}
+
+function Try-DownloadMissingFileCards {
+  param(
+    $HostWin,
+    $ListEl,
+    $WinRect,
+    [switch]$RightAligned
+  )
+  if ($null -eq $HostWin -or $null -eq $ListEl) { return }
+  if ($script:AutoDownloadCount -ge $script:MaxAutoDownloads) { return }
+  if ($script:RunTimer.Elapsed.TotalSeconds -ge $script:AutoDownloadDeadlineSec) { return }
+
+  $visItems = Get-DirectListItems -ListEl $ListEl
+  $extPattern = '([^\r\n\[\]<>:"/\\|?*]{1,120}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|tar|gz|csv|txt|md|json|xml|html?|mp4|mov|mkv|avi|webm|m4v|mp3|m4a|wav|aac|flac|ogg))'
+  foreach ($vi in $visItems) {
+    if ($script:AutoDownloadCount -ge $script:MaxAutoDownloads) { break }
+    if ($script:RunTimer.Elapsed.TotalSeconds -ge $script:AutoDownloadDeadlineSec) { break }
+    $vt = [string]$vi.Text
+    if ($vt -notmatch '未下载') { continue }
+    if ($vt -match '聊天记录|Chat History|已过期|已被清理|文件已失效') { continue }
+    $fm = [regex]::Match($vt, $extPattern, 'IgnoreCase')
+    if (-not $fm.Success) { continue }
+    $fileName = ([regex]::Replace($fm.Groups[1].Value.Trim(), '^(?:文件|图片|视频|音频)\s*', '')).Trim()
+    if ($fileName.Length -lt 3) { continue }
+
+    $expectedMb = -1.0
+    $sizeLabel = ''
+    $sm = [regex]::Match($vt, '(?i)\b(\d+(?:\.\d+)?)\s*([KMG])B?\b')
+    if ($sm.Success) {
+      $val = [double]$sm.Groups[1].Value
+      $unit = $sm.Groups[2].Value.ToUpperInvariant()
+      $expectedMb = if ($unit -eq 'G') { $val * 1024.0 } elseif ($unit -eq 'M') { $val } else { $val / 1024.0 }
+      $sizeLabel = "$($sm.Groups[1].Value)$unit"
+    }
+
+    $dedupeKey = "$fileName|$sizeLabel"
+    if (-not $script:AttemptedDownloadKeys.Add($dedupeKey)) { continue }
+
+    if ($expectedMb -gt 45.0) {
+      $script:SkippedLargeFiles.Add("$fileName ($sizeLabel)") | Out-Null
+      continue
+    }
+
+    # 本地接收目录已有同名且体积一致的原件时直接复用，不重复触发点击
+    if ($null -ne (Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb)) {
+      continue
+    }
+
+    $vr = $vi.Rect
+    if ($vr.Top -lt ($WinRect.Top + 56) -or $vr.Bottom -gt ($WinRect.Bottom - 16) -or $vr.Height -lt 36) {
+      [void]$script:AttemptedDownloadKeys.Remove($dedupeKey)
+      continue
+    }
+
+    $cx = if ($RightAligned) {
+      [int]($vr.Right - [Math]::Min(180, [Math]::Max(86, $vr.Width * 0.28)))
+    } else {
+      [int]($vr.Left + [Math]::Min(180, [Math]::Max(86, $vr.Width * 0.34)))
+    }
+    $cy = [int]($vr.Top + $vr.Height * 0.5)
+    $shortName = if ($fileName.Length -gt 24) { "$($fileName.Substring(0, 24))…" } else { $fileName }
+    $script:AutoDownloadCount++
+    Emit-Progress -Pct ([Math]::Min(89, 70 + $script:AutoDownloadCount * 8)) -Label "检测到未下载附件，正在让电脑微信下载：$shortName…"
+
+    $startedAt = (Get-Date).AddSeconds(-2)
+    $beforeWins = New-Object 'System.Collections.Generic.HashSet[long]'
+    foreach ($w in (Get-WeChatTopWindows)) { [void]$beforeWins.Add($w.HwndInt) }
+
+    # 优先右键选择「下载/接收」菜单项，尽量静默落盘避免自动拉起外部办公软件
+    $triggeredViaMenu = $false
+    [WxNative]::ForceForeground($HostWin.Hwnd)
+    [WxNative]::RightClickAt($cx, $cy)
+    Start-Sleep -Milliseconds 300
+    try {
+      $menuWins = Get-WeChatTopWindows | Where-Object { -not $beforeWins.Contains($_.HwndInt) }
+      foreach ($mw in $menuWins) {
+        $cond = New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::MenuItem
+        )
+        $menuItems = $mw.Element.FindAll([System.Windows.Automation.TreeScope]::Subtree, $cond)
+        for ($mi = 0; $mi -lt $menuItems.Count; $mi++) {
+          $mEl = $menuItems.Item($mi)
+          $mName = [string]$mEl.Current.Name
+          if ($mName -match '^(?:下载|接收|Download)$') {
+            $mr = $mEl.Current.BoundingRectangle
+            if (-not $mr.IsEmpty -and $mr.Width -gt 4 -and $mr.Height -gt 4) {
+              [WxNative]::ClickAt([int]($mr.Left + $mr.Width * 0.5), [int]($mr.Top + $mr.Height * 0.5), $false)
+              $triggeredViaMenu = $true
+              break
+            }
+          }
+        }
+        if ($triggeredViaMenu) { break }
+      }
+    } catch {}
+
+    if (-not $triggeredViaMenu) {
+      [WxNative]::PressEscape()
+      Start-Sleep -Milliseconds 180
+      [WxNative]::ForceForeground($HostWin.Hwnd)
+      [WxNative]::ClickAt($cx, $cy, $false)
+    }
+
+    $maxWaitSec = [Math]::Min(14.0, [Math]::Max(3.0, ($script:AutoDownloadDeadlineSec + 3) - $script:RunTimer.Elapsed.TotalSeconds))
+    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+    $lastLen = -1L
+    $stableHits = 0
+    $downloaded = $false
+    while ($waitSw.Elapsed.TotalSeconds -lt $maxWaitSec) {
+      Start-Sleep -Milliseconds 600
+      $hit = Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb -MinWriteTime $startedAt
+      if ($null -ne $hit) {
+        if ($hit.Length -eq $lastLen -and $hit.Length -gt 0) {
+          $stableHits++
+          if ($stableHits -ge 1) {
+            $downloaded = $true
+            break
+          }
+        } else {
+          $lastLen = $hit.Length
+          $stableHits = 0
+        }
+      }
+    }
+    if (-not $downloaded) {
+      $script:PendingDownloadNames.Add($fileName) | Out-Null
+    }
+    [WxNative]::ForceForeground($HostWin.Hwnd)
+    Start-Sleep -Milliseconds 180
+  }
+}
+
 function Capture-RecordWindowAllPages {
   param(
     $RecWin,
@@ -845,6 +1040,11 @@ function Capture-RecordWindowAllPages {
       [WxNative]::ForceForeground($RecWin.Hwnd)
       Start-Sleep -Milliseconds 160
       [void](Save-WindowScreenshot -Hwnd $RecWin.Hwnd -FileName "wechat-record-$shotPrefix-d$Depth-p$($script:TotalShotCount).png")
+    }
+
+    # 自动触发本地尚未落盘的「未下载」文件卡片下载（优先复用已有原件，受单次时长上限保护）
+    if ($null -ne $listEl -and $pageJoined -match '未下载') {
+      Try-DownloadMissingFileCards -HostWin $RecWin -ListEl $listEl -WinRect $wr
     }
 
     # 自动展开可见的二级嵌套“聊天记录”子卡片（例如转发里套着的客户原聊天记录与截图）
@@ -1057,7 +1257,14 @@ try {
         $result.warning = '已打开合并转发记录窗口，但仅读取到摘要（已附上可视区截图）。'
       }
       Collect-MatchingReceivedFiles -CapturedText "$($recordCard.Text)`n$recText"
-      if (($result.text -match '\[文件\]|(?m)^文件$|(?m)^未下载\b') -and ($capturedFiles | Where-Object { $_.kind -eq 'file' }).Count -eq 0) {
+      if ($script:SkippedLargeFiles.Count -gt 0) {
+        $largeHint = "以下附件超过单文件 45 MB 上限，已跳过自动下载：$($script:SkippedLargeFiles -join '、')。"
+        $result.warning = if ($result.warning) { "$($result.warning) $largeHint" } else { $largeHint }
+      }
+      if ($script:PendingDownloadNames.Count -gt 0) {
+        $pendHint = "已触发电脑微信下载，但以下文件仍在传输中或暂未落盘，请稍等几秒后重试导入：$($script:PendingDownloadNames -join '、')。"
+        $result.warning = if ($result.warning) { "$($result.warning) $pendHint" } else { $pendHint }
+      } elseif (($result.text -match '\[文件\]|(?m)^文件$|(?m)^未下载\b') -and ($capturedFiles | Where-Object { $_.kind -eq 'file' }).Count -eq 0) {
         $hint = '记录中提及了文件附件，但电脑微信接收目录暂未找到对应原件（建议在电脑微信「设置 → 文件管理」开启自动下载文件）。'
         $result.warning = if ($result.warning) { "$($result.warning) $hint" } else { $hint }
       }
@@ -1084,7 +1291,19 @@ try {
       $shotTs = (Get-Date).ToString('HHmmss')
       [void](Save-WindowScreenshot -Hwnd $mainWin.Hwnd -FileName "wechat-transfer-$shotTs.png")
     }
+    if ($joined -match '未下载') {
+      $mainRect = [WxNative]::GetPhysicalWindowRect($mainWin.Hwnd)
+      Try-DownloadMissingFileCards -HostWin $mainWin -ListEl $msgList -WinRect $mainRect -RightAligned
+    }
     Collect-MatchingReceivedFiles -CapturedText $joined
+    if ($script:SkippedLargeFiles.Count -gt 0) {
+      $largeHint = "以下附件超过单文件 45 MB 上限，已跳过自动下载：$($script:SkippedLargeFiles -join '、')。"
+      $result.warning = if ($result.warning) { "$($result.warning) $largeHint" } else { $largeHint }
+    }
+    if ($script:PendingDownloadNames.Count -gt 0) {
+      $pendHint = "已触发电脑微信下载，但以下文件仍在传输中或暂未落盘，请稍等几秒后重试导入：$($script:PendingDownloadNames -join '、')。"
+      $result.warning = if ($result.warning) { "$($result.warning) $pendHint" } else { $pendHint }
+    }
   }
 
   $result.files = $capturedFiles.ToArray()
