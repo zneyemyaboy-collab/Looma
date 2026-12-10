@@ -1292,9 +1292,9 @@ function Find-MediaCardClickPoint {
           return @([int]($er.Left + $er.Width * 0.5), [int]($er.Top + $er.Height * 0.5))
         }
       }
-      # 跳过聊天头像小方框，避免右键点中头像弹出个人菜单
-      $isLeftAvatar = (-not $RightAligned) -and $er.Width -le 52 -and $er.Height -le 52 -and $er.Left -le ($vr.Left + 68)
-      $isRightAvatar = $RightAligned -and $er.Width -le 52 -and $er.Height -le 52 -and $er.Right -ge ($vr.Right - 68)
+      # 跳过聊天头像小方框，避免右键点中头像弹出个人菜单（兼容 125%+ DPI）
+      $isLeftAvatar = (-not $RightAligned) -and $er.Width -le 60 -and $er.Height -le 60 -and $er.Left -le ($vr.Left + 78)
+      $isRightAvatar = $RightAligned -and $er.Width -le 60 -and $er.Height -le 60 -and $er.Right -ge ($vr.Right - 78)
       if ($isLeftAvatar -or $isRightAvatar) { continue }
       $vTop = [Math]::Max($er.Top, $safeTop)
       $vBot = [Math]::Min($er.Bottom, $safeBot)
@@ -1388,11 +1388,17 @@ function Try-CopyCardViaClipboard {
               continue
             }
             $targetFileName = $fi.Name
-            if ($MediaType -eq 'video' -and ([System.IO.Path]::GetFileNameWithoutExtension($targetFileName) -match '^\d{1,3}$')) {
+            $baseNoExt = [System.IO.Path]::GetFileNameWithoutExtension($targetFileName)
+            if ($MediaType -eq 'video' -and ($baseNoExt -match '^\d{1,3}$')) {
               $extV = [System.IO.Path]::GetExtension($targetFileName)
               if ([string]::IsNullOrWhiteSpace($extV)) { $extV = '.mp4' }
               $durSlug = if ($LabelHint -match '^(\d{1,2}):(\d{2})$') { "-$($Matches[1])m$($Matches[2])s" } else { '' }
               $targetFileName = "wechat-video-$(Get-Date -Format 'HHmmss')$durSlug$extV"
+            } elseif ($MediaType -eq 'image' -and ($baseNoExt -match '^\d{1,3}$')) {
+              $extI = [System.IO.Path]::GetExtension($targetFileName)
+              if ([string]::IsNullOrWhiteSpace($extI)) { $extI = '.jpg' }
+              $script:CopiedImgSeq++
+              $targetFileName = "wechat-img-$(Get-Date -Format 'HHmmss')-$($script:CopiedImgSeq)$extI"
             }
             $destPath = Get-SafeUniqueInboxPath -FileName $targetFileName -FallbackExt $fallbackExt
             Copy-Item -LiteralPath $fi.FullName -Destination $destPath -Force
@@ -1445,6 +1451,7 @@ function Try-CopyVisibleMediaCards {
     $HostWin,
     $ListEl,
     $WinRect,
+    [double]$MinItemTop = -1e9,
     [switch]$RightAligned
   )
   if ($null -eq $HostWin -or $null -eq $ListEl) { return }
@@ -1473,13 +1480,14 @@ function Try-CopyVisibleMediaCards {
     if ($vt -match '聊天记录|Chat History|已过期|已被清理|文件已失效|视频已过期|动画表情') { continue }
 
     $vr = $vi.Rect
+    if ($vr.Top -lt $MinItemTop) { continue }
     $visH = [Math]::Min($vr.Bottom, $WinRect.Bottom - 8) - [Math]::Max($vr.Top, $WinRect.Top + 54)
     $hasUniqueRt = ($vi.RuntimeKey -and $rtCounts[$vi.RuntimeKey] -eq 1)
     $normTxt = Normalize-WeChatLineForOverlap $vt
 
-    $isUndownloadedVid = ($vt -match '(?:^|\s)视频\s+(?:未)?下载(?:\s*\d{1,2}:\d{2})?|\[视频\].*(?:未下载|下载)')
-    $vidMatch = [regex]::Match($vt, '(?:^|\s)视频\s+(\d{1,2}:\d{2})(?:\s|$)')
-    $isVideo = (-not $isUndownloadedVid) -and ($vidMatch.Success -or ($vt -match '(?m)^(?:视频|\[视频\])(?:\s+\d{4}年|\s+\d{1,2}:\d{2}|\s*$)'))
+    $isUndownloadedVid = ($vt -match '(?:^|\s)视频\s*(?:未)?下载(?:\s*\d{1,2}:\d{2})?|\[视频\].*(?:未下载|下载)')
+    $vidMatch = [regex]::Match($vt, '(?:^|\s)视频\s*(?:播放\s*)?(\d{1,2}:\d{2})(?:\s|$)')
+    $isVideo = (-not $isUndownloadedVid) -and ($vidMatch.Success -or ($vt -match '(?m)^(?:视频|\[视频\])(?:\s+\d{4}年|\s*\d{1,2}:\d{2}|\s*$)'))
     if ($isVideo) {
       if ($visH -lt 58) { continue }
       $durLabel = if ($vidMatch.Success) { $vidMatch.Groups[1].Value } else { '' }
@@ -1573,6 +1581,7 @@ function Try-DownloadMissingFileCards {
     $HostWin,
     $ListEl,
     $WinRect,
+    [double]$MinItemTop = -1e9,
     [switch]$RightAligned
   )
   if ($null -eq $HostWin -or $null -eq $ListEl) { return }
@@ -1584,11 +1593,12 @@ function Try-DownloadMissingFileCards {
   foreach ($vi in $visItems) {
     if ($script:AutoDownloadCount -ge $script:MaxAutoDownloads) { break }
     if ($script:RunTimer.Elapsed.TotalSeconds -ge $script:AutoDownloadDeadlineSec) { break }
+    if ($vi.Rect.Top -lt $MinItemTop) { continue }
     $vt = [string]$vi.Text
     if ($vt -match '聊天记录|Chat History|已过期|已被清理|文件已失效|视频已过期') { continue }
 
     # 微信 4.2 未下载视频卡片 UIA 文本形如「视频 下载0:58 2026年12月9日 20:06」，无「未下载」与扩展名
-    $vidMatch = [regex]::Match($vt, '(?:^|\s)视频\s+(?:未)?下载\s*(\d{1,2}:\d{2})?')
+    $vidMatch = [regex]::Match($vt, '(?:^|\s)视频\s*(?:未)?下载\s*(\d{1,2}:\d{2})?')
     $isUndownloadedVideo = $vidMatch.Success -or ($vt -match '\[视频\].*(?:未下载|下载)')
     if ($isUndownloadedVideo) {
       $vr = $vi.Rect
@@ -2087,35 +2097,87 @@ try {
   }
 
   $msp = $null
+  $needWheelBottom = $false
   if ($msgList.TryGetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern, [ref]$msp) -and $msp.Current.VerticallyScrollable) {
     try {
       $msp.SetScrollPercent([System.Windows.Automation.ScrollPattern]::NoScroll, 100.0)
       Start-Sleep -Milliseconds 260
+      $afterPct = $msp.Current.VerticalScrollPercent
+      if ($afterPct -ge 0 -and $afterPct -lt 99.0) { $needWheelBottom = $true }
+    } catch {
+      $needWheelBottom = $true
+    }
+  }
+  if ($needWheelBottom) {
+    try {
+      $mlrScroll = $msgList.Current.BoundingRectangle
+      if (-not $mlrScroll.IsEmpty -and $mlrScroll.Width -gt 80 -and $mlrScroll.Height -gt 80) {
+        $sx = [int]($mlrScroll.Left + $mlrScroll.Width * 0.52)
+        $sy = [int]($mlrScroll.Top + $mlrScroll.Height * 0.6)
+        [WxNative]::ForceForeground($mainWin.Hwnd)
+        for ($ws = 0; $ws -lt 2; $ws++) {
+          [WxNative]::WheelScrollAt($sx, $sy, -120, 12)
+          Start-Sleep -Milliseconds 240
+          try {
+            if ($msp.Current.VerticalScrollPercent -ge 99.0) { break }
+          } catch {}
+        }
+      }
     } catch {}
   }
 
   $items = Get-DirectListItems -ListEl $msgList
-  $nonTimeItems = New-Object System.Collections.Generic.List[object]
+  $timeSepRe = '^(?:\d{1,2}:\d{2}|昨天\s*\d{1,2}:\d{2}|前天\s*\d{1,2}:\d{2}|星期[一二三四五六日天]\s*\d{1,2}:\d{2}|(?:\d{4}年)?\d{1,2}月\d{1,2}日.*)$'
+  $mergedRe = '聊天记录|Chat History|\[聊天记录\]'
+  $mediaOrCardRe = '(?i)(?:^|\s)视频\s*(?:(?:未)?下载|播放)?\s*\d{1,2}:\d{2}(?:\s|$)|(?m)^(?:\[(?:视频|图片|文件|语音|链接|小程序|视频号|音乐|位置)\]|(?:视频|图片|文件|语音|链接|小程序|视频号))(?:\s|$)|[^\r\n\[\]<>:"/\\|?*]{1,120}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|tar|gz|csv|txt|md|json|xml|html?|mp4|mov|mkv|avi|webm|m4v|mp3|m4a|wav|aac|flac|ogg|jpe?g|png|webp|gif)(?:\s|$)'
+  $nonTimeEntries = New-Object System.Collections.Generic.List[object]
+  $groupId = 0
   foreach ($it in $items) {
-    $t = [string]$it.Text
+    $t = ([string]$it.Text).Trim()
     if ([string]::IsNullOrWhiteSpace($t)) { continue }
-    if ($t -match '^(?:\d{1,2}:\d{2}|昨天\s*\d{1,2}:\d{2}|星期[一二三四五六日天]\s*\d{1,2}:\d{2}|\d{4}年\d{1,2}月\d{1,2}日.*)$') { continue }
-    $nonTimeItems.Add($it) | Out-Null
+    if ($t -match $timeSepRe) {
+      $groupId++
+      continue
+    }
+    $isMerged = ($t -match $mergedRe)
+    $isMedia = (-not $isMerged) -and ($t -match $mediaOrCardRe)
+    $nonTimeEntries.Add([pscustomobject]@{
+      Item = $it
+      Text = $t
+      GroupId = $groupId
+      IsMerged = $isMerged
+      IsMedia = $isMedia
+    }) | Out-Null
   }
 
-  if ($nonTimeItems.Count -eq 0) {
+  if ($nonTimeEntries.Count -eq 0) {
     $result.sourceWindow = '文件传输助手'
     $result.warning = '「文件传输助手」当前可见区域暂无消息，请先在手机微信把需求转发到「文件传输助手」。'
     $result | ConvertTo-Json -Depth 4 -Compress
     exit 0
   }
 
+  # 以最新一条消息为准：仅当最新一条本身是合并转发记录，或紧跟在同一时间段合并记录后的简短纯文字备注（≤80字）时才展开合并记录；
+  # 避免新发单条视频/图片/文件或跨时间段新消息被更早的旧合并聊天记录抢占。
   $recordCard = $null
-  for ($i = $nonTimeItems.Count - 1; $i -ge [Math]::Max(0, $nonTimeItems.Count - 3); $i--) {
-    $cand = $nonTimeItems[$i]
-    if ($cand.Text -match '聊天记录|Chat History|\[聊天记录\]') {
-      $recordCard = $cand
-      break
+  $trailingNotes = New-Object System.Collections.Generic.List[string]
+  $lastEntry = $nonTimeEntries[$nonTimeEntries.Count - 1]
+  if ($lastEntry.IsMerged) {
+    $recordCard = $lastEntry.Item
+  } elseif ((-not $lastEntry.IsMedia) -and $lastEntry.Text.Length -le 80) {
+    $minLookback = [Math]::Max(0, $nonTimeEntries.Count - 3)
+    for ($i = $nonTimeEntries.Count - 2; $i -ge $minLookback; $i--) {
+      $cand = $nonTimeEntries[$i]
+      if ($cand.GroupId -ne $lastEntry.GroupId) { break }
+      if ($cand.IsMedia) { break }
+      if ($cand.IsMerged) {
+        $recordCard = $cand.Item
+        for ($j = $i + 1; $j -lt $nonTimeEntries.Count; $j++) {
+          $trailingNotes.Add($nonTimeEntries[$j].Text) | Out-Null
+        }
+        break
+      }
+      if ($cand.Text.Length -gt 80) { break }
     }
   }
 
@@ -2157,6 +2219,10 @@ try {
         $result.ok = ($capturedFiles.Count -gt 0 -or $recordCard.Text.Length -gt 0)
         $result.warning = '已打开合并转发记录窗口，但仅读取到摘要（已附上可视区截图）。'
       }
+      if ($trailingNotes.Count -gt 0) {
+        $noteBlock = "[补充说明]`n" + ($trailingNotes -join "`n")
+        $result.text = if ($result.text) { "$($result.text)`n`n$noteBlock" } else { $noteBlock }
+      }
       Collect-MatchingReceivedFiles -CapturedText "$($recordCard.Text)`n$recText"
       if ($script:SkippedLargeFiles.Count -gt 0) {
         $largeHint = "以下附件超过单文件 45 MB 上限，已跳过自动下载：$($script:SkippedLargeFiles -join '、')。"
@@ -2178,26 +2244,49 @@ try {
       Collect-MatchingReceivedFiles -CapturedText $recordCard.Text
     }
   } else {
-    $startIdx = [Math]::Max(0, $nonTimeItems.Count - $RecentCount)
+    $batchEntries = New-Object System.Collections.Generic.List[object]
+    $minIdx = [Math]::Max(0, $nonTimeEntries.Count - $RecentCount)
+    for ($i = $nonTimeEntries.Count - 1; $i -ge $minIdx; $i--) {
+      $e = $nonTimeEntries[$i]
+      if ($e.GroupId -ne $lastEntry.GroupId) { break }
+      if ($e.IsMerged) { break }
+      $batchEntries.Insert(0, $e)
+    }
+    if ($batchEntries.Count -eq 0) {
+      $batchEntries.Add($lastEntry) | Out-Null
+    }
     $chunks = New-Object System.Collections.Generic.List[string]
-    for ($i = $startIdx; $i -lt $nonTimeItems.Count; $i++) {
-      $chunks.Add($nonTimeItems[$i].Text) | Out-Null
+    foreach ($be in $batchEntries) {
+      $chunks.Add($be.Text) | Out-Null
     }
     $joined = ($chunks -join "`n`n").Trim()
     $result.sourceWindow = '文件传输助手'
     $result.text = $joined
     $result.ok = ($joined.Length -gt 0)
     $hasTransferMedia = ($joined -match '\[(?:图片|视频|链接|小程序)\]') -or
-                        ($joined -match '(?m)^(?:图片|视频|链接|小程序)(?:\s+\d{4}年|\s+\d{1,2}:\d{2}|\s*$)')
+                        ($joined -match '(?m)^(?:图片|视频|链接|小程序)(?:\s+\d{4}年|\s*\d{1,2}:\d{2}|\s+(?:未)?下载|\s*$)')
     if ($CaptureScreenshots -and $hasTransferMedia) {
       $shotTs = (Get-Date).ToString('HHmmss')
       [void](Save-WindowScreenshot -Hwnd $mainWin.Hwnd -FileName "wechat-transfer-$shotTs.png")
     }
     $mainRect = [WxNative]::GetPhysicalWindowRect($mainWin.Hwnd)
-    if ($joined -match '未下载|(?:^|\s)视频\s+(?:未)?下载|\[视频\].*下载') {
-      Try-DownloadMissingFileCards -HostWin $mainWin -ListEl $msgList -WinRect $mainRect -RightAligned
+    $listClipRect = $mainRect
+    try {
+      $mlr = $msgList.Current.BoundingRectangle
+      if (-not $mlr.IsEmpty -and -not [double]::IsInfinity($mlr.Bottom) -and $mlr.Width -gt 80 -and $mlr.Height -gt 80) {
+        $listClipRect = [pscustomobject]@{
+          Left = [Math]::Max($mainRect.Left, [int]$mlr.Left)
+          Top = $mainRect.Top
+          Right = [Math]::Min($mainRect.Right, [int]$mlr.Right)
+          Bottom = [Math]::Min($mainRect.Bottom, [int]$mlr.Bottom)
+        }
+      }
+    } catch {}
+    $batchMinTop = $batchEntries[0].Item.Rect.Top - 8.0
+    if ($joined -match '未下载|(?:^|\s)视频\s*(?:未)?下载|\[视频\].*下载') {
+      Try-DownloadMissingFileCards -HostWin $mainWin -ListEl $msgList -WinRect $listClipRect -MinItemTop $batchMinTop -RightAligned
     }
-    Try-CopyVisibleMediaCards -HostWin $mainWin -ListEl $msgList -WinRect $mainRect -RightAligned
+    Try-CopyVisibleMediaCards -HostWin $mainWin -ListEl $msgList -WinRect $listClipRect -MinItemTop $batchMinTop -RightAligned
     Collect-MatchingReceivedFiles -CapturedText $joined
     if ($script:SkippedLargeFiles.Count -gt 0) {
       $largeHint = "以下附件超过单文件 45 MB 上限，已跳过自动下载：$($script:SkippedLargeFiles -join '、')。"
