@@ -3115,8 +3115,8 @@ function getActiveThreadPlan() {
 
   if (!chosen || !chosen.steps?.length) return null;
   const sum = summarizePlanSteps(chosen.steps);
-  // 早期历史轮次已经全部完成的旧任务编排不再常驻吸底遮挡当前新对话
-  if (sum.allDone && !chosen.isLatestTurn && !running) return null;
+  // 早期历史轮次的旧任务编排在当前空闲时不再常驻吸底遮挡新对话
+  if (!chosen.isLatestTurn && !running) return null;
   return { ...chosen, summary: sum, running };
 }
 
@@ -3136,13 +3136,14 @@ function renderClaudePlanIconHtml(status) {
   return `<span class="task-plan-icon is-pending" aria-hidden="true"><svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.45"/></svg></span>`;
 }
 
-function renderTaskPlanChecklistHtml(steps, { compact = false } = {}) {
+function renderTaskPlanChecklistHtml(steps, { compact = false, running = true } = {}) {
   const list = Array.isArray(steps) ? steps : [];
   if (!list.length) return "";
   return `
     <ul class="${compact ? "cc-plan-inline-list" : "task-plan-list"}">
       ${list.map((s) => {
-        const st = s.status || "pending";
+        const rawSt = s.status || "pending";
+        const st = (!running && rawSt === "in_progress") ? "pending" : rawSt;
         return `
           <li class="task-plan-row is-${st}">
             ${renderClaudePlanIconHtml(st)}
@@ -3175,7 +3176,7 @@ function renderTaskPlanDock() {
   }
   const { steps, summary, running } = plan;
   const sig = `${state.activeThreadId}::${planStepsSignature(steps)}`;
-  if (summary.allDone && state.planDockDismissedSig === sig) {
+  if (!running && state.planDockDismissedSig === sig) {
     dock.hidden = true;
     dock.innerHTML = "";
     return;
@@ -3188,14 +3189,14 @@ function renderTaskPlanDock() {
     leadStatus = "done";
     headline = expanded ? "任务清单" : `已完成全部 ${summary.total} 项任务`;
   } else if (summary.current) {
-    leadStatus = "in_progress";
-    headline = expanded ? "任务清单" : summary.current.title;
+    leadStatus = running ? "in_progress" : (summary.failed > 0 ? "failed" : "pending");
+    headline = expanded ? "任务清单" : (running ? summary.current.title : `本轮已结束 · ${summary.current.title}`);
   } else if (summary.failed > 0 && !running) {
     leadStatus = "failed";
     headline = expanded ? "任务清单" : `任务受阻（${summary.done}/${summary.total}）`;
   } else if (summary.nextPending) {
     leadStatus = running ? "in_progress" : "pending";
-    headline = expanded ? "任务清单" : summary.nextPending.title;
+    headline = expanded ? "任务清单" : (running ? summary.nextPending.title : `本轮已结束 · ${summary.nextPending.title}`);
   } else {
     headline = "任务清单";
   }
@@ -3207,10 +3208,10 @@ function renderTaskPlanDock() {
         ${renderClaudePlanIconHtml(leadStatus)}
         <span class="task-plan-headline">${escapeHtml(headline)}</span>
         <span class="task-plan-count">${summary.done}/${summary.total}</span>
-        ${summary.allDone ? `<button type="button" class="task-plan-dismiss" data-plan-dismiss="${escapeHtml(sig)}" aria-label="收起已完成任务"><svg viewBox="0 0 14 14" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg></button>` : ""}
+        ${!running ? `<button type="button" class="task-plan-dismiss" data-plan-dismiss="${escapeHtml(sig)}" aria-label="收起任务清单"><svg viewBox="0 0 14 14" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M3.5 3.5l7 7M10.5 3.5l-7 7"/></svg></button>` : ""}
         <span class="task-plan-chevron" aria-hidden="true"><svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.8L8 6.3L11.5 9.8"/></svg></span>
       </div>
-      ${expanded ? `<div class="task-plan-body">${renderTaskPlanChecklistHtml(steps)}</div>` : ""}
+      ${expanded ? `<div class="task-plan-body">${renderTaskPlanChecklistHtml(steps, { running })}</div>` : ""}
     </div>
   `;
 }
