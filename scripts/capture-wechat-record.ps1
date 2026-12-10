@@ -201,10 +201,17 @@ $script:RunTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $script:TotalShotCount = 0
 $script:NestedOpenedCount = 0
 $script:AutoDownloadCount = 0
-$script:MaxAutoDownloads = 2
+$script:MaxAutoDownloads = 3
 $script:AutoDownloadDeadlineSec = 42
+$script:CopyMediaCount = 0
+$script:MaxCopiedMedia = 12
+$script:CopyMediaDeadlineSec = 46
+$script:CopiedImgSeq = 0
 $script:VisitedNestedKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
 $script:AttemptedDownloadKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:CopiedCardKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:SeenContentHashes = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+$script:CopiedFileNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 $script:PendingDownloadNames = New-Object System.Collections.Generic.List[string]
 $script:SkippedLargeFiles = New-Object System.Collections.Generic.List[string]
 
@@ -242,20 +249,77 @@ function Ensure-InboxDir {
   return $true
 }
 
+function Get-BytesSha256 {
+  param([byte[]]$Bytes)
+  if ($null -eq $Bytes -or $Bytes.Length -eq 0) { return '' }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $hash = $sha.ComputeHash($Bytes)
+    return ([System.BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
+  } finally {
+    $sha.Dispose()
+  }
+}
+
+function Get-FileSha256 {
+  param([string]$Path)
+  if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $fs = $null
+  try {
+    $fs = [System.IO.File]::OpenRead($Path)
+    $hash = $sha.ComputeHash($fs)
+    return ([System.BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
+  } catch {
+    return ''
+  } finally {
+    if ($null -ne $fs) { $fs.Dispose() }
+    $sha.Dispose()
+  }
+}
+
 function Add-CapturedFile {
-  param([string]$Path, [string]$Kind = 'file')
+  param(
+    [string]$Path,
+    [string]$Kind = 'file',
+    [string]$ContentHash = ''
+  )
   if ([string]::IsNullOrWhiteSpace($Path)) { return }
-  if ($capturedFiles.Count -ge 10) { return }
+  if ($capturedFiles.Count -ge 24) { return }
   if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
   if (-not $seenPaths.Add($Path)) { return }
   $info = Get-Item -LiteralPath $Path
   if ($info.Length -le 0 -or $info.Length -gt 47185920) { return }
+  if ($Kind -ne 'screenshot') {
+    $h = if ($ContentHash) { $ContentHash } else { Get-FileSha256 -Path $info.FullName }
+    if ($h -and -not $script:SeenContentHashes.Add($h)) { return }
+    [void]$script:CopiedFileNames.Add($info.Name)
+  }
   $capturedFiles.Add([ordered]@{
     path = $info.FullName
     name = $info.Name
     size = [int64]$info.Length
     kind = $Kind
   }) | Out-Null
+}
+
+function Get-PrioritizedCapturedFiles {
+  param([int]$Limit = 10)
+  if ($capturedFiles.Count -le 1) { return $capturedFiles.ToArray() }
+  $indexed = New-Object System.Collections.Generic.List[object]
+  for ($i = 0; $i -lt $capturedFiles.Count; $i++) {
+    $cf = $capturedFiles[$i]
+    $prio = if ($cf.kind -eq 'screenshot') {
+      2
+    } elseif ($cf.name -match '\.(?:png|jpe?g|webp|gif|bmp)$') {
+      1
+    } else {
+      0
+    }
+    $indexed.Add([pscustomobject]@{ Prio = $prio; Idx = $i; Item = $cf }) | Out-Null
+  }
+  $picked = $indexed | Sort-Object Prio, Idx | Select-Object -First $Limit
+  return @($picked | ForEach-Object { $_.Item })
 }
 
 function Get-WeChatProcesses {
@@ -491,12 +555,18 @@ function Get-DirectListItems {
       if ([string]::IsNullOrWhiteSpace($text)) {
         $text = ([string]$it.Current.Name).Trim()
       }
+      $rtKey = ''
+      try {
+        $rt = $it.GetRuntimeId()
+        if ($null -ne $rt -and $rt.Length -gt 0) { $rtKey = ($rt -join '.') }
+      } catch {}
       $items.Add([pscustomobject]@{
         Element = $it
         Rect = $r
         Name = ([string]$it.Current.Name).Trim()
         Text = $text
         Top = $r.Top
+        RuntimeKey = $rtKey
       }) | Out-Null
     } catch {}
   }
@@ -809,7 +879,8 @@ function Collect-MatchingReceivedFiles {
   $ordered = $candidates | Sort-Object @{ Expression = 'Priority'; Descending = $true }, @{ Expression = { $_.File.LastWriteTime }; Descending = $true }
   $pickedBaseKeys = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
   foreach ($c in $ordered) {
-    if ($capturedFiles.Count -ge 10) { break }
+    if ($capturedFiles.Count -ge 24) { break }
+    if ($script:CopiedFileNames.Contains($c.File.Name)) { continue }
     if ($c.Priority -ge 3 -and -not $pickedBaseKeys.Add($c.BaseKey)) { continue }
     Add-CapturedFile -Path $c.File.FullName -Kind 'file'
   }
@@ -900,13 +971,303 @@ function Find-NewDownloadedVideoInfo {
   return ($pool | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
 }
 
-function Find-VideoCardClickPoint {
+function Save-ClipboardBackup {
+  $backup = @{ kind = 'empty'; data = $null }
+  for ($try = 0; $try -lt 3; $try++) {
+    try {
+      if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+        $list = [System.Windows.Forms.Clipboard]::GetFileDropList()
+        if ($null -ne $list -and $list.Count -gt 0) {
+          $arr = New-Object string[] $list.Count
+          $list.CopyTo($arr, 0)
+          $backup.kind = 'files'
+          $backup.data = $arr
+        }
+      } elseif ([System.Windows.Forms.Clipboard]::ContainsImage()) {
+        $img = [System.Windows.Forms.Clipboard]::GetImage()
+        if ($null -ne $img) {
+          try {
+            $backup.kind = 'image'
+            $backup.data = New-Object System.Drawing.Bitmap($img)
+          } finally {
+            $img.Dispose()
+          }
+        }
+      } elseif ([System.Windows.Forms.Clipboard]::ContainsText([System.Windows.Forms.TextDataFormat]::UnicodeText)) {
+        $backup.kind = 'text'
+        $backup.data = [System.Windows.Forms.Clipboard]::GetText([System.Windows.Forms.TextDataFormat]::UnicodeText)
+      }
+      break
+    } catch {
+      Start-Sleep -Milliseconds 45
+    }
+  }
+  return $backup
+}
+
+function Restore-ClipboardBackup {
+  param($Backup)
+  if ($null -eq $Backup) { return }
+  try {
+    for ($try = 0; $try -lt 3; $try++) {
+      try {
+        if ($Backup.kind -eq 'files' -and $null -ne $Backup.data -and $Backup.data.Length -gt 0) {
+          $sc = New-Object System.Collections.Specialized.StringCollection
+          [void]$sc.AddRange($Backup.data)
+          [System.Windows.Forms.Clipboard]::SetFileDropList($sc)
+        } elseif ($Backup.kind -eq 'image' -and $null -ne $Backup.data) {
+          [System.Windows.Forms.Clipboard]::SetImage($Backup.data)
+        } elseif ($Backup.kind -eq 'text' -and $null -ne $Backup.data) {
+          [System.Windows.Forms.Clipboard]::SetText([string]$Backup.data, [System.Windows.Forms.TextDataFormat]::UnicodeText)
+        } else {
+          [System.Windows.Forms.Clipboard]::Clear()
+        }
+        break
+      } catch {
+        Start-Sleep -Milliseconds 45
+      }
+    }
+  } finally {
+    if ($Backup.kind -eq 'image' -and $null -ne $Backup.data) {
+      try { $Backup.data.Dispose() } catch {}
+    }
+  }
+}
+
+function Invoke-ClipboardClear {
+  for ($try = 0; $try -lt 3; $try++) {
+    try {
+      [System.Windows.Forms.Clipboard]::Clear()
+      return $true
+    } catch {
+      Start-Sleep -Milliseconds 40
+    }
+  }
+  return $false
+}
+
+function Get-WeChatAllPopupRoots {
+  param(
+    $HostWin,
+    [switch]$IncludeDialogs
+  )
+  $out = New-Object System.Collections.Generic.List[object]
+  $seen = New-Object 'System.Collections.Generic.HashSet[long]'
+  if ($null -ne $HostWin -and $null -ne $HostWin.Element) {
+    try {
+      $childCond = New-Object System.Windows.Automation.OrCondition(
+        (New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Window
+        )),
+        (New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Menu
+        ))
+      )
+      $kids = $HostWin.Element.FindAll([System.Windows.Automation.TreeScope]::Children, $childCond)
+      for ($i = 0; $i -lt $kids.Count; $i++) {
+        $el = $kids.Item($i)
+        try {
+          $cls = [string]$el.Current.ClassName
+          $ct = $el.Current.ControlType.ProgrammaticName
+          $isMenu = ($ct -eq 'ControlType.Menu') -or ($cls -match 'Menu')
+          $isDialog = ($cls -match 'Dialog|Popup|MessageBox') -or ($ct -eq 'ControlType.Window' -and -not $isMenu)
+          if (-not $isMenu -and (-not $IncludeDialogs -or -not $isDialog)) { continue }
+          $hwnd = [IntPtr]$el.Current.NativeWindowHandle
+          $hInt = $hwnd.ToInt64()
+          if ($hInt -ne 0 -and $hInt -eq $HostWin.HwndInt) { continue }
+          if ($hInt -ne 0 -and -not [WxNative]::IsWindowVisible($hwnd)) { continue }
+          $r = $el.Current.BoundingRectangle
+          if ($r.IsEmpty -or [double]::IsInfinity($r.Width) -or $r.Width -lt 40 -or $r.Height -lt 24) { continue }
+          if ($hInt -ne 0 -and -not $seen.Add($hInt)) { continue }
+          $out.Add([pscustomobject]@{
+            Element = $el
+            Hwnd = $hwnd
+            HwndInt = if ($hInt -eq 0) { -1L - $i } else { $hInt }
+            ControlType = $ct
+            ClassName = $cls
+            Name = [string]$el.Current.Name
+            Rect = $r
+            IsMenu = $isMenu
+          }) | Out-Null
+        } catch {}
+      }
+    } catch {}
+  }
+  $procs = Get-WeChatProcesses
+  if ($procs.Count -eq 0) { return $out.ToArray() }
+  $pidConds = New-Object System.Collections.Generic.List[System.Windows.Automation.Condition]
+  foreach ($pr in $procs) {
+    $pidConds.Add((New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
+      [int]$pr.Id
+    ))) | Out-Null
+  }
+  $procCond = if ($pidConds.Count -eq 1) {
+    $pidConds[0]
+  } else {
+    New-Object System.Windows.Automation.OrCondition($pidConds.ToArray())
+  }
+  try {
+    $children = [System.Windows.Automation.AutomationElement]::RootElement.FindAll([System.Windows.Automation.TreeScope]::Children, $procCond)
+    for ($i = 0; $i -lt $children.Count; $i++) {
+      $el = $children.Item($i)
+      try {
+        $hwnd = [IntPtr]$el.Current.NativeWindowHandle
+        $hInt = $hwnd.ToInt64()
+        if ($null -ne $HostWin -and $hInt -eq $HostWin.HwndInt) { continue }
+        if ($hInt -ne 0 -and -not [WxNative]::IsWindowVisible($hwnd)) { continue }
+        $r = $el.Current.BoundingRectangle
+        if ($r.IsEmpty -or [double]::IsInfinity($r.Width) -or $r.Width -lt 40 -or $r.Height -lt 24) { continue }
+        if ($hInt -ne 0 -and -not $seen.Add($hInt)) { continue }
+        $cls = [string]$el.Current.ClassName
+        $ct = $el.Current.ControlType.ProgrammaticName
+        $out.Add([pscustomobject]@{
+          Element = $el
+          Hwnd = $hwnd
+          HwndInt = $hInt
+          ControlType = $ct
+          ClassName = $cls
+          Name = [string]$el.Current.Name
+          Rect = $r
+          IsMenu = ($ct -eq 'ControlType.Menu') -or ($cls -match 'Menu')
+        }) | Out-Null
+      } catch {}
+    }
+  } catch {}
+  return $out.ToArray()
+}
+
+function Close-WeChatChildDialogs {
+  param(
+    $HostWin,
+    [System.Collections.Generic.HashSet[long]]$BeforeHwnds
+  )
+  try {
+    $cur = @(Get-WeChatAllPopupRoots -HostWin $HostWin -IncludeDialogs)
+    foreach ($pw in $cur) {
+      if ($pw.HwndInt -gt 0 -and $null -ne $BeforeHwnds -and $BeforeHwnds.Contains($pw.HwndInt)) { continue }
+      if ($pw.ClassName -match 'MainWindow|RecordDetailWindow') { continue }
+      Close-WeChatPopupWindow -Win $pw
+    }
+  } catch {}
+}
+
+function Wait-WeChatContextMenuAndClick {
+  param(
+    [System.Collections.Generic.HashSet[long]]$BeforeWins,
+    [string]$Pattern,
+    [int]$WaitMs = 560,
+    $HostWin = $null,
+    [switch]$IncludeDialogs
+  )
+  $cond = New-Object System.Windows.Automation.OrCondition(
+    (New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.ControlType]::MenuItem
+    )),
+    (New-Object System.Windows.Automation.OrCondition(
+      (New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::ListItem
+      )),
+      (New-Object System.Windows.Automation.OrCondition(
+        (New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Button
+        )),
+        (New-Object System.Windows.Automation.PropertyCondition(
+          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+          [System.Windows.Automation.ControlType]::Text
+        ))
+      ))
+    ))
+  )
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $WaitMs) {
+    Start-Sleep -Milliseconds 75
+    try {
+      $allPopups = @(Get-WeChatAllPopupRoots -HostWin $HostWin -IncludeDialogs:$IncludeDialogs)
+      $menuWins = @($allPopups | Where-Object {
+        ($_.HwndInt -lt 0) -or
+        $_.IsMenu -or
+        (-not $BeforeWins.Contains($_.HwndInt))
+      })
+      if ($menuWins.Count -eq 0) { continue }
+      $sawAnyNamedItem = $false
+      foreach ($mw in $menuWins) {
+        if ($null -ne $HostWin -and $mw.HwndInt -eq $HostWin.HwndInt) { continue }
+        $items = $mw.Element.FindAll([System.Windows.Automation.TreeScope]::Subtree, $cond)
+        for ($mi = 0; $mi -lt $items.Count; $mi++) {
+          $mEl = $items.Item($mi)
+          $mName = ([string]$mEl.Current.Name).Trim()
+          if ($mName) { $sawAnyNamedItem = $true }
+          if ($mName -match $Pattern) {
+            $mr = $mEl.Current.BoundingRectangle
+            if (-not $mr.IsEmpty -and -not [double]::IsInfinity($mr.Width) -and $mr.Width -gt 4 -and $mr.Height -gt 4) {
+              [WxNative]::ClickAt([int]($mr.Left + $mr.Width * 0.5), [int]($mr.Top + $mr.Height * 0.5), $false)
+              return $true
+            }
+          }
+        }
+      }
+      if ($sawAnyNamedItem -and $sw.ElapsedMilliseconds -ge 200) { break }
+    } catch {}
+  }
+  return $false
+}
+
+function Get-SafeUniqueInboxPath {
+  param(
+    [string]$FileName,
+    [string]$FallbackExt = ''
+  )
+  $raw = [System.IO.Path]::GetFileName([string]$FileName).Trim()
+  $raw = [regex]::Replace($raw, '[<>:"/\\|?*\x00-\x1F]', '_')
+  if ([string]::IsNullOrWhiteSpace($raw) -or $raw -eq '.' -or $raw -eq '..') {
+    $raw = "wechat-media-$(Get-Date -Format 'HHmmss')$FallbackExt"
+  }
+  $ext = [System.IO.Path]::GetExtension($raw)
+  $stem = [System.IO.Path]::GetFileNameWithoutExtension($raw)
+  if ([string]::IsNullOrWhiteSpace($ext) -and $FallbackExt) { $ext = $FallbackExt }
+  if ($stem.Length -gt 80) { $stem = $stem.Substring(0, 80).TrimEnd(' ', '.') }
+  if ([string]::IsNullOrWhiteSpace($stem)) { $stem = "wechat-media-$(Get-Date -Format 'HHmmss')" }
+  $candidate = Join-Path $InboxDir "$stem$ext"
+  $idx = 2
+  while (Test-Path -LiteralPath $candidate) {
+    $candidate = Join-Path $InboxDir "${stem}_${idx}${ext}"
+    $idx++
+  }
+  return $candidate
+}
+
+function Read-ListItemCurrentText {
+  param([System.Windows.Automation.AutomationElement]$Element)
+  if ($null -eq $Element) { return '' }
+  try {
+    $nm = ([string]$Element.Current.Name).Trim()
+    $lns = Extract-ElementLines -RootElement $Element -MaxNodes 40 -MaxDepth 6
+    $joined = ($lns -join ' ').Trim()
+    if ($joined) { return "$nm $joined".Trim() }
+    return $nm
+  } catch {
+    return ''
+  }
+}
+
+function Find-MediaCardClickPoint {
   param(
     $ListItem,
     $WinRect,
+    [ValidateSet('video', 'image', 'file')]
+    [string]$MediaType = 'video',
+    [switch]$PreferDownloadButton,
     [switch]$RightAligned
   )
   $vr = $ListItem.Rect
+  $safeTop = $WinRect.Top + 56
+  $safeBot = $WinRect.Bottom - 12
   try {
     $btnCond = New-Object System.Windows.Automation.OrCondition(
       (New-Object System.Windows.Automation.PropertyCondition(
@@ -919,26 +1280,292 @@ function Find-VideoCardClickPoint {
       ))
     )
     $subs = $ListItem.Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $bestArea = 0.0
+    $bestPt = $null
     for ($i = 0; $i -lt $subs.Count; $i++) {
       $el = $subs.Item($i)
+      $er = $el.Current.BoundingRectangle
+      if ($er.IsEmpty -or [double]::IsInfinity($er.Width) -or [double]::IsInfinity($er.Height)) { continue }
       $nm = ([string]$el.Current.Name).Trim()
-      if ($nm -match '^(?:下载|下载视频|Download|下载\s*\d{1,2}:\d{2})$') {
-        $er = $el.Current.BoundingRectangle
-        if (-not $er.IsEmpty -and $er.Width -ge 12 -and $er.Height -ge 12 -and $er.Top -ge ($WinRect.Top + 48) -and $er.Bottom -le ($WinRect.Bottom - 4)) {
+      if ($PreferDownloadButton -and $MediaType -eq 'video' -and $nm -match '^(?:下载|下载视频|Download|下载\s*\d{1,2}:\d{2})$') {
+        if ($er.Width -ge 12 -and $er.Height -ge 12 -and $er.Top -ge ($WinRect.Top + 48) -and $er.Bottom -le ($WinRect.Bottom - 4)) {
           return @([int]($er.Left + $er.Width * 0.5), [int]($er.Top + $er.Height * 0.5))
         }
       }
+      # 跳过聊天头像小方框，避免右键点中头像弹出个人菜单
+      $isLeftAvatar = (-not $RightAligned) -and $er.Width -le 52 -and $er.Height -le 52 -and $er.Left -le ($vr.Left + 68)
+      $isRightAvatar = $RightAligned -and $er.Width -le 52 -and $er.Height -le 52 -and $er.Right -ge ($vr.Right - 68)
+      if ($isLeftAvatar -or $isRightAvatar) { continue }
+      $vTop = [Math]::Max($er.Top, $safeTop)
+      $vBot = [Math]::Min($er.Bottom, $safeBot)
+      $vLeft = [Math]::Max($er.Left, $WinRect.Left + 10)
+      $vRight = [Math]::Min($er.Right, $WinRect.Right - 10)
+      $vW = $vRight - $vLeft
+      $vH = $vBot - $vTop
+      if ($vW -ge 44 -and $vH -ge 44 -and $er.Width -lt ($vr.Width * 0.96)) {
+        $area = $vW * $vH
+        if ($area -gt $bestArea) {
+          $bestArea = $area
+          $bestPt = @([int](($vLeft + $vRight) * 0.5), [int](($vTop + $vBot) * 0.5))
+        }
+      }
     }
+    if ($null -ne $bestPt) { return $bestPt }
   } catch {}
-  $cx = if ($RightAligned) {
-    [int]($vr.Right - [Math]::Min(155, [Math]::Max(95, $vr.Width * 0.28)))
+
+  $cx = if ($MediaType -eq 'file') {
+    if ($RightAligned) {
+      [int]($vr.Right - [Math]::Min(180, [Math]::Max(86, $vr.Width * 0.28)))
+    } else {
+      [int]($vr.Left + [Math]::Min(180, [Math]::Max(86, $vr.Width * 0.34)))
+    }
   } else {
-    [int]($vr.Left + [Math]::Min(155, [Math]::Max(95, $vr.Width * 0.28)))
+    if ($RightAligned) {
+      [int]($vr.Right - [Math]::Min(155, [Math]::Max(95, $vr.Width * 0.28)))
+    } else {
+      [int]($vr.Left + [Math]::Min(155, [Math]::Max(95, $vr.Width * 0.28)))
+    }
   }
-  $visTop = [Math]::Max($vr.Top, $WinRect.Top + 56)
-  $visBot = [Math]::Min($vr.Bottom, $WinRect.Bottom - 12)
+  $visTop = [Math]::Max($vr.Top, $safeTop)
+  $visBot = [Math]::Min($vr.Bottom, $safeBot)
   $cy = [int](($visTop + $visBot) * 0.5)
   return @($cx, $cy)
+}
+
+function Try-CopyCardViaClipboard {
+  param(
+    $HostWin,
+    [int]$ClickX,
+    [int]$ClickY,
+    [ValidateSet('video', 'image', 'file')]
+    [string]$MediaType,
+    [string]$LabelHint = ''
+  )
+  if (-not (Ensure-InboxDir)) { return @{ status = 'no_inbox' } }
+  $beforeWins = New-Object 'System.Collections.Generic.HashSet[long]'
+  foreach ($w in (Get-WeChatAllPopupRoots -HostWin $HostWin)) { if ($w.HwndInt -gt 0) { [void]$beforeWins.Add($w.HwndInt) } }
+  [void](Invoke-ClipboardClear)
+  [WxNative]::ForceForeground($HostWin.Hwnd)
+  [WxNative]::RightClickAt($ClickX, $ClickY)
+
+  $clicked = Wait-WeChatContextMenuAndClick -BeforeWins $beforeWins -Pattern '^(?:复制|Copy)$' -WaitMs 560 -HostWin $HostWin
+  if (-not $clicked) {
+    [WxNative]::PressEscape()
+    Start-Sleep -Milliseconds 110
+    return @{ status = 'no_menu' }
+  }
+
+  $waitLimitMs = if ($MediaType -eq 'image') { 1600 } else { 2600 }
+  $fallbackExt = if ($MediaType -eq 'video') { '.mp4' } elseif ($MediaType -eq 'image') { '.png' } else { '' }
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  while ($sw.ElapsedMilliseconds -lt $waitLimitMs) {
+    Start-Sleep -Milliseconds 85
+    try {
+      if ([System.Windows.Forms.Clipboard]::ContainsFileDropList()) {
+        $dropList = [System.Windows.Forms.Clipboard]::GetFileDropList()
+        if ($null -ne $dropList -and $dropList.Count -gt 0) {
+          $copiedAny = $null
+          $sawDup = $false
+          $sawLarge = $false
+          foreach ($src in $dropList) {
+            $srcPath = [string]$src
+            if ([string]::IsNullOrWhiteSpace($srcPath) -or -not (Test-Path -LiteralPath $srcPath -PathType Leaf)) { continue }
+            $fi = Get-Item -LiteralPath $srcPath -ErrorAction SilentlyContinue
+            if ($null -eq $fi -or $fi.Length -le 0) { continue }
+            if ($fi.Name -match '\.(?:tmp|part|crdownload|downloading|lnk|db|db-wal|db-shm|ini)$') { continue }
+            if ($fi.Length -gt 47185920) {
+              $mbStr = "$([Math]::Round($fi.Length / 1048576.0, 1))MB"
+              $tag = if ($MediaType -eq 'video' -and $LabelHint) { "视频($LabelHint, $mbStr)" } else { "$($fi.Name) ($mbStr)" }
+              if (-not $script:SkippedLargeFiles.Contains($tag)) {
+                $script:SkippedLargeFiles.Add($tag) | Out-Null
+              }
+              $sawLarge = $true
+              continue
+            }
+            $hash = Get-FileSha256 -Path $fi.FullName
+            if ($hash -and $script:SeenContentHashes.Contains($hash)) {
+              $sawDup = $true
+              continue
+            }
+            $targetFileName = $fi.Name
+            if ($MediaType -eq 'video' -and ([System.IO.Path]::GetFileNameWithoutExtension($targetFileName) -match '^\d{1,3}$')) {
+              $extV = [System.IO.Path]::GetExtension($targetFileName)
+              if ([string]::IsNullOrWhiteSpace($extV)) { $extV = '.mp4' }
+              $durSlug = if ($LabelHint -match '^(\d{1,2}):(\d{2})$') { "-$($Matches[1])m$($Matches[2])s" } else { '' }
+              $targetFileName = "wechat-video-$(Get-Date -Format 'HHmmss')$durSlug$extV"
+            }
+            $destPath = Get-SafeUniqueInboxPath -FileName $targetFileName -FallbackExt $fallbackExt
+            Copy-Item -LiteralPath $fi.FullName -Destination $destPath -Force
+            Add-CapturedFile -Path $destPath -Kind 'file' -ContentHash $hash
+            $copiedAny = @{ status = 'copied'; path = $destPath; name = [System.IO.Path]::GetFileName($destPath); size = $fi.Length }
+          }
+          if ($null -ne $copiedAny) { return $copiedAny }
+          if ($sawLarge) { return @{ status = 'too_large' } }
+          if ($sawDup) { return @{ status = 'duplicate' } }
+        }
+      } elseif ($MediaType -eq 'image' -and [System.Windows.Forms.Clipboard]::ContainsImage()) {
+        $img = [System.Windows.Forms.Clipboard]::GetImage()
+        if ($null -ne $img) {
+          $bytes = $null
+          $w = $img.Width
+          $h = $img.Height
+          try {
+            if ($w -ge 48 -and $h -ge 48) {
+              $ms = New-Object System.IO.MemoryStream
+              try {
+                $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+                $bytes = $ms.ToArray()
+              } finally {
+                $ms.Dispose()
+              }
+            }
+          } finally {
+            $img.Dispose()
+          }
+          if ($null -ne $bytes -and $bytes.Length -gt 0) {
+            $hash = Get-BytesSha256 -Bytes $bytes
+            if ($hash -and $script:SeenContentHashes.Contains($hash)) {
+              return @{ status = 'duplicate' }
+            }
+            $script:CopiedImgSeq++
+            $destPath = Get-SafeUniqueInboxPath -FileName "wechat-img-$(Get-Date -Format 'HHmmss')-$($script:CopiedImgSeq).png" -FallbackExt '.png'
+            [System.IO.File]::WriteAllBytes($destPath, $bytes)
+            Add-CapturedFile -Path $destPath -Kind 'file' -ContentHash $hash
+            return @{ status = 'copied'; path = $destPath; name = [System.IO.Path]::GetFileName($destPath); size = $bytes.Length }
+          }
+        }
+      }
+    } catch {}
+  }
+  return @{ status = 'empty_clip' }
+}
+
+function Try-CopyVisibleMediaCards {
+  param(
+    $HostWin,
+    $ListEl,
+    $WinRect,
+    [switch]$RightAligned
+  )
+  if ($null -eq $HostWin -or $null -eq $ListEl) { return }
+  if ($script:CopyMediaCount -ge $script:MaxCopiedMedia) { return }
+  if ($script:RunTimer.Elapsed.TotalSeconds -ge $script:CopyMediaDeadlineSec) { return }
+
+  $visItems = Get-DirectListItems -ListEl $ListEl
+  if ($visItems.Count -eq 0) { return }
+
+  $rtCounts = @{}
+  foreach ($vi in $visItems) {
+    if ($vi.RuntimeKey) {
+      $rtCounts[$vi.RuntimeKey] = ([int]$rtCounts[$vi.RuntimeKey]) + 1
+    }
+  }
+
+  $extPattern = '([^\r\n\[\]<>:"/\\|?*]{1,120}\.(?:pptx?|docx?|xlsx?|pdf|zip|rar|7z|tar|gz|csv|txt|md|json|xml|html?|mp4|mov|mkv|avi|webm|m4v|mp3|m4a|wav|aac|flac|ogg))'
+  $videoTargets = New-Object System.Collections.Generic.List[object]
+  $fileTargets = New-Object System.Collections.Generic.List[object]
+  $imageTargets = New-Object System.Collections.Generic.List[object]
+  $fallbackSeq = @{}
+
+  foreach ($vi in $visItems) {
+    $vt = ([string]$vi.Text).Trim()
+    if ([string]::IsNullOrWhiteSpace($vt)) { continue }
+    if ($vt -match '聊天记录|Chat History|已过期|已被清理|文件已失效|视频已过期|动画表情') { continue }
+
+    $vr = $vi.Rect
+    $visH = [Math]::Min($vr.Bottom, $WinRect.Bottom - 8) - [Math]::Max($vr.Top, $WinRect.Top + 54)
+    $hasUniqueRt = ($vi.RuntimeKey -and $rtCounts[$vi.RuntimeKey] -eq 1)
+    $normTxt = Normalize-WeChatLineForOverlap $vt
+
+    $isUndownloadedVid = ($vt -match '(?:^|\s)视频\s+(?:未)?下载(?:\s*\d{1,2}:\d{2})?|\[视频\].*(?:未下载|下载)')
+    $vidMatch = [regex]::Match($vt, '(?:^|\s)视频\s+(\d{1,2}:\d{2})(?:\s|$)')
+    $isVideo = (-not $isUndownloadedVid) -and ($vidMatch.Success -or ($vt -match '(?m)^(?:视频|\[视频\])(?:\s+\d{4}年|\s+\d{1,2}:\d{2}|\s*$)'))
+    if ($isVideo) {
+      if ($visH -lt 58) { continue }
+      $durLabel = if ($vidMatch.Success) { $vidMatch.Groups[1].Value } else { '' }
+      $baseKey = if ($hasUniqueRt) { "video|rt|$($vi.RuntimeKey)" } else { $k = "video|txt|$normTxt"; $fallbackSeq[$k] = ([int]$fallbackSeq[$k]) + 1; "$k#$($fallbackSeq[$k])" }
+      if ($script:CopiedCardKeys.Contains($baseKey)) { continue }
+      $videoTargets.Add([pscustomobject]@{ Item = $vi; MediaType = 'video'; Key = $baseKey; Label = if ($durLabel) { "视频（$durLabel）" } else { '视频' }; Hint = $durLabel }) | Out-Null
+      continue
+    }
+
+    $fm = [regex]::Match($vt, $extPattern, 'IgnoreCase')
+    if ($fm.Success -and $vt -notmatch '未下载|下载中|接收中|正在下载|正在接收') {
+      if ($visH -lt 36) { continue }
+      $fileName = ([regex]::Replace($fm.Groups[1].Value.Trim(), '^(?:文件|图片|视频|音频)\s*', '')).Trim()
+      if ($fileName.Length -lt 3) { continue }
+      $expectedMb = -1.0
+      $sizeLabel = ''
+      $sm = [regex]::Match($vt, '(?i)\b(\d+(?:\.\d+)?)\s*([KMG])B?\b')
+      if ($sm.Success) {
+        $val = [double]$sm.Groups[1].Value
+        $unit = $sm.Groups[2].Value.ToUpperInvariant()
+        $expectedMb = if ($unit -eq 'G') { $val * 1024.0 } elseif ($unit -eq 'M') { $val } else { $val / 1024.0 }
+        $sizeLabel = "$($sm.Groups[1].Value)$unit"
+      }
+      $baseKey = if ($hasUniqueRt) { "file|rt|$($vi.RuntimeKey)" } else { "file|name|$fileName|$sizeLabel" }
+      if ($script:CopiedCardKeys.Contains($baseKey)) { continue }
+      if ($expectedMb -gt 45.0) {
+        [void]$script:CopiedCardKeys.Add($baseKey)
+        $tag = "$fileName ($sizeLabel)"
+        if (-not $script:SkippedLargeFiles.Contains($tag)) { $script:SkippedLargeFiles.Add($tag) | Out-Null }
+        continue
+      }
+      if ($script:CopiedFileNames.Contains($fileName) -or $null -ne (Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb)) {
+        [void]$script:CopiedCardKeys.Add($baseKey)
+        continue
+      }
+      $shortName = if ($fileName.Length -gt 24) { "$($fileName.Substring(0, 24))…" } else { $fileName }
+      $fileTargets.Add([pscustomobject]@{ Item = $vi; MediaType = 'file'; Key = $baseKey; Label = "附件：$shortName"; Hint = $fileName }) | Out-Null
+      continue
+    }
+
+    $isImage = (-not $fm.Success) -and ($vt -match '(?m)^(?:\[图片\]|图片)(?:\s+\d{4}年|\s+\d{1,2}:\d{2}|\s*$)')
+    if ($isImage) {
+      if ($visH -lt 58) { continue }
+      $baseKey = if ($hasUniqueRt) { "image|rt|$($vi.RuntimeKey)" } else { $k = "image|txt|$normTxt"; $fallbackSeq[$k] = ([int]$fallbackSeq[$k]) + 1; "$k#$($fallbackSeq[$k])" }
+      if ($script:CopiedCardKeys.Contains($baseKey)) { continue }
+      $imageTargets.Add([pscustomobject]@{ Item = $vi; MediaType = 'image'; Key = $baseKey; Label = '图片原图'; Hint = '' }) | Out-Null
+    }
+  }
+
+  $ordered = New-Object System.Collections.Generic.List[object]
+  foreach ($t in $videoTargets) { $ordered.Add($t) | Out-Null }
+  foreach ($t in $fileTargets) { $ordered.Add($t) | Out-Null }
+  foreach ($t in $imageTargets) { $ordered.Add($t) | Out-Null }
+  if ($ordered.Count -eq 0) { return }
+
+  $clipBackup = Save-ClipboardBackup
+  try {
+    foreach ($t in $ordered) {
+      if ($script:CopyMediaCount -ge $script:MaxCopiedMedia) { break }
+      if ($script:RunTimer.Elapsed.TotalSeconds -ge $script:CopyMediaDeadlineSec) { break }
+      if (-not $script:CopiedCardKeys.Add($t.Key)) { continue }
+      $pt = Find-MediaCardClickPoint -ListItem $t.Item -WinRect $WinRect -MediaType $t.MediaType -RightAligned:$RightAligned
+      Emit-Progress -Pct ([Math]::Min(90, 74 + $script:CopyMediaCount * 2)) -Label "正在提取微信$($t.Label)…"
+      $res = Try-CopyCardViaClipboard -HostWin $HostWin -ClickX $pt[0] -ClickY $pt[1] -MediaType $t.MediaType -LabelHint $t.Hint
+      if ($res.status -eq 'copied') {
+        $script:CopyMediaCount++
+      } elseif ($res.status -eq 'no_menu' -or $res.status -eq 'empty_clip') {
+        # 当前位置露出不全时允许下一页再试一次
+        $vr = $t.Item.Rect
+        if ($vr.Top -lt ($WinRect.Top + 54) -or $vr.Bottom -gt ($WinRect.Bottom - 10)) {
+          [void]$script:CopiedCardKeys.Remove($t.Key)
+        }
+      }
+    }
+  } finally {
+    Restore-ClipboardBackup -Backup $clipBackup
+  }
+}
+
+function Find-VideoCardClickPoint {
+  param(
+    $ListItem,
+    $WinRect,
+    [switch]$RightAligned
+  )
+  return (Find-MediaCardClickPoint -ListItem $ListItem -WinRect $WinRect -MediaType 'video' -PreferDownloadButton -RightAligned:$RightAligned)
 }
 
 function Try-DownloadMissingFileCards {
@@ -985,47 +1612,28 @@ function Try-DownloadMissingFileCards {
       $downloadedVid = $null
       try {
         $triggeredViaMenu = $false
+        $cardReadyByText = $false
+        $beforeMenuHwnds = New-Object 'System.Collections.Generic.HashSet[long]'
+        foreach ($w in (Get-WeChatAllPopupRoots -HostWin $HostWin)) { if ($w.HwndInt -gt 0) { [void]$beforeMenuHwnds.Add($w.HwndInt) } }
         [WxNative]::ForceForeground($HostWin.Hwnd)
         [WxNative]::RightClickAt($cx, $cy)
-        Start-Sleep -Milliseconds 300
-        try {
-          $menuWins = Get-WeChatTopWindows | Where-Object { -not $beforeWins.Contains($_.HwndInt) }
-          foreach ($mw in $menuWins) {
-            $cond = New-Object System.Windows.Automation.PropertyCondition(
-              [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-              [System.Windows.Automation.ControlType]::MenuItem
-            )
-            $menuItems = $mw.Element.FindAll([System.Windows.Automation.TreeScope]::Subtree, $cond)
-            for ($mi = 0; $mi -lt $menuItems.Count; $mi++) {
-              $mEl = $menuItems.Item($mi)
-              $mName = ([string]$mEl.Current.Name).Trim()
-              if ($mName -match '^(?:下载|下载视频|接收|Download)$') {
-                $mr = $mEl.Current.BoundingRectangle
-                if (-not $mr.IsEmpty -and $mr.Width -gt 4 -and $mr.Height -gt 4) {
-                  [WxNative]::ClickAt([int]($mr.Left + $mr.Width * 0.5), [int]($mr.Top + $mr.Height * 0.5), $false)
-                  $triggeredViaMenu = $true
-                  break
-                }
-              }
-            }
-            if ($triggeredViaMenu) { break }
-          }
-        } catch {}
+        $triggeredViaMenu = Wait-WeChatContextMenuAndClick -BeforeWins $beforeMenuHwnds -Pattern '^(?:下载|下载视频|接收|Download)$' -WaitMs 560 -HostWin $HostWin
 
         if (-not $triggeredViaMenu) {
           [WxNative]::PressEscape()
-          Start-Sleep -Milliseconds 180
+          Start-Sleep -Milliseconds 140
           [WxNative]::ForceForeground($HostWin.Hwnd)
           [WxNative]::ClickAt($cx, $cy, $false)
+          [void](Wait-WeChatContextMenuAndClick -BeforeWins $beforeMenuHwnds -Pattern '^(?:接收视频|接收文件|接收|下载视频|下载|Download)$' -WaitMs 700 -HostWin $HostWin -IncludeDialogs)
         }
 
-        $maxWaitSec = [Math]::Min(18.0, [Math]::Max(4.0, ($script:AutoDownloadDeadlineSec + 4) - $script:RunTimer.Elapsed.TotalSeconds))
+        $maxWaitSec = [Math]::Min(16.0, [Math]::Max(4.0, ($script:AutoDownloadDeadlineSec + 2) - $script:RunTimer.Elapsed.TotalSeconds))
         $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
         $lastPath = ''
         $lastLen = -1L
         $stableHits = 0
         while ($waitSw.Elapsed.TotalSeconds -lt $maxWaitSec) {
-          Start-Sleep -Milliseconds 600
+          Start-Sleep -Milliseconds 550
           $hit = Find-NewDownloadedVideoInfo -BeforeMap $beforeVideos -StartedAt $startedAt
           if ($null -ne $hit) {
             if ($hit.FullName -eq $lastPath -and $hit.Length -eq $lastLen -and $hit.Length -gt 0) {
@@ -1040,9 +1648,16 @@ function Try-DownloadMissingFileCards {
               $stableHits = 0
             }
           }
+          $curTxt = Read-ListItemCurrentText -Element $vi.Element
+          if ($curTxt -and $curTxt -match '视频' -and $curTxt -notmatch '(?:^|\s)视频\s+(?:未)?下载|下载中|接收中|正在下载|正在接收|\[视频\].*(?:未下载|下载)') {
+            $cardReadyByText = $true
+            Start-Sleep -Milliseconds 450
+            break
+          }
         }
       } finally {
-        # 关闭因触发视频下载而弹出的微信视频播放/预览窗口
+        # 关闭因触发视频下载而弹出的微信视频播放/预览或确认窗口
+        Close-WeChatChildDialogs -HostWin $HostWin -BeforeHwnds $beforeMenuHwnds
         try {
           $extraWins = Get-WeChatTopWindows | Where-Object { -not $beforeWins.Contains($_.HwndInt) }
           foreach ($ew in $extraWins) {
@@ -1054,6 +1669,7 @@ function Try-DownloadMissingFileCards {
       }
 
       if ($null -ne $downloadedVid) {
+        if ($vi.RuntimeKey) { [void]$script:CopiedCardKeys.Add("video|rt|$($vi.RuntimeKey)") }
         if ($downloadedVid.Length -gt 47185920) {
           $mbStr = "$([Math]::Round($downloadedVid.Length / 1048576.0, 1))MB"
           $script:SkippedLargeFiles.Add("视频($durLabel, $mbStr)") | Out-Null
@@ -1061,7 +1677,25 @@ function Try-DownloadMissingFileCards {
           Add-CapturedFile -Path $downloadedVid.FullName -Kind 'file'
         }
       } else {
-        $script:PendingDownloadNames.Add("视频($durLabel)") | Out-Null
+        $copiedOk = $false
+        if ($script:RunTimer.Elapsed.TotalSeconds -lt $script:CopyMediaDeadlineSec) {
+          $clipBackup = Save-ClipboardBackup
+          try {
+            Emit-Progress -Pct 89 -Label "视频（$durLabel）已下载，正在提取原件…"
+            $copyPt = Find-MediaCardClickPoint -ListItem $vi -WinRect $WinRect -MediaType 'video' -RightAligned:$RightAligned
+            $copyRes = Try-CopyCardViaClipboard -HostWin $HostWin -ClickX $copyPt[0] -ClickY $copyPt[1] -MediaType 'video' -LabelHint $durLabel
+            if ($copyRes.status -in @('copied', 'duplicate', 'too_large')) {
+              $copiedOk = $true
+              if ($copyRes.status -eq 'copied') { $script:CopyMediaCount++ }
+              if ($vi.RuntimeKey) { [void]$script:CopiedCardKeys.Add("video|rt|$($vi.RuntimeKey)") }
+            }
+          } finally {
+            Restore-ClipboardBackup -Backup $clipBackup
+          }
+        }
+        if (-not $copiedOk) {
+          $script:PendingDownloadNames.Add("视频($durLabel)") | Out-Null
+        }
       }
       continue
     }
@@ -1115,61 +1749,69 @@ function Try-DownloadMissingFileCards {
     $beforeWins = New-Object 'System.Collections.Generic.HashSet[long]'
     foreach ($w in (Get-WeChatTopWindows)) { [void]$beforeWins.Add($w.HwndInt) }
 
-    # 优先右键选择「下载/接收」菜单项，尽量静默落盘避免自动拉起外部办公软件
+    # 优先右键选择「下载/接收」菜单项；若未提供则左键点开并在微信 4.2 确认弹窗中自动点击「接收文件」
     $triggeredViaMenu = $false
-    [WxNative]::ForceForeground($HostWin.Hwnd)
-    [WxNative]::RightClickAt($cx, $cy)
-    Start-Sleep -Milliseconds 300
+    $beforeDocMenus = New-Object 'System.Collections.Generic.HashSet[long]'
+    foreach ($w in (Get-WeChatAllPopupRoots -HostWin $HostWin -IncludeDialogs)) { if ($w.HwndInt -gt 0) { [void]$beforeDocMenus.Add($w.HwndInt) } }
+    $downloaded = $false
     try {
-      $menuWins = Get-WeChatTopWindows | Where-Object { -not $beforeWins.Contains($_.HwndInt) }
-      foreach ($mw in $menuWins) {
-        $cond = New-Object System.Windows.Automation.PropertyCondition(
-          [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-          [System.Windows.Automation.ControlType]::MenuItem
-        )
-        $menuItems = $mw.Element.FindAll([System.Windows.Automation.TreeScope]::Subtree, $cond)
-        for ($mi = 0; $mi -lt $menuItems.Count; $mi++) {
-          $mEl = $menuItems.Item($mi)
-          $mName = [string]$mEl.Current.Name
-          if ($mName -match '^(?:下载|接收|Download)$') {
-            $mr = $mEl.Current.BoundingRectangle
-            if (-not $mr.IsEmpty -and $mr.Width -gt 4 -and $mr.Height -gt 4) {
-              [WxNative]::ClickAt([int]($mr.Left + $mr.Width * 0.5), [int]($mr.Top + $mr.Height * 0.5), $false)
-              $triggeredViaMenu = $true
+      [WxNative]::ForceForeground($HostWin.Hwnd)
+      [WxNative]::RightClickAt($cx, $cy)
+      $triggeredViaMenu = Wait-WeChatContextMenuAndClick -BeforeWins $beforeDocMenus -Pattern '^(?:下载|下载文件|接收|接收文件|Download)$' -WaitMs 560 -HostWin $HostWin
+
+      if (-not $triggeredViaMenu) {
+        [WxNative]::PressEscape()
+        Start-Sleep -Milliseconds 140
+        [WxNative]::ForceForeground($HostWin.Hwnd)
+        [WxNative]::ClickAt($cx, $cy, $false)
+        [void](Wait-WeChatContextMenuAndClick -BeforeWins $beforeDocMenus -Pattern '^(?:接收文件|接收|下载文件|下载|Download)$' -WaitMs 1000 -HostWin $HostWin -IncludeDialogs)
+      }
+
+      $maxWaitSec = [Math]::Min(15.0, [Math]::Max(4.0, ($script:AutoDownloadDeadlineSec + 2) - $script:RunTimer.Elapsed.TotalSeconds))
+      $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+      $lastLen = -1L
+      $stableHits = 0
+      while ($waitSw.Elapsed.TotalSeconds -lt $maxWaitSec) {
+        Start-Sleep -Milliseconds 500
+        $hit = Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb -MinWriteTime $startedAt
+        if ($null -ne $hit) {
+          if ($hit.Length -eq $lastLen -and $hit.Length -gt 0) {
+            $stableHits++
+            if ($stableHits -ge 1) {
+              $downloaded = $true
               break
             }
+          } else {
+            $lastLen = $hit.Length
+            $stableHits = 0
           }
         }
-        if ($triggeredViaMenu) { break }
-      }
-    } catch {}
-
-    if (-not $triggeredViaMenu) {
-      [WxNative]::PressEscape()
-      Start-Sleep -Milliseconds 180
-      [WxNative]::ForceForeground($HostWin.Hwnd)
-      [WxNative]::ClickAt($cx, $cy, $false)
-    }
-
-    $maxWaitSec = [Math]::Min(14.0, [Math]::Max(3.0, ($script:AutoDownloadDeadlineSec + 3) - $script:RunTimer.Elapsed.TotalSeconds))
-    $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
-    $lastLen = -1L
-    $stableHits = 0
-    $downloaded = $false
-    while ($waitSw.Elapsed.TotalSeconds -lt $maxWaitSec) {
-      Start-Sleep -Milliseconds 600
-      $hit = Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb -MinWriteTime $startedAt
-      if ($null -ne $hit) {
-        if ($hit.Length -eq $lastLen -and $hit.Length -gt 0) {
-          $stableHits++
-          if ($stableHits -ge 1) {
+        $curDocTxt = Read-ListItemCurrentText -Element $vi.Element
+        if ($curDocTxt -and $curDocTxt -notmatch '未下载|下载中|接收中|正在下载|正在接收|等待下载') {
+          Start-Sleep -Milliseconds 450
+          $hitAfter = Find-MatchingLocalFileInfo -FileName $fileName -ExpectedMb $expectedMb
+          if ($null -ne $hitAfter) {
             $downloaded = $true
-            break
           }
-        } else {
-          $lastLen = $hit.Length
-          $stableHits = 0
+          break
         }
+      }
+    } finally {
+      Close-WeChatChildDialogs -HostWin $HostWin -BeforeHwnds $beforeDocMenus
+      [WxNative]::ForceForeground($HostWin.Hwnd)
+      Start-Sleep -Milliseconds 160
+    }
+    if (-not $downloaded -and $script:RunTimer.Elapsed.TotalSeconds -lt $script:CopyMediaDeadlineSec) {
+      $clipBackup = Save-ClipboardBackup
+      try {
+        $copyRes = Try-CopyCardViaClipboard -HostWin $HostWin -ClickX $cx -ClickY $cy -MediaType 'file' -LabelHint $fileName
+        if ($copyRes.status -in @('copied', 'duplicate', 'too_large')) {
+          $downloaded = $true
+          if ($copyRes.status -eq 'copied') { $script:CopyMediaCount++ }
+          if ($vi.RuntimeKey) { [void]$script:CopiedCardKeys.Add("file|rt|$($vi.RuntimeKey)") }
+        }
+      } finally {
+        Restore-ClipboardBackup -Backup $clipBackup
       }
     }
     if (-not $downloaded) {
@@ -1184,7 +1826,7 @@ function Normalize-WeChatLineForOverlap {
   param([string]$Line)
   $s = [regex]::Replace([string]$Line, '\s+', ' ').Trim()
   $s = [regex]::Replace($s, '(^|\s)视频\s+(?:未)?下载(?=\s*\d{1,2}:\d{2}|\s|$)', '$1视频 ')
-  $s = [regex]::Replace($s, '\s+未下载(?=\s|$)', '')
+  $s = [regex]::Replace($s, '\s+(?:未下载|下载中|接收中|正在下载|正在接收)(?=\s|$)', '')
   return [regex]::Replace($s, '\s+', ' ').Trim()
 }
 
@@ -1299,6 +1941,11 @@ function Capture-RecordWindowAllPages {
     # 自动触发本地尚未落盘的「未下载」文件/视频卡片下载（优先复用已有原件，受单次时长上限保护）
     if ($null -ne $listEl -and $pageJoined -match '未下载|(?:^|\s)视频\s+(?:未)?下载|\[视频\].*下载') {
       Try-DownloadMissingFileCards -HostWin $RecWin -ListEl $listEl -WinRect $wr
+    }
+
+    # 通过微信官方右键「复制」合规提取已下载视频、未落盘附件与独立图片原图（操作前后自动备份恢复剪贴板）
+    if ($null -ne $listEl) {
+      Try-CopyVisibleMediaCards -HostWin $RecWin -ListEl $listEl -WinRect $wr
     }
 
     # 自动展开可见的二级嵌套“聊天记录”子卡片（例如转发里套着的客户原聊天记录与截图）
@@ -1434,7 +2081,7 @@ try {
     } else {
       $result.warning = '已切换到「文件传输助手」，但未读取到消息列表（请确认电脑微信已登录且无弹窗遮挡）。'
     }
-    $result.files = $capturedFiles.ToArray()
+    $result.files = @(Get-PrioritizedCapturedFiles -Limit 10)
     $result | ConvertTo-Json -Depth 4 -Compress
     exit 0
   }
@@ -1515,8 +2162,9 @@ try {
         $largeHint = "以下附件超过单文件 45 MB 上限，已跳过自动下载：$($script:SkippedLargeFiles -join '、')。"
         $result.warning = if ($result.warning) { "$($result.warning) $largeHint" } else { $largeHint }
       }
-      if ($script:PendingDownloadNames.Count -gt 0) {
-        $pendHint = "已触发电脑微信下载，但以下文件仍在传输中或暂未落盘，请稍等几秒后重试导入：$($script:PendingDownloadNames -join '、')。"
+      $stillPending = @($script:PendingDownloadNames | Where-Object { -not $script:CopiedFileNames.Contains($_) } | Select-Object -Unique)
+      if ($stillPending.Count -gt 0) {
+        $pendHint = "已触发电脑微信下载，但以下文件仍在传输中或暂未落盘，请稍等几秒后重试导入：$($stillPending -join '、')。"
         $result.warning = if ($result.warning) { "$($result.warning) $pendHint" } else { $pendHint }
       } elseif (($result.text -match '\[文件\]|(?m)^文件$|(?m)^未下载\b') -and ($capturedFiles | Where-Object { $_.kind -eq 'file' }).Count -eq 0) {
         $hint = '记录中提及了文件附件，但电脑微信接收目录暂未找到对应原件（建议在电脑微信「设置 → 文件管理」开启自动下载文件）。'
@@ -1545,22 +2193,24 @@ try {
       $shotTs = (Get-Date).ToString('HHmmss')
       [void](Save-WindowScreenshot -Hwnd $mainWin.Hwnd -FileName "wechat-transfer-$shotTs.png")
     }
+    $mainRect = [WxNative]::GetPhysicalWindowRect($mainWin.Hwnd)
     if ($joined -match '未下载|(?:^|\s)视频\s+(?:未)?下载|\[视频\].*下载') {
-      $mainRect = [WxNative]::GetPhysicalWindowRect($mainWin.Hwnd)
       Try-DownloadMissingFileCards -HostWin $mainWin -ListEl $msgList -WinRect $mainRect -RightAligned
     }
+    Try-CopyVisibleMediaCards -HostWin $mainWin -ListEl $msgList -WinRect $mainRect -RightAligned
     Collect-MatchingReceivedFiles -CapturedText $joined
     if ($script:SkippedLargeFiles.Count -gt 0) {
       $largeHint = "以下附件超过单文件 45 MB 上限，已跳过自动下载：$($script:SkippedLargeFiles -join '、')。"
       $result.warning = if ($result.warning) { "$($result.warning) $largeHint" } else { $largeHint }
     }
-    if ($script:PendingDownloadNames.Count -gt 0) {
-      $pendHint = "已触发电脑微信下载，但以下文件仍在传输中或暂未落盘，请稍等几秒后重试导入：$($script:PendingDownloadNames -join '、')。"
+    $stillPending = @($script:PendingDownloadNames | Where-Object { -not $script:CopiedFileNames.Contains($_) } | Select-Object -Unique)
+    if ($stillPending.Count -gt 0) {
+      $pendHint = "已触发电脑微信下载，但以下文件仍在传输中或暂未落盘，请稍等几秒后重试导入：$($stillPending -join '、')。"
       $result.warning = if ($result.warning) { "$($result.warning) $pendHint" } else { $pendHint }
     }
   }
 
-  $result.files = $capturedFiles.ToArray()
+  $result.files = @(Get-PrioritizedCapturedFiles -Limit 10)
 } finally {
   if ($null -ne $openedRecordWin -and -not $KeepRecordWindowOpen) {
     Close-WeChatPopupWindow -Win $openedRecordWin
