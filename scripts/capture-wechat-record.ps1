@@ -854,6 +854,93 @@ function Find-MatchingLocalFileInfo {
   return $best
 }
 
+function Get-WeChatVideoFilesMap {
+  $map = @{}
+  foreach ($d in (Get-WeChatReceivedFileDirs)) {
+    if ($d -notmatch '(?:msg|FileStorage)\\video$') { continue }
+    Get-ChildItem -LiteralPath $d -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+      $nm = $_.Name
+      if ($nm -notmatch '\.(?:mp4|mov|mkv|avi|webm|m4v)$') { return }
+      if ($nm -match '\.(?:tmp|part|crdownload|downloading)$') { return }
+      $map[$_.FullName] = [pscustomobject]@{
+        File = $_
+        Length = [int64]$_.Length
+        LastWriteTime = $_.LastWriteTime
+      }
+    }
+  }
+  return $map
+}
+
+function Find-NewDownloadedVideoInfo {
+  param(
+    [hashtable]$BeforeMap,
+    [datetime]$StartedAt
+  )
+  $cur = Get-WeChatVideoFilesMap
+  $changed = New-Object System.Collections.Generic.List[object]
+  $names = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($kv in $cur.GetEnumerator()) {
+    $entry = $kv.Value
+    if ($entry.Length -le 0) { continue }
+    $prev = if ($BeforeMap.ContainsKey($kv.Key)) { $BeforeMap[$kv.Key] } else { $null }
+    if ($null -eq $prev -or $entry.Length -ne $prev.Length -or $entry.LastWriteTime -ge $StartedAt) {
+      $changed.Add($entry.File) | Out-Null
+      [void]$names.Add($entry.File.Name)
+    }
+  }
+  if ($changed.Count -eq 0) { return $null }
+  $preferred = $changed | Where-Object {
+    if ($_.Name -match '^(.+)_raw(\.[^.]+)$') {
+      return (-not $names.Contains("$($Matches[1])$($Matches[2])"))
+    }
+    return $true
+  }
+  $pool = if ($preferred) { $preferred } else { $changed }
+  return ($pool | Sort-Object LastWriteTime -Descending | Select-Object -First 1)
+}
+
+function Find-VideoCardClickPoint {
+  param(
+    $ListItem,
+    $WinRect,
+    [switch]$RightAligned
+  )
+  $vr = $ListItem.Rect
+  try {
+    $btnCond = New-Object System.Windows.Automation.OrCondition(
+      (New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button
+      )),
+      (New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Image
+      ))
+    )
+    $subs = $ListItem.Element.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    for ($i = 0; $i -lt $subs.Count; $i++) {
+      $el = $subs.Item($i)
+      $nm = ([string]$el.Current.Name).Trim()
+      if ($nm -match '^(?:下载|下载视频|Download|下载\s*\d{1,2}:\d{2})$') {
+        $er = $el.Current.BoundingRectangle
+        if (-not $er.IsEmpty -and $er.Width -ge 12 -and $er.Height -ge 12 -and $er.Top -ge ($WinRect.Top + 48) -and $er.Bottom -le ($WinRect.Bottom - 4)) {
+          return @([int]($er.Left + $er.Width * 0.5), [int]($er.Top + $er.Height * 0.5))
+        }
+      }
+    }
+  } catch {}
+  $cx = if ($RightAligned) {
+    [int]($vr.Right - [Math]::Min(155, [Math]::Max(95, $vr.Width * 0.28)))
+  } else {
+    [int]($vr.Left + [Math]::Min(155, [Math]::Max(95, $vr.Width * 0.28)))
+  }
+  $visTop = [Math]::Max($vr.Top, $WinRect.Top + 56)
+  $visBot = [Math]::Min($vr.Bottom, $WinRect.Bottom - 12)
+  $cy = [int](($visTop + $visBot) * 0.5)
+  return @($cx, $cy)
+}
+
 function Try-DownloadMissingFileCards {
   param(
     $HostWin,
@@ -871,8 +958,115 @@ function Try-DownloadMissingFileCards {
     if ($script:AutoDownloadCount -ge $script:MaxAutoDownloads) { break }
     if ($script:RunTimer.Elapsed.TotalSeconds -ge $script:AutoDownloadDeadlineSec) { break }
     $vt = [string]$vi.Text
+    if ($vt -match '聊天记录|Chat History|已过期|已被清理|文件已失效|视频已过期') { continue }
+
+    # 微信 4.2 未下载视频卡片 UIA 文本形如「视频 下载0:58 2026年12月9日 20:06」，无「未下载」与扩展名
+    $vidMatch = [regex]::Match($vt, '(?:^|\s)视频\s+(?:未)?下载\s*(\d{1,2}:\d{2})?')
+    $isUndownloadedVideo = $vidMatch.Success -or ($vt -match '\[视频\].*(?:未下载|下载)')
+    if ($isUndownloadedVideo) {
+      $vr = $vi.Rect
+      $visH = [Math]::Min($vr.Bottom, $WinRect.Bottom - 6) - [Math]::Max($vr.Top, $WinRect.Top + 52)
+      if ($visH -lt 54) { continue }
+      $durLabel = if ($vidMatch.Success -and $vidMatch.Groups[1].Value) { $vidMatch.Groups[1].Value } else { '未知时长' }
+      $vidKey = "video|$durLabel|$([regex]::Replace($vt, '\s+', ' ').Trim())"
+      if (-not $script:AttemptedDownloadKeys.Add($vidKey)) { continue }
+
+      $pt = Find-VideoCardClickPoint -ListItem $vi -WinRect $WinRect -RightAligned:$RightAligned
+      $cx = $pt[0]
+      $cy = $pt[1]
+      $script:AutoDownloadCount++
+      Emit-Progress -Pct ([Math]::Min(89, 70 + $script:AutoDownloadCount * 8)) -Label "检测到未下载视频（$durLabel），正在让电脑微信下载…"
+
+      $beforeVideos = Get-WeChatVideoFilesMap
+      $startedAt = (Get-Date).AddSeconds(-2)
+      $beforeWins = New-Object 'System.Collections.Generic.HashSet[long]'
+      foreach ($w in (Get-WeChatTopWindows)) { [void]$beforeWins.Add($w.HwndInt) }
+
+      $downloadedVid = $null
+      try {
+        $triggeredViaMenu = $false
+        [WxNative]::ForceForeground($HostWin.Hwnd)
+        [WxNative]::RightClickAt($cx, $cy)
+        Start-Sleep -Milliseconds 300
+        try {
+          $menuWins = Get-WeChatTopWindows | Where-Object { -not $beforeWins.Contains($_.HwndInt) }
+          foreach ($mw in $menuWins) {
+            $cond = New-Object System.Windows.Automation.PropertyCondition(
+              [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+              [System.Windows.Automation.ControlType]::MenuItem
+            )
+            $menuItems = $mw.Element.FindAll([System.Windows.Automation.TreeScope]::Subtree, $cond)
+            for ($mi = 0; $mi -lt $menuItems.Count; $mi++) {
+              $mEl = $menuItems.Item($mi)
+              $mName = ([string]$mEl.Current.Name).Trim()
+              if ($mName -match '^(?:下载|下载视频|接收|Download)$') {
+                $mr = $mEl.Current.BoundingRectangle
+                if (-not $mr.IsEmpty -and $mr.Width -gt 4 -and $mr.Height -gt 4) {
+                  [WxNative]::ClickAt([int]($mr.Left + $mr.Width * 0.5), [int]($mr.Top + $mr.Height * 0.5), $false)
+                  $triggeredViaMenu = $true
+                  break
+                }
+              }
+            }
+            if ($triggeredViaMenu) { break }
+          }
+        } catch {}
+
+        if (-not $triggeredViaMenu) {
+          [WxNative]::PressEscape()
+          Start-Sleep -Milliseconds 180
+          [WxNative]::ForceForeground($HostWin.Hwnd)
+          [WxNative]::ClickAt($cx, $cy, $false)
+        }
+
+        $maxWaitSec = [Math]::Min(18.0, [Math]::Max(4.0, ($script:AutoDownloadDeadlineSec + 4) - $script:RunTimer.Elapsed.TotalSeconds))
+        $waitSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $lastPath = ''
+        $lastLen = -1L
+        $stableHits = 0
+        while ($waitSw.Elapsed.TotalSeconds -lt $maxWaitSec) {
+          Start-Sleep -Milliseconds 600
+          $hit = Find-NewDownloadedVideoInfo -BeforeMap $beforeVideos -StartedAt $startedAt
+          if ($null -ne $hit) {
+            if ($hit.FullName -eq $lastPath -and $hit.Length -eq $lastLen -and $hit.Length -gt 0) {
+              $stableHits++
+              if ($stableHits -ge 2) {
+                $downloadedVid = $hit
+                break
+              }
+            } else {
+              $lastPath = $hit.FullName
+              $lastLen = $hit.Length
+              $stableHits = 0
+            }
+          }
+        }
+      } finally {
+        # 关闭因触发视频下载而弹出的微信视频播放/预览窗口
+        try {
+          $extraWins = Get-WeChatTopWindows | Where-Object { -not $beforeWins.Contains($_.HwndInt) }
+          foreach ($ew in $extraWins) {
+            Close-WeChatPopupWindow -Win $ew
+          }
+        } catch {}
+        [WxNative]::ForceForeground($HostWin.Hwnd)
+        Start-Sleep -Milliseconds 180
+      }
+
+      if ($null -ne $downloadedVid) {
+        if ($downloadedVid.Length -gt 47185920) {
+          $mbStr = "$([Math]::Round($downloadedVid.Length / 1048576.0, 1))MB"
+          $script:SkippedLargeFiles.Add("视频($durLabel, $mbStr)") | Out-Null
+        } else {
+          Add-CapturedFile -Path $downloadedVid.FullName -Kind 'file'
+        }
+      } else {
+        $script:PendingDownloadNames.Add("视频($durLabel)") | Out-Null
+      }
+      continue
+    }
+
     if ($vt -notmatch '未下载') { continue }
-    if ($vt -match '聊天记录|Chat History|已过期|已被清理|文件已失效') { continue }
     $fm = [regex]::Match($vt, $extPattern, 'IgnoreCase')
     if (-not $fm.Success) { continue }
     $fileName = ([regex]::Replace($fm.Groups[1].Value.Trim(), '^(?:文件|图片|视频|音频)\s*', '')).Trim()
@@ -986,6 +1180,14 @@ function Try-DownloadMissingFileCards {
   }
 }
 
+function Normalize-WeChatLineForOverlap {
+  param([string]$Line)
+  $s = [regex]::Replace([string]$Line, '\s+', ' ').Trim()
+  $s = [regex]::Replace($s, '(^|\s)视频\s+(?:未)?下载(?=\s*\d{1,2}:\d{2}|\s|$)', '$1视频 ')
+  $s = [regex]::Replace($s, '\s+未下载(?=\s|$)', '')
+  return [regex]::Replace($s, '\s+', ' ').Trim()
+}
+
 function Capture-RecordWindowAllPages {
   param(
     $RecWin,
@@ -1013,6 +1215,8 @@ function Capture-RecordWindowAllPages {
 
   $allLines = New-Object System.Collections.Generic.List[string]
   $seenOrder = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::Ordinal)
+  $prevPageLines = New-Object System.Collections.Generic.List[string]
+  $prevPageJoined = ''
   $stagnant = 0
   $shotPrefix = (Get-Date).ToString('HHmmss')
   $pageCap = if ($Depth -gt 1) { [Math]::Min(6, $MaxPages) } else { $MaxPages }
@@ -1022,18 +1226,68 @@ function Capture-RecordWindowAllPages {
       $pct = [Math]::Min(82, 48 + ($page * 4))
       Emit-Progress -Pct $pct -Label "正在翻页提取第 $page 页聊天记录…"
     }
-    $pageLines = Extract-ElementLines -RootElement $scrollContainer -MaxNodes 1800 -MaxDepth 16
-    $addedThisPage = 0
-    foreach ($ln in $pageLines) {
-      if ($seenOrder.Add($ln)) {
-        $allLines.Add($ln) | Out-Null
-        $addedThisPage++
+    $pageLines = New-Object System.Collections.Generic.List[string]
+    if ($null -ne $listEl) {
+      $rawVis = Get-DirectListItems -ListEl $listEl
+      foreach ($rv in $rawVis) {
+        $rvText = ([string]$rv.Text).Trim()
+        if ([string]::IsNullOrWhiteSpace($rvText)) { continue }
+        foreach ($subLn in ($rvText -split "`n")) {
+          $st = $subLn.Trim()
+          if ($st.Length -gt 0 -and -not $script:NoiseSet.Contains($st)) {
+            $pageLines.Add($st) | Out-Null
+          }
+        }
       }
     }
+    if ($pageLines.Count -eq 0) {
+      $pageLines = Extract-ElementLines -RootElement $scrollContainer -MaxNodes 1800 -MaxDepth 16
+    }
+    $addedThisPage = 0
     $pageJoined = ($pageLines -join "`n")
+    $pageNormJoined = (($pageLines | ForEach-Object { Normalize-WeChatLineForOverlap $_ }) -join "`n")
+    if ($page -eq 1 -or $prevPageLines.Count -eq 0) {
+      foreach ($ln in $pageLines) {
+        $allLines.Add($ln) | Out-Null
+        [void]$seenOrder.Add($ln)
+        $addedThisPage++
+      }
+    } elseif ($pageNormJoined -cne $prevPageJoined -and $pageLines.Count -gt 0) {
+      $maxOverlap = [Math]::Min($prevPageLines.Count, $pageLines.Count)
+      $overlap = 0
+      for ($ov = $maxOverlap; $ov -ge 1; $ov--) {
+        $allMatch = $true
+        $baseIdx = $prevPageLines.Count - $ov
+        for ($k = 0; $k -lt $ov; $k++) {
+          if ((Normalize-WeChatLineForOverlap $prevPageLines[$baseIdx + $k]) -cne (Normalize-WeChatLineForOverlap $pageLines[$k])) {
+            $allMatch = $false
+            break
+          }
+        }
+        if ($allMatch) { $overlap = $ov; break }
+      }
+      if ($overlap -gt 0) {
+        for ($k = $overlap; $k -lt $pageLines.Count; $k++) {
+          $ln = $pageLines[$k]
+          $allLines.Add($ln) | Out-Null
+          [void]$seenOrder.Add($ln)
+          $addedThisPage++
+        }
+      } else {
+        foreach ($ln in $pageLines) {
+          $isMediaLine = ($ln -match '^(?:\[(?:图片|视频|语音|动画表情)\]|(?:图片|视频|语音|动画表情)(?:\s|$))')
+          if ($isMediaLine -or $seenOrder.Add($ln)) {
+            $allLines.Add($ln) | Out-Null
+            $addedThisPage++
+          }
+        }
+      }
+    }
+    $prevPageLines = $pageLines
+    $prevPageJoined = $pageNormJoined
     $hasDirectImage = ($pageJoined -match '\[(?:图片|视频|链接|位置|小程序)\]') -or
-                      ($pageJoined -match '(?m)^(?:图片|视频|链接|位置|小程序)(?:\s+\d{4}年|\s+\d{1,2}:\d{2}|\s*$)')
-    $isOnlyNestedRef = ($Depth -eq 1) -and ($pageJoined -match '聊天记录') -and (-not ($pageJoined -match '(?m)^图片(?:\s|$)'))
+                      ($pageJoined -match '(?m)^(?:图片|视频|链接|位置|小程序)(?:\s|$)')
+    $isOnlyNestedRef = ($Depth -eq 1) -and ($pageJoined -match '聊天记录') -and (-not ($pageJoined -match '(?m)^(?:图片|视频)(?:\s|$)'))
     if ($CaptureScreenshots -and ($hasDirectImage -or $pageLines.Count -eq 0) -and -not $isOnlyNestedRef -and $script:TotalShotCount -lt $MaxScreenshots -and ($addedThisPage -gt 0 -or $page -eq 1)) {
       $script:TotalShotCount++
       Emit-Progress -Pct ([Math]::Min(86, 52 + $script:TotalShotCount * 5)) -Label "正在截取第 $($script:TotalShotCount) 张内嵌图片画面…"
@@ -1042,8 +1296,8 @@ function Capture-RecordWindowAllPages {
       [void](Save-WindowScreenshot -Hwnd $RecWin.Hwnd -FileName "wechat-record-$shotPrefix-d$Depth-p$($script:TotalShotCount).png")
     }
 
-    # 自动触发本地尚未落盘的「未下载」文件卡片下载（优先复用已有原件，受单次时长上限保护）
-    if ($null -ne $listEl -and $pageJoined -match '未下载') {
+    # 自动触发本地尚未落盘的「未下载」文件/视频卡片下载（优先复用已有原件，受单次时长上限保护）
+    if ($null -ne $listEl -and $pageJoined -match '未下载|(?:^|\s)视频\s+(?:未)?下载|\[视频\].*下载') {
       Try-DownloadMissingFileCards -HostWin $RecWin -ListEl $listEl -WinRect $wr
     }
 
@@ -1291,7 +1545,7 @@ try {
       $shotTs = (Get-Date).ToString('HHmmss')
       [void](Save-WindowScreenshot -Hwnd $mainWin.Hwnd -FileName "wechat-transfer-$shotTs.png")
     }
-    if ($joined -match '未下载') {
+    if ($joined -match '未下载|(?:^|\s)视频\s+(?:未)?下载|\[视频\].*下载') {
       $mainRect = [WxNative]::GetPhysicalWindowRect($mainWin.Hwnd)
       Try-DownloadMissingFileCards -HostWin $mainWin -ListEl $msgList -WinRect $mainRect -RightAligned
     }

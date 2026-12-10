@@ -14,7 +14,7 @@ const MAX_INBOX_ITEMS = 20;
 const CAPTURE_TIMEOUT_MS = 55_000;
 const PROGRESS_LINE_PREFIX = "@@PROGRESS@@ ";
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp)$/i;
-const BATCH_ID_RE = /^[0-9T_-]{10,36}$/;
+const BATCH_ID_RE = /^[0-9a-zA-Z_-]{10,48}$/;
 
 const DEFAULT_CONFIG = Object.freeze({
   autoWatch: false,
@@ -26,7 +26,7 @@ const DEFAULT_CONFIG = Object.freeze({
 
 const WECHAT_HEADER_RE = /^([^\r\n:：]{1,200}?)\s+((?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+)?\d{1,2}:\d{2}(?::\d{2})?)$/;
 const WECHAT_CN_DATE_TAIL_RE = /\s+\d{4}年\d{1,2}月\d{1,2}日\s+\d{1,2}:\d{2}(?::\d{2})?$/;
-const WECHAT_NON_BODY_NEXT_RE = /^(?:聊天记录|【嵌套记录|【\/嵌套记录】|(?:文件|图片|视频|语音|动画表情)$|未下载(?:\s|$))/;
+const WECHAT_NON_BODY_NEXT_RE = /^(?:聊天记录|【嵌套记录|【\/嵌套记录】|(?:文件|图片|视频|语音|动画表情)(?:\s|$)|未下载(?:\s|$))/;
 const WECHAT_COLON_HEADER_RE = /^([^\r\n:：]{1,36})[：:]\s*$/;
 const WECHAT_DATE_SEP_RE = /^[—\-–=_]{2,}\s*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?.*\s*[—\-–=_]{0,}$/;
 const WECHAT_MEDIA_TAG_RE = /\[(?:图片|文件|视频|语音|动画表情|链接|聊天记录|位置|小程序|音乐)(?:[^\]]{0,80})\]/g;

@@ -189,12 +189,17 @@ const state = {
   streamingText: "",
   streamingThought: "",
   streamingTurnId: "",
+  retiringLiveText: false,
+  retiringLiveThought: false,
   activityCursor: "",
   pendingUserMessages: new Map(),
   threadCache: new Map(),
   prefetchInFlight: new Map(),
   lastRenderedStreamKey: "",
+  lastRenderedStreamThreadId: "",
   lastLiveBodyHtml: "",
+  lastLiveMdHtml: "",
+  lastLiveMediaHtml: "",
   lastThreadReloadAt: 0,
   threadReloadInFlight: "",
   pendingReloadAfterFlight: false,
@@ -1557,17 +1562,25 @@ function renderMediaCardsHtml(mediaItems) {
 
   if (audioItems.length) {
     const cards = audioItems.map((item) => {
+      const probeUrl = item.probeUrl || "";
+      const cached = probeUrl ? state.fileProbeCache.get(probeUrl) : null;
+      if (cached && !cached.ok && item.verifyRequired) return "";
       const title = item.caption || item.name || "音频";
       const safeName = escapeHtml(item.name || "audio");
       const safeTitle = escapeHtml(title);
       const safePrev = escapeHtml(item.previewUrl || "");
       const safeDl = escapeHtml(item.downloadUrl || item.previewUrl || "");
-      const safeProbe = escapeHtml(item.probeUrl || "");
+      const safeProbe = escapeHtml(probeUrl);
       const badge = escapeHtml(item.badge || "AUDIO");
       const label = item.label || "音频";
-      const subText = [label, item.sizeLabel].filter(Boolean).join(" · ");
+      const sizePart = cached
+        ? (cached.ok ? (Number.isFinite(cached.size) && cached.size >= 0 ? formatAttachBytes(cached.size) : (item.sizeLabel || "")) : "电脑端暂不可访问")
+        : (item.sizeLabel || "");
+      const subText = [label, sizePart].filter(Boolean).join(" · ");
+      const unavailCls = cached && !cached.ok ? " is-unavailable" : "";
+      const probedAttr = cached ? ` data-probed="1"` : "";
       return `
-        <div class="media-card is-audio" ${safeProbe ? `data-probe-url="${safeProbe}"` : ""} data-file-label="${escapeHtml(label)}" data-verify-required="${item.verifyRequired ? "1" : "0"}">
+        <div class="media-card is-audio${unavailCls}" ${safeProbe ? `data-probe-url="${safeProbe}"` : ""} data-file-label="${escapeHtml(label)}" data-verify-required="${item.verifyRequired ? "1" : "0"}"${probedAttr}>
           <div class="media-audio-head">
             <span class="file-badge is-sm tone-teal">${badge}</span>
             <div class="media-audio-info">
@@ -1579,24 +1592,32 @@ function renderMediaCardsHtml(mediaItems) {
           <audio class="media-audio" controls preload="metadata" src="${safePrev}"></audio>
         </div>
       `;
-    });
-    sections.push(`<div class="media-stack">${cards.join("")}</div>`);
+    }).filter(Boolean);
+    if (cards.length) sections.push(`<div class="media-stack">${cards.join("")}</div>`);
   }
 
   if (fileItems.length) {
     const cards = fileItems.map((item) => {
+      const probeUrl = item.probeUrl || "";
+      const cached = probeUrl ? state.fileProbeCache.get(probeUrl) : null;
+      if (cached && !cached.ok && item.verifyRequired) return "";
       const title = item.name || item.caption || "附件";
       const safeName = escapeHtml(item.name || "download");
       const safeTitle = escapeHtml(title);
       const safePath = escapeHtml(item.filePath || "");
       const safeDl = escapeHtml(item.downloadUrl || "");
-      const safeProbe = escapeHtml(item.probeUrl || "");
+      const safeProbe = escapeHtml(probeUrl);
       const badge = escapeHtml(item.badge || "FILE");
       const tone = escapeHtml(item.tone || "slate");
       const label = item.label || "附件文件";
-      const subText = [label, item.sizeLabel || ""].filter(Boolean).join(" · ");
+      const sizePart = cached
+        ? (cached.ok ? (Number.isFinite(cached.size) && cached.size >= 0 ? formatAttachBytes(cached.size) : (item.sizeLabel || "")) : "电脑端暂不可访问")
+        : (item.sizeLabel || "");
+      const subText = [label, sizePart].filter(Boolean).join(" · ");
+      const unavailCls = cached && !cached.ok ? " is-unavailable" : "";
+      const probedAttr = cached ? ` data-probed="1"` : "";
       return `
-        <div class="file-card" ${safeProbe ? `data-probe-url="${safeProbe}"` : ""} data-file-label="${escapeHtml(label)}" data-verify-required="${item.verifyRequired ? "1" : "0"}">
+        <div class="file-card${unavailCls}" ${safeProbe ? `data-probe-url="${safeProbe}"` : ""} data-file-label="${escapeHtml(label)}" data-verify-required="${item.verifyRequired ? "1" : "0"}"${probedAttr}>
           <button type="button" class="file-card-main" data-file-preview-path="${safePath}" data-file-preview-name="${safeName}" ${item.lineAnchor ? `data-file-preview-line="${item.lineAnchor}"` : ""} title="预览 ${safeTitle}">
             <span class="file-badge tone-${tone}">${badge}</span>
             <span class="file-card-info">
@@ -1610,8 +1631,8 @@ function renderMediaCardsHtml(mediaItems) {
           </div>
         </div>
       `;
-    });
-    sections.push(`<div class="file-stack">${cards.join("")}</div>`);
+    }).filter(Boolean);
+    if (cards.length) sections.push(`<div class="file-stack">${cards.join("")}</div>`);
   }
 
   return sections.join("");
@@ -3991,6 +4012,108 @@ function dedupeSyntheticTrailingTurns(turns, threadId) {
   return next;
 }
 
+function parseStreamBlockElement(html) {
+  const tpl = document.createElement("template");
+  tpl.innerHTML = html.trim();
+  const el = tpl.content.childElementCount === 1
+    ? tpl.content.firstElementChild
+    : (() => {
+        const wrap = document.createElement("div");
+        wrap.className = "stream-block";
+        wrap.appendChild(tpl.content);
+        return wrap;
+      })();
+  el.__loomaBlockHtml = html;
+  return el;
+}
+
+function collectOpenDetailKeys(root) {
+  const openKeys = new Set();
+  if (!root) return openKeys;
+  const detailsList = root.matches?.("details") ? [root, ...root.querySelectorAll("details")] : Array.from(root.querySelectorAll("details"));
+  detailsList.forEach((d, idx) => {
+    if (!d.open) return;
+    const sum = (d.querySelector(":scope > summary")?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 64);
+    openKeys.add(`${idx}::${sum}`);
+    if (sum) openKeys.add(`s::${sum}`);
+  });
+  return openKeys;
+}
+
+function restoreOpenDetailKeys(root, openKeys) {
+  if (!root || !openKeys || !openKeys.size) return;
+  const detailsList = root.matches?.("details") ? [root, ...root.querySelectorAll("details")] : Array.from(root.querySelectorAll("details"));
+  detailsList.forEach((d, idx) => {
+    const sum = (d.querySelector(":scope > summary")?.textContent || "").replace(/\s+/g, " ").trim().slice(0, 64);
+    if (openKeys.has(`${idx}::${sum}`) || (sum && openKeys.has(`s::${sum}`))) {
+      d.open = true;
+    }
+  });
+}
+
+function reconcileStreamBlocks(stream, threadId, parts, { forceDom = false } = {}) {
+  const sameThread = state.lastRenderedStreamThreadId === threadId;
+  const hasManagedChildren = stream.children.length > 0 && typeof stream.children[0].__loomaBlockHtml === "string";
+  if (!sameThread || (forceDom && !hasManagedChildren) || (stream.children.length > 0 && !hasManagedChildren)) {
+    const frag = document.createDocumentFragment();
+    const inserted = [];
+    for (const html of parts) {
+      const el = parseStreamBlockElement(html);
+      frag.appendChild(el);
+      inserted.push(el);
+    }
+    stream.textContent = "";
+    stream.appendChild(frag);
+    state.lastRenderedStreamThreadId = threadId;
+    for (const el of inserted) hydrateAttachmentCards(el);
+    return;
+  }
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const html = parts[i];
+    const existing = stream.children[i];
+    if (existing && existing.__loomaBlockHtml === html) {
+      continue;
+    }
+    const nextEl = parseStreamBlockElement(html);
+    if (existing) {
+      const openKeys = collectOpenDetailKeys(existing);
+      if (openKeys.size) restoreOpenDetailKeys(nextEl, openKeys);
+      stream.replaceChild(nextEl, existing);
+    } else {
+      stream.appendChild(nextEl);
+    }
+    hydrateAttachmentCards(nextEl);
+  }
+  while (stream.children.length > parts.length) {
+    stream.lastElementChild.remove();
+  }
+  state.lastRenderedStreamThreadId = threadId;
+}
+
+function prefetchProbeUrls(urls) {
+  if (typeof fetch !== "function" || !Array.isArray(urls) || !urls.length) return;
+  for (const probeUrl of urls) {
+    if (!probeUrl || state.fileProbeCache.has(probeUrl) || state.fileProbeInFlight.has(probeUrl)) continue;
+    state.fileProbeInFlight.add(probeUrl);
+    fetch(probeUrl, { method: "HEAD", credentials: "same-origin" })
+      .then((resp) => {
+        const lenHeader = resp.headers.get("content-length");
+        const size = lenHeader !== null && lenHeader !== "" ? Number(lenHeader) : NaN;
+        if (state.fileProbeCache.size > 200) {
+          const oldest = state.fileProbeCache.keys().next().value;
+          state.fileProbeCache.delete(oldest);
+        }
+        state.fileProbeCache.set(probeUrl, { ok: resp.ok, size });
+        if (resp.ok) scheduleLiveTurnRender(60);
+      })
+      .catch(() => {})
+      .finally(() => {
+        state.fileProbeInFlight.delete(probeUrl);
+      });
+  }
+}
+
 function renderChatStream({ forceDom = false } = {}) {
   const stream = $("chatStream");
   const t = state.activeThread;
@@ -4006,6 +4129,7 @@ function renderChatStream({ forceDom = false } = {}) {
     if (forceDom || state.lastRenderedStreamKey !== `${t.id}::${emptyHtml}`) {
       stream.innerHTML = emptyHtml;
       state.lastRenderedStreamKey = `${t.id}::${emptyHtml}`;
+      state.lastRenderedStreamThreadId = t.id;
     }
     stopMobiusLoaderLoop();
     renderLiveTurn();
@@ -4086,9 +4210,8 @@ function renderChatStream({ forceDom = false } = {}) {
   const nextHtml = parts.join("");
   const nextKey = `${t.id}::${nextHtml}`;
   if (forceDom || state.lastRenderedStreamKey !== nextKey) {
-    stream.innerHTML = nextHtml;
+    reconcileStreamBlocks(stream, t.id, parts, { forceDom });
     state.lastRenderedStreamKey = nextKey;
-    hydrateAttachmentCards(stream);
   }
   stopMobiusLoaderLoop();
   renderLiveTurn();
@@ -4100,6 +4223,8 @@ function clearLiveTurnBox() {
   liveTurnRenderTimer = 0;
   stopAgentCubeLoop();
   state.lastLiveBodyHtml = "";
+  state.lastLiveMdHtml = "";
+  state.lastLiveMediaHtml = "";
   const box = $("liveTurnBox");
   if (!box) return;
   box.hidden = true;
@@ -4151,6 +4276,8 @@ function renderLiveTurn() {
     textSlot = box.querySelector(":scope > .live-text-slot");
     workEl = box.querySelector(":scope > .live-working-slot");
     state.lastLiveBodyHtml = "";
+    state.lastLiveMdHtml = "";
+    state.lastLiveMediaHtml = "";
   }
 
   // 合并「正在思考」与底部魔方状态：当模型处于思考态且尚无正文输出时，魔方直接嵌在思考栏，杜绝“两个正在思考”！
@@ -4181,17 +4308,46 @@ function renderLiveTurn() {
     thoughtSlot.innerHTML = "";
   }
 
-  const liveMediaItems = showText ? extractMediaFromText(textTrim, t.id) : [];
+  const rawLiveMedia = showText ? extractMediaFromText(textTrim, t.id) : [];
+  const pendingProbeUrls = [];
+  const liveMediaItems = running
+    ? rawLiveMedia.filter((item) => {
+        if (!item.verifyRequired || !item.probeUrl) return true;
+        const cached = state.fileProbeCache.get(item.probeUrl);
+        if (cached) return Boolean(cached.ok);
+        pendingProbeUrls.push(item.probeUrl);
+        return false;
+      })
+    : rawLiveMedia;
+  if (pendingProbeUrls.length) prefetchProbeUrls(pendingProbeUrls);
   const liveRenderedMd = showText
-    ? renderMarkdown(textTrim, { isStreaming: true, promotedPaths: buildPromotedMediaPathSet(liveMediaItems) })
+    ? renderMarkdown(textTrim, { isStreaming: running, promotedPaths: buildPromotedMediaPathSet(liveMediaItems) })
     : "";
-  const nextTextHtml = (liveRenderedMd || liveMediaItems.length)
-    ? `<div class="msg-agent">${liveRenderedMd ? `<div class="msg-agent-body">${liveRenderedMd}</div>` : ""}${renderMediaCardsHtml(liveMediaItems)}</div>`
-    : "";
-  if (nextTextHtml !== state.lastLiveBodyHtml) {
-    textSlot.innerHTML = nextTextHtml;
-    state.lastLiveBodyHtml = nextTextHtml;
-    if (!running) hydrateAttachmentCards(textSlot);
+  const liveMediaHtml = liveMediaItems.length ? renderMediaCardsHtml(liveMediaItems) : "";
+  if (liveRenderedMd || liveMediaHtml) {
+    let mdSlot = textSlot.querySelector(":scope > .msg-agent > .live-md-slot");
+    let mediaSlot = textSlot.querySelector(":scope > .msg-agent > .live-media-slot");
+    if (!mdSlot || !mediaSlot) {
+      textSlot.innerHTML = `<div class="msg-agent"><div class="live-md-slot"></div><div class="live-media-slot"></div></div>`;
+      mdSlot = textSlot.querySelector(":scope > .msg-agent > .live-md-slot");
+      mediaSlot = textSlot.querySelector(":scope > .msg-agent > .live-media-slot");
+      state.lastLiveMdHtml = "";
+      state.lastLiveMediaHtml = "";
+    }
+    const wrappedMd = liveRenderedMd ? `<div class="msg-agent-body">${liveRenderedMd}</div>` : "";
+    if (wrappedMd !== state.lastLiveMdHtml) {
+      mdSlot.innerHTML = wrappedMd;
+      state.lastLiveMdHtml = wrappedMd;
+    }
+    if (liveMediaHtml !== state.lastLiveMediaHtml) {
+      mediaSlot.innerHTML = liveMediaHtml;
+      state.lastLiveMediaHtml = liveMediaHtml;
+      if (liveMediaHtml) hydrateAttachmentCards(mediaSlot);
+    }
+  } else if (state.lastLiveMdHtml || state.lastLiveMediaHtml || textSlot.innerHTML) {
+    textSlot.innerHTML = "";
+    state.lastLiveMdHtml = "";
+    state.lastLiveMediaHtml = "";
   }
 
   if (running && !mergeCubeIntoThinking) {
@@ -4752,19 +4908,36 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   const lastPending = remainingPending.length ? remainingPending[remainingPending.length - 1] : null;
   const hasFreshPending = Boolean(lastPending && (Date.now() - lastPending.sentAt) < 10_000);
 
+  const prevTurns = (state.activeThread?.id === threadId && Array.isArray(state.activeThread?.turns)) ? state.activeThread.turns : [];
+  const prevLastItems = prevTurns.length && Array.isArray(prevTurns[prevTurns.length - 1]?.items)
+    ? prevTurns[prevTurns.length - 1].items.length
+    : 0;
+  const nextLastItems = Array.isArray(lastTurn?.items) ? lastTurn.items.length : 0;
+  const turnsAdvanced = state.activeThread?.id === threadId && (turns.length > prevTurns.length || nextLastItems > prevLastItems);
+
   if (serverRunning) {
     threadObj.live = true;
+    if (state.retiringLiveText && (turnsAdvanced || isTextAlreadyPersistedInTurns(turns, state.streamingText))) {
+      state.streamingText = "";
+      state.retiringLiveText = false;
+    }
+    if (state.retiringLiveThought && (turnsAdvanced || isThoughtAlreadyPersistedInTurns(turns, state.streamingThought))) {
+      state.streamingThought = "";
+      state.retiringLiveThought = false;
+    }
   } else if (hasFreshPending) {
     // 刚发出的消息还在落盘路上，短时间保持运行态防闪烁
     threadObj.live = true;
   } else {
-    // 服务端已明确结束且无未落盘的新消息：清除残留的乐观/SSE运行态，避免回复完成后仍卡在“正在处理…”
+    // 服务端已明确结束且最新 turns 已拿到：与下文 renderChatStream() 同帧无缝替换，杜绝空窗闪烁
     if (state.livePhaseByThread.has(threadId)) {
       state.livePhaseByThread.delete(threadId);
     }
     state.streamingText = "";
     state.streamingThought = "";
     state.streamingTurnId = "";
+    state.retiringLiveText = false;
+    state.retiringLiveThought = false;
   }
   state.activeThread = threadObj;
   state.loadingThreadId = "";
@@ -4804,8 +4977,11 @@ function showHomeView({ pushState = false } = {}) {
   state.streamingText = "";
   state.streamingThought = "";
   state.streamingTurnId = "";
+  state.retiringLiveText = false;
+  state.retiringLiveThought = false;
   state.activityCursor = "";
   state.lastRenderedStreamKey = "";
+  state.lastRenderedStreamThreadId = "";
   state.lockConflict = null;
   state.planDockExpanded = null;
   clearLiveTurnBox();
@@ -4826,8 +5002,11 @@ async function openThread(threadId, { pushState = true, seedThread = null } = {}
   state.streamingText = "";
   state.streamingThought = "";
   state.streamingTurnId = "";
+  state.retiringLiveText = false;
+  state.retiringLiveThought = false;
   state.activityCursor = "";
   state.lastRenderedStreamKey = "";
+  state.lastRenderedStreamThreadId = "";
   state.planDockExpanded = null;
   if (state.lockConflict?.threadId !== threadId) {
     state.lockConflict = null;
@@ -5114,14 +5293,18 @@ async function handleSendPrompt() {
       trackRunningThread(thread.id, { provider: thread.provider, title: thread.name });
       state.streamingText = "";
       state.streamingThought = "";
+      state.retiringLiveText = false;
+      state.retiringLiveThought = false;
       if (state.activeThread) state.activeThread.live = true;
       renderChatHeader();
       const stream = $("chatStream");
       if (stream && pendingEntry && state.loadingThreadId !== thread.id) {
         const emptyNode = stream.querySelector(":scope > .empty-state");
         if (emptyNode) emptyNode.remove();
-        stream.insertAdjacentHTML("beforeend", renderOptimisticBubbleHtml(pendingEntry));
+        const optHtml = renderOptimisticBubbleHtml(pendingEntry);
+        stream.appendChild(parseStreamBlockElement(optHtml));
         state.lastRenderedStreamKey = "";
+        state.lastRenderedStreamThreadId = thread.id;
         renderLiveTurn();
       } else {
         renderChatStream({ forceDom: true });
@@ -6312,7 +6495,7 @@ function closeConnSheet() {
 /* 导入微信需求 / 合并聊天记录（文件传输助手一键抓取 + 鸿蒙系统分享接收） */
 const WX_HEADER_RE = /^([^\r\n:：]{1,200}?)\s+((?:\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?\s+)?\d{1,2}:\d{2}(?::\d{2})?)$/;
 const WX_CN_DATE_TAIL_RE = /\s+\d{4}年\d{1,2}月\d{1,2}日\s+\d{1,2}:\d{2}(?::\d{2})?$/;
-const WX_NON_BODY_NEXT_RE = /^(?:聊天记录|【嵌套记录|【\/嵌套记录】|(?:文件|图片|视频|语音|动画表情)$|未下载(?:\s|$))/;
+const WX_NON_BODY_NEXT_RE = /^(?:聊天记录|【嵌套记录|【\/嵌套记录】|(?:文件|图片|视频|语音|动画表情)(?:\s|$)|未下载(?:\s|$))/;
 const WX_COLON_HEADER_RE = /^([^\r\n:：]{1,36})[：:]\s*$/;
 const WX_DATE_SEP_RE = /^[—\-–=_]{2,}\s*\d{4}[-/年]\d{1,2}[-/月]\d{1,2}日?.*\s*[—\-–=_]{0,}$/;
 const WX_MEDIA_TAG_RE = /\[(?:图片|文件|视频|语音|动画表情|链接|聊天记录|位置|小程序|音乐)(?:[^\]]{0,80})\]/g;
@@ -6550,12 +6733,25 @@ function loadWeChatInboxEntry(itemId) {
   renderWxParseMeta();
   const title = item.recordTitle || item.sourceWindow || "文件传输助手";
   setWxCaptureStatus(`已载入：${title}${item.files?.length ? `（含 ${item.files.length} 个截图/文件）` : ""}`, "ok");
-  if (!item.imported) {
-    item.imported = true;
-    renderWxInboxList();
-    renderWxBadge();
-    void apiPost("/api/wechat/inbox/ack", { action: "imported", id: item.id }).catch(() => {});
+  state.wxPendingAckId = !item.imported ? item.id : "";
+}
+
+function resolveWxCapturedPreviewUrl(file, width = 720) {
+  const raw = String(file?.previewUrl || "").trim();
+  const absPath = String(file?.path || "").trim();
+  if (absPath && raw.startsWith("/api/wechat/file?")) {
+    const m = raw.match(/[?&]batch=([^&]+)/);
+    const batch = m ? decodeURIComponent(m[1]) : "";
+    // 兼容旧版运行中守护进程 BATCH_ID_RE 仅放行 [0-9T_-] 的 400 限制，含十六进制字母时走 /api/thread/image
+    if (batch && !/^[0-9T_-]{10,36}$/.test(batch)) {
+      const tid = state.activeThreadId || state.threads?.[0]?.id || "";
+      if (tid) {
+        const wParam = width > 0 ? `&w=${encodeURIComponent(String(width))}` : "";
+        return `/api/thread/image?threadId=${encodeURIComponent(tid)}&path=${encodeURIComponent(absPath)}${wParam}`;
+      }
+    }
   }
+  return raw;
 }
 
 function syncWxMediaFieldVisibility() {
@@ -6581,8 +6777,9 @@ function renderWxCapturedFiles() {
     const kindLabel = f.kind === "screenshot"
       ? "记录内嵌截屏"
       : (isImg ? "微信图片原件" : (isVid ? "微信视频原件" : (isAud ? "微信音频原件" : "微信文件原件")));
-    const thumbHtml = isImg && f.previewUrl
-      ? `<img class="wx-captured-thumb" src="${escapeHtml(f.previewUrl)}" alt="${escapeHtml(f.name || "截屏")}" data-preview-wx-img="${idx}" />`
+    const resolvedThumb = isImg ? resolveWxCapturedPreviewUrl(f, 720) : "";
+    const thumbHtml = isImg && resolvedThumb
+      ? `<img class="wx-captured-thumb" src="${escapeHtml(resolvedThumb)}" alt="${escapeHtml(f.name || "截屏")}" data-preview-wx-img="${idx}" />`
       : "";
     return `
       <div class="wx-captured-item">
@@ -6842,6 +7039,17 @@ async function applyWeChatImport({ autoSend = true } = {}) {
     return;
   }
   const target = (state.wxTarget === "chat" && state.activeThreadId) ? "chat" : "new";
+  const ackId = String(state.wxPendingAckId || "").trim();
+  if (ackId) {
+    state.wxPendingAckId = "";
+    const ackItem = state.wxInboxItems.find((x) => x.id === ackId);
+    if (ackItem && !ackItem.imported) {
+      ackItem.imported = true;
+      renderWxInboxList();
+      renderWxBadge();
+    }
+    void apiPost("/api/wechat/inbox/ack", { action: "imported", id: ackId }).catch(() => {});
+  }
   transferWxAttachmentsTo(target);
   state.wxCapturedFiles = [];
   if ($("wxRawTextInput")) $("wxRawTextInput").value = "";
@@ -7019,27 +7227,43 @@ function startLiveActivityPolling() {
               let streamUpdated = false;
               const effectiveTurns = dedupeSyntheticTrailingTurns(state.activeThread?.turns || [], targetId);
               if (srvText) {
-                if (srvText !== state.streamingText && (srvText.length > state.streamingText.length || !state.streamingText.startsWith(srvText))) {
+                if (state.retiringLiveText) {
+                  if (!isTextAlreadyPersistedInTurns(effectiveTurns, srvText) && srvText !== state.streamingText) {
+                    state.streamingText = srvText;
+                    state.retiringLiveText = false;
+                    streamUpdated = true;
+                  }
+                } else if (srvText !== state.streamingText && (srvText.length > state.streamingText.length || !state.streamingText.startsWith(srvText))) {
                   state.streamingText = srvText;
                   streamUpdated = true;
                 }
               } else if (state.streamingText && act.streaming && isTextAlreadyPersistedInTurns(effectiveTurns, state.streamingText)) {
                 state.streamingText = "";
+                state.retiringLiveText = false;
                 streamUpdated = true;
               }
               if (srvThought) {
-                if (srvThought !== state.streamingThought && (srvThought.length > state.streamingThought.length || !state.streamingThought.startsWith(srvThought))) {
+                if (state.retiringLiveThought) {
+                  if (!isThoughtAlreadyPersistedInTurns(effectiveTurns, srvThought) && srvThought !== state.streamingThought) {
+                    state.streamingThought = srvThought;
+                    state.retiringLiveThought = false;
+                    streamUpdated = true;
+                  }
+                } else if (srvThought !== state.streamingThought && (srvThought.length > state.streamingThought.length || !state.streamingThought.startsWith(srvThought))) {
                   state.streamingThought = srvThought;
                   streamUpdated = true;
                 }
               } else if (state.streamingThought && act.streaming && isThoughtAlreadyPersistedInTurns(effectiveTurns, state.streamingThought)) {
                 state.streamingThought = "";
+                state.retiringLiveThought = false;
                 streamUpdated = true;
               }
               if (act.streaming?.turnId && act.streaming.turnId !== state.streamingTurnId) {
                 state.streamingTurnId = act.streaming.turnId;
                 state.streamingText = srvText;
                 state.streamingThought = srvThought;
+                state.retiringLiveText = false;
+                state.retiringLiveThought = false;
                 streamUpdated = true;
               }
               if (act.plan) {
@@ -7055,13 +7279,12 @@ function startLiveActivityPolling() {
                 scheduleActiveThreadReload(120, { force: false });
               }
             } else if (!hasVeryFreshPending) {
-              // 后端明确已结束：立刻清除运行态并把最终完整回复拉满
+              // 后端明确已结束：先停运行态指示器，保留当前流式文字原位驻留，待 reload 同帧无缝交接避免消失闪现
               if (wasRunning || prevLive || state.livePhaseByThread.has(targetId)) {
                 const trackedRunning = state.runningThreadsSnapshot.get(targetId);
                 state.livePhaseByThread.delete(targetId);
-                state.streamingText = "";
-                state.streamingThought = "";
-                state.streamingTurnId = "";
+                state.retiringLiveText = true;
+                state.retiringLiveThought = true;
                 if (state.activeThread) state.activeThread.live = false;
                 renderChatHeader();
                 renderLiveTurn();
@@ -7346,6 +7569,8 @@ function connectSse() {
           state.streamingText = "";
           state.streamingThought = "";
           state.streamingTurnId = params?.turn?.id || "";
+          state.retiringLiveText = false;
+          state.retiringLiveThought = false;
           if (state.activeThread) state.activeThread.live = true;
           renderChatHeader();
           renderLiveTurn();
@@ -7376,12 +7601,20 @@ function connectSse() {
       } else if (method === "item/agentMessage/delta" || method === "codex/event/agent_message_content_delta") {
         state.livePhaseByThread.set(tid, "Codex 回复中…");
         if (isActive) {
+          if (state.retiringLiveText) {
+            state.streamingText = "";
+            state.retiringLiveText = false;
+          }
           state.streamingText += String(params?.delta || params?.msg?.delta || "");
           scheduleLiveTurnRender(48);
         }
       } else if (method === "item/reasoning/summaryTextDelta") {
         state.livePhaseByThread.set(tid, "Codex 思考中…");
         if (isActive) {
+          if (state.retiringLiveThought) {
+            state.streamingThought = "";
+            state.retiringLiveThought = false;
+          }
           state.streamingThought += String(params?.delta || "");
           scheduleLiveTurnRender(64);
         }
@@ -7405,12 +7638,12 @@ function connectSse() {
         untrackRunningThread(tid);
         state.livePhaseByThread.delete(tid);
         if (isActive) {
-          state.streamingText = "";
-          state.streamingThought = "";
+          state.retiringLiveText = true;
+          state.retiringLiveThought = true;
           if (state.activeThread) state.activeThread.live = false;
           renderChatHeader();
           renderLiveTurn();
-          scheduleActiveThreadReload(180, { force: true });
+          scheduleActiveThreadReload(100, { force: true });
         }
         triggerClientTurnCompleted(evt, true);
         scheduleRefreshThreads(300);
@@ -7426,6 +7659,8 @@ function connectSse() {
         state.streamingText = "";
         state.streamingThought = "";
         state.streamingTurnId = evt.turn?.id || "";
+        state.retiringLiveText = false;
+        state.retiringLiveThought = false;
         if (state.activeThread) state.activeThread.live = true;
         renderChatHeader();
         renderLiveTurn();
@@ -7435,12 +7670,20 @@ function connectSse() {
       if (evt.kind === "text") {
         state.livePhaseByThread.set(tid, `${pName} 回复中…`);
         if (isActive) {
+          if (state.retiringLiveText) {
+            state.streamingText = "";
+            state.retiringLiveText = false;
+          }
           state.streamingText += String(evt.delta || evt.text || "");
           scheduleLiveTurnRender(48);
         }
       } else if (evt.kind === "reasoning") {
         state.livePhaseByThread.set(tid, `${pName} 思考中…`);
         if (isActive) {
+          if (state.retiringLiveThought) {
+            state.streamingThought = "";
+            state.retiringLiveThought = false;
+          }
           state.streamingThought += String(evt.delta || evt.text || "");
           scheduleLiveTurnRender(64);
         }
@@ -7460,8 +7703,8 @@ function connectSse() {
       state.livePhaseByThread.set(tid, formatLivePhaseLabel(rawLabel, evt.provider));
       if (isActive) {
         if (evt.type === "tool_use" || evt.update?.sessionUpdate === "tool_call") {
-          state.streamingText = "";
-          state.streamingThought = "";
+          state.retiringLiveText = true;
+          state.retiringLiveThought = true;
         }
         renderLiveTurn();
         scheduleActiveThreadReload(260, { force: false });
@@ -7481,12 +7724,12 @@ function connectSse() {
       untrackRunningThread(tid);
       state.livePhaseByThread.delete(tid);
       if (isActive) {
-        state.streamingText = "";
-        state.streamingThought = "";
+        state.retiringLiveText = true;
+        state.retiringLiveThought = true;
         if (state.activeThread) state.activeThread.live = false;
         renderChatHeader();
         renderLiveTurn();
-        scheduleActiveThreadReload(180, { force: true });
+        scheduleActiveThreadReload(100, { force: true });
       }
       triggerClientTurnCompleted(evt, false);
       scheduleRefreshThreads(300);
@@ -8365,7 +8608,8 @@ function bindEvents() {
     if (thumb) {
       const idx = Number(thumb.dataset.previewWxImg);
       const file = state.wxCapturedFiles[idx];
-      if (file?.previewUrl) openLightbox(file.previewUrl, file.previewUrl, file.name || "微信截屏");
+      const fullUrl = resolveWxCapturedPreviewUrl(file, 1600);
+      if (fullUrl) openLightbox(fullUrl, fullUrl, file.name || "微信截屏");
       return;
     }
     const rm = e.target.closest("[data-rm-wx-captured]");
