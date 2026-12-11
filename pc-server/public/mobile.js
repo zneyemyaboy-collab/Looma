@@ -183,7 +183,11 @@ const state = {
   activeThread: null,
   queuedTurns: [],
   livePhaseByThread: new Map(),
+  liveDetailByThread: new Map(),
+  liveStartedAtByThread: new Map(),
+  liveFalseStreakByThread: new Map(),
   livePlanByThread: new Map(),
+  sendingThreadId: "",
   planDockExpanded: null,
   planDockDismissedSig: "",
   streamingText: "",
@@ -695,12 +699,95 @@ function ensureAgentCubeLoop() {
   agentCubeRaf = requestAnimationFrame(tick);
 }
 
-function renderAgentWorkingIndicator(phaseText) {
+function formatElapsedCompact(ms) {
+  const sec = Math.floor(Math.max(0, Number(ms) || 0) / 1000);
+  if (sec < 3) return "";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function ensureLiveStartedAt(threadId, fallbackSec = 0) {
+  if (!threadId) return Date.now();
+  const existing = state.liveStartedAtByThread.get(threadId);
+  if (existing && existing > 0) return existing;
+  const fromSec = Number(fallbackSec) > 0 ? Number(fallbackSec) * 1000 : 0;
+  const now = Date.now();
+  const initial = (fromSec > 0 && fromSec <= now && (now - fromSec) < 6 * 3_600_000) ? fromSec : now;
+  state.liveStartedAtByThread.set(threadId, initial);
+  return initial;
+}
+
+function clearLiveTrackingForThread(threadId) {
+  if (!threadId) return;
+  state.livePhaseByThread.delete(threadId);
+  state.liveDetailByThread.delete(threadId);
+  state.liveStartedAtByThread.delete(threadId);
+  state.liveFalseStreakByThread.delete(threadId);
+}
+
+function isThreadSendProtected(threadId, { windowMs = 45_000 } = {}) {
+  if (!threadId) return false;
+  if (state.sending && state.sendingThreadId === threadId) return true;
+  const list = state.pendingUserMessages.get(threadId) || [];
+  if (!list.length) return false;
+  const lastPending = list[list.length - 1];
+  return Boolean(lastPending && (Date.now() - lastPending.sentAt) < windowMs);
+}
+
+function resolveWorkingDetailText(threadId, { isSendingCurrent = false, hasStream = false, elapsedMs = 0 } = {}) {
+  const raw = String(state.liveDetailByThread.get(threadId) || "").replace(/\s+/g, " ").trim();
+  if (raw) {
+    return raw.length > 72 ? `${raw.slice(0, 72)}…` : raw;
+  }
+  if (isSendingCurrent && elapsedMs >= 6_000) {
+    return "会话上下文较大时加载可能需要 10–40 秒，请稍候…";
+  }
+  if (!hasStream && elapsedMs >= 15_000) {
+    return "模型深度思考或执行工具中，界面正在持续自动同步…";
+  }
+  return "";
+}
+
+function updateWorkingElapsedDom() {
+  const t = state.activeThread;
+  const box = $("liveTurnBox");
+  if (!t || !box || box.hidden || !isThreadRunning(t)) return;
+  const workEl = box.querySelector(":scope > .live-working-slot");
+  if (!workEl) return;
+  const elapsedEl = workEl.querySelector(".agent-working-elapsed");
+  const detailEl = workEl.querySelector(".live-phase-detail");
+  if (!elapsedEl && !detailEl) return;
+  const startedAtMs = ensureLiveStartedAt(t.id);
+  const elapsedMs = Math.max(0, Date.now() - startedAtMs);
+  const elapsedLabel = formatElapsedCompact(elapsedMs);
+  if (elapsedEl) {
+    if (elapsedEl.textContent !== elapsedLabel) elapsedEl.textContent = elapsedLabel;
+    elapsedEl.hidden = !elapsedLabel;
+  }
+  if (detailEl) {
+    const isSendingCurrent = Boolean(state.sending && state.sendingThreadId === t.id);
+    const hasStream = Boolean(state.streamingText.trim() || state.streamingThought.trim());
+    const nextDetail = resolveWorkingDetailText(t.id, { isSendingCurrent, hasStream, elapsedMs });
+    if (detailEl.textContent !== nextDetail) detailEl.textContent = nextDetail;
+    detailEl.hidden = !nextDetail;
+  }
+}
+
+function renderAgentWorkingIndicator(phaseText, detailText = "", elapsedLabel = "") {
   const clean = formatLivePhaseLabel(phaseText, state.activeThread?.provider);
+  const detail = String(detailText || "").trim();
+  const elapsed = String(elapsedLabel || "").trim();
   return `
-    <div class="live-phase-row">
-      <canvas class="agent-cube-canvas" width="44" height="44" aria-hidden="true"></canvas>
-      <span class="live-phase-text agent-working-text">${escapeHtml(clean)}</span>
+    <div class="live-phase-wrap">
+      <div class="live-phase-row">
+        <canvas class="agent-cube-canvas" width="44" height="44" aria-hidden="true"></canvas>
+        <span class="live-phase-text agent-working-text">${escapeHtml(clean)}</span>
+        <span class="live-phase-elapsed agent-working-elapsed"${elapsed ? "" : " hidden"}>${escapeHtml(elapsed)}</span>
+      </div>
+      <div class="live-phase-detail"${detail ? "" : " hidden"}>${escapeHtml(detail)}</div>
     </div>
   `;
 }
@@ -4248,7 +4335,10 @@ function renderLiveTurn() {
     return;
   }
   const running = isThreadRunning(t);
-  const rawPhase = state.livePhaseByThread.get(t.id) || (running ? `${providerName(t.provider)} 正在处理…` : "");
+  const isSendingCurrent = Boolean(state.sending && state.sendingThreadId === t.id);
+  const rawPhase = isSendingCurrent
+    ? `${providerName(t.provider)} 正在载入会话并发送…`
+    : (state.livePhaseByThread.get(t.id) || (running ? `${providerName(t.provider)} 正在处理…` : ""));
   const phase = formatLivePhaseLabel(rawPhase, t.provider);
   const thoughtTrim = state.streamingThought.trim();
   const textTrim = stripAgentInternalMarkup(state.streamingText, { allowIncomplete: true }).trim();
@@ -4280,14 +4370,11 @@ function renderLiveTurn() {
     state.lastLiveMediaHtml = "";
   }
 
-  // 合并「正在思考」与底部魔方状态：当模型处于思考态且尚无正文输出时，魔方直接嵌在思考栏，杜绝“两个正在思考”！
-  const mergeCubeIntoThinking = Boolean(running && showThought && !showText && isThinkingPhaseText(phase));
-
+  // 思考块与底部运行指示栏解耦：运行期间底栏始终常驻，避免思考落盘/续吐交替导致“正在处理”反复消失再出现
   if (showThought) {
     const existingDetails = thoughtSlot.querySelector("details.cc-thinking");
-    const wantLabel = mergeCubeIntoThinking ? "正在思考…" : "思考过程";
-    const hadCube = Boolean(existingDetails?.querySelector(".agent-cube-canvas"));
-    if (existingDetails && hadCube === mergeCubeIntoThinking) {
+    const wantLabel = "思考过程";
+    if (existingDetails && !existingDetails.querySelector(".agent-cube-canvas")) {
       const lbl = existingDetails.querySelector(".cc-think-label");
       const body = existingDetails.querySelector(".cc-thinking-body");
       if (lbl && lbl.textContent !== wantLabel) lbl.textContent = wantLabel;
@@ -4295,14 +4382,12 @@ function renderLiveTurn() {
     } else {
       const wasOpen = Boolean(existingDetails?.open);
       thoughtSlot.innerHTML = renderClaudeThinkingHtml(thoughtTrim, {
-        isLive: mergeCubeIntoThinking,
-        showCube: mergeCubeIntoThinking,
+        isLive: running,
+        showCube: false,
         label: wantLabel,
       });
       const nextDetails = thoughtSlot.querySelector("details.cc-thinking");
       if (nextDetails && wasOpen) nextDetails.open = true;
-      const c = thoughtSlot.querySelector(".agent-cube-canvas");
-      if (c) drawAgentCubeFrame(c, performance.now());
     }
   } else if (thoughtSlot.innerHTML) {
     thoughtSlot.innerHTML = "";
@@ -4350,20 +4435,27 @@ function renderLiveTurn() {
     state.lastLiveMediaHtml = "";
   }
 
-  if (running && !mergeCubeIntoThinking) {
+  if (running) {
+    const lastTurnStarted = turns.length ? Number(turns[turns.length - 1]?.startedAt || 0) : 0;
+    const startedAtMs = ensureLiveStartedAt(t.id, lastTurnStarted);
+    const elapsedMs = Math.max(0, Date.now() - startedAtMs);
+    const elapsedLabel = formatElapsedCompact(elapsedMs);
+    const detailText = resolveWorkingDetailText(t.id, { isSendingCurrent, hasStream, elapsedMs });
     const existingCanvas = workEl.querySelector(".agent-cube-canvas");
     const existingLabel = workEl.querySelector(".agent-working-text");
-    if (existingCanvas && existingLabel) {
+    const existingElapsed = workEl.querySelector(".agent-working-elapsed");
+    const existingDetail = workEl.querySelector(".live-phase-detail");
+    if (existingCanvas && existingLabel && existingElapsed && existingDetail) {
       if (existingLabel.textContent !== phase) existingLabel.textContent = phase;
+      if (existingElapsed.textContent !== elapsedLabel) existingElapsed.textContent = elapsedLabel;
+      existingElapsed.hidden = !elapsedLabel;
+      if (existingDetail.textContent !== detailText) existingDetail.textContent = detailText;
+      existingDetail.hidden = !detailText;
     } else {
-      workEl.innerHTML = renderAgentWorkingIndicator(phase);
+      workEl.innerHTML = renderAgentWorkingIndicator(phase, detailText, elapsedLabel);
       const c = workEl.querySelector(".agent-cube-canvas");
       if (c) drawAgentCubeFrame(c, performance.now());
     }
-    box.hidden = false;
-    ensureAgentCubeLoop();
-  } else if (running && mergeCubeIntoThinking) {
-    if (workEl.innerHTML) workEl.innerHTML = "";
     box.hidden = false;
     ensureAgentCubeLoop();
   } else {
@@ -4904,9 +4996,15 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   const serverRunning = Boolean(threadObj?.live) || lastTurn?.status === "inProgress";
 
   // 先核对乐观消息是否已落盘，再决定是否需要保留“正在处理”保护
-  const remainingPending = reconcilePendingUserMessages({ ...threadObj, id: threadId }, turns);
-  const lastPending = remainingPending.length ? remainingPending[remainingPending.length - 1] : null;
-  const hasFreshPending = Boolean(lastPending && (Date.now() - lastPending.sentAt) < 10_000);
+  reconcilePendingUserMessages({ ...threadObj, id: threadId }, turns);
+  const sendProtected = isThreadSendProtected(threadId, { windowMs: 45_000 });
+  const falseStreak = Number(state.liveFalseStreakByThread.get(threadId) || 0);
+  const keepDebouncedLive = Boolean(
+    !serverRunning
+    && state.activeThread?.id === threadId
+    && state.livePhaseByThread.has(threadId)
+    && falseStreak < 2,
+  );
 
   const prevTurns = (state.activeThread?.id === threadId && Array.isArray(state.activeThread?.turns)) ? state.activeThread.turns : [];
   const prevLastItems = prevTurns.length && Array.isArray(prevTurns[prevTurns.length - 1]?.items)
@@ -4917,6 +5015,18 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
 
   if (serverRunning) {
     threadObj.live = true;
+    state.liveFalseStreakByThread.delete(threadId);
+    ensureLiveStartedAt(threadId, Number(lastTurn?.startedAt || 0));
+    const actPhase = String(data.activity?.phase || "").trim();
+    const actDetail = String(data.activity?.text || "").replace(/\s+/g, " ").trim();
+    if (actPhase) {
+      state.livePhaseByThread.set(threadId, formatLivePhaseLabel(actPhase, threadObj?.provider));
+    } else if (!state.livePhaseByThread.has(threadId)) {
+      state.livePhaseByThread.set(threadId, `${providerName(threadObj?.provider)} 正在处理…`);
+    }
+    if (actDetail) {
+      state.liveDetailByThread.set(threadId, actDetail);
+    }
     if (state.retiringLiveText && (turnsAdvanced || isTextAlreadyPersistedInTurns(turns, state.streamingText))) {
       state.streamingText = "";
       state.retiringLiveText = false;
@@ -4925,14 +5035,12 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
       state.streamingThought = "";
       state.retiringLiveThought = false;
     }
-  } else if (hasFreshPending) {
-    // 刚发出的消息还在落盘路上，短时间保持运行态防闪烁
+  } else if (sendProtected || keepDebouncedLive) {
+    // 发送请求仍在加载会话上下文，或仅有单次瞬态抖动：保持运行态防“正在处理”闪消失
     threadObj.live = true;
   } else {
     // 服务端已明确结束且最新 turns 已拿到：与下文 renderChatStream() 同帧无缝替换，杜绝空窗闪烁
-    if (state.livePhaseByThread.has(threadId)) {
-      state.livePhaseByThread.delete(threadId);
-    }
+    clearLiveTrackingForThread(threadId);
     state.streamingText = "";
     state.streamingThought = "";
     state.streamingTurnId = "";
@@ -5172,7 +5280,11 @@ async function refreshThreads() {
     if (state.activeThreadId) {
       const updatedSummary = state.threads.find((t) => t.id === state.activeThreadId);
       if (updatedSummary && state.activeThread) {
-        state.activeThread.live = updatedSummary.live;
+        const protectActiveLive = isThreadSendProtected(state.activeThreadId, { windowMs: 45_000 })
+          || state.livePhaseByThread.has(state.activeThreadId);
+        if (updatedSummary.live || !protectActiveLive) {
+          state.activeThread.live = updatedSummary.live;
+        }
         state.activeThread.name = updatedSummary.name || state.activeThread.name;
         renderChatHeader();
       }
@@ -5198,6 +5310,7 @@ async function handleSendPrompt() {
   if ((!rawText && !attachSnapshot.length) || !thread || state.sending) return;
 
   state.sending = true;
+  state.sendingThreadId = thread.id;
   updateComposerButtons();
   const running = isThreadRunning(thread);
 
@@ -5290,6 +5403,9 @@ async function handleSendPrompt() {
         media: optimisticMedia,
       });
       state.livePhaseByThread.set(thread.id, `${providerName(thread.provider)} 正在处理…`);
+      state.liveDetailByThread.delete(thread.id);
+      state.liveFalseStreakByThread.delete(thread.id);
+      state.liveStartedAtByThread.set(thread.id, Date.now());
       trackRunningThread(thread.id, { provider: thread.provider, title: thread.name });
       state.streamingText = "";
       state.streamingThought = "";
@@ -5325,7 +5441,7 @@ async function handleSendPrompt() {
       } catch (sendErr) {
         if (pendingEntry) removePendingUserMessage(thread.id, pendingEntry.id);
         untrackRunningThread(thread.id);
-        state.livePhaseByThread.delete(thread.id);
+        clearLiveTrackingForThread(thread.id);
         if (state.activeThread?.id === thread.id) state.activeThread.live = false;
         input.value = rawText;
         resizeTextarea(input);
@@ -5348,8 +5464,13 @@ async function handleSendPrompt() {
   } catch (err) {
     showToast(`发送失败：${err.message}`, 3200);
   } finally {
+    const finishedThreadId = state.sendingThreadId;
     state.sending = false;
+    state.sendingThreadId = "";
     updateComposerButtons();
+    if (finishedThreadId && finishedThreadId === state.activeThreadId) {
+      renderLiveTurn();
+    }
   }
 }
 
@@ -5375,7 +5496,8 @@ async function handleStopTurn() {
       turnId: state.streamingTurnId || "",
     });
     if (state.activeThreadId === tid) {
-      state.livePhaseByThread.delete(tid);
+      clearLiveTrackingForThread(tid);
+      state.liveFalseStreakByThread.set(tid, 99);
       if (state.activeThread) state.activeThread.live = false;
       state.streamingTurnId = "";
       renderChatHeader();
@@ -5546,6 +5668,9 @@ async function submitNewTask() {
         media: optimisticMedia,
       });
       state.livePhaseByThread.set(newId, `${providerName(provider)} 正在处理…`);
+      state.liveDetailByThread.delete(newId);
+      state.liveFalseStreakByThread.delete(newId);
+      state.liveStartedAtByThread.set(newId, Date.now());
       trackRunningThread(newId, { provider, title: newThread?.name || prompt.slice(0, 42) });
       await openThread(newId, {
         seedThread: newThread || {
@@ -7206,23 +7331,31 @@ function startLiveActivityPolling() {
             }
 
             const pName = providerName(state.activeThread?.provider);
-            const pendingList = state.pendingUserMessages.get(targetId) || [];
-            const lastPending = pendingList.length ? pendingList[pendingList.length - 1] : null;
-            const hasVeryFreshPending = Boolean(lastPending && (Date.now() - lastPending.sentAt) < 6_000);
+            const sendProtected = isThreadSendProtected(targetId, { windowMs: 45_000 });
 
             if (act.live) {
+              state.liveFalseStreakByThread.delete(targetId);
               if (state.activeThread) state.activeThread.live = true;
+              ensureLiveStartedAt(targetId);
               trackRunningThread(targetId, {
                 provider: state.activeThread?.provider,
                 title: state.activeThread?.name,
               });
               const rawPhaseText = String(act.activity?.phase || "").trim();
               const phaseText = rawPhaseText ? formatLivePhaseLabel(rawPhaseText, state.activeThread?.provider) : "";
+              const prevPhase = state.livePhaseByThread.get(targetId) || "";
               if (phaseText) {
                 state.livePhaseByThread.set(targetId, phaseText);
               } else if (!state.livePhaseByThread.has(targetId)) {
                 state.livePhaseByThread.set(targetId, `${pName} 正在处理…`);
               }
+              const detailText = String(act.activity?.text || "").replace(/\s+/g, " ").trim();
+              const prevDetail = state.liveDetailByThread.get(targetId) || "";
+              if (detailText) {
+                state.liveDetailByThread.set(targetId, detailText);
+              }
+              const phaseChanged = Boolean(phaseText && phaseText !== prevPhase);
+              const detailChanged = Boolean(detailText && detailText !== prevDetail);
 
               // 兜底流式文本/思考：即使 SSE 丢包或由电脑端直接发起，也能实时看到输出
               const srvText = typeof act.streaming?.text === "string" ? act.streaming.text : "";
@@ -7274,31 +7407,45 @@ function startLiveActivityPolling() {
                   renderTaskPlanDock();
                 }
               }
-              if (streamUpdated || phaseText) {
+              if (streamUpdated || phaseChanged || detailChanged || !prevLive || !wasRunning) {
                 renderChatHeader();
                 renderLiveTurn();
+              } else {
+                updateWorkingElapsedDom();
               }
-              if (act.changed || !prevLive) {
+              const periodicSyncDue = (Date.now() - state.lastThreadReloadAt) >= 12_000;
+              if (act.changed || !prevLive || periodicSyncDue) {
                 scheduleActiveThreadReload(120, { force: false });
               }
-            } else if (!hasVeryFreshPending) {
-              // 后端明确已结束：先停运行态指示器，保留当前流式文字原位驻留，待 reload 同帧无缝交接避免消失闪现
+            } else if (sendProtected) {
+              // 仍在发送或会话加载保护期内：维持运行指示与实时计时，绝不误清或误报结束
+              updateWorkingElapsedDom();
+            } else {
+              // 对单次瞬态 live=false 做 2 拍防抖（约 2.4s），避免引擎换步/写盘瞬间导致“正在处理”闪消失
               if (wasRunning || prevLive || state.livePhaseByThread.has(targetId)) {
-                const trackedRunning = state.runningThreadsSnapshot.get(targetId);
-                state.livePhaseByThread.delete(targetId);
-                state.retiringLiveText = true;
-                state.retiringLiveThought = true;
-                if (state.activeThread) state.activeThread.live = false;
-                renderChatHeader();
-                renderLiveTurn();
-                if (trackedRunning) {
-                  triggerPollingTurnCompleted(targetId, {
-                    provider: state.activeThread?.provider || trackedRunning.provider,
-                    title: state.activeThread?.name || trackedRunning.title,
-                  });
+                const nextStreak = Number(state.liveFalseStreakByThread.get(targetId) || 0) + 1;
+                state.liveFalseStreakByThread.set(targetId, nextStreak);
+                if (nextStreak < 2) {
+                  updateWorkingElapsedDom();
+                  if (act.changed) scheduleActiveThreadReload(120, { force: false });
+                } else {
+                  const trackedRunning = state.runningThreadsSnapshot.get(targetId);
+                  clearLiveTrackingForThread(targetId);
+                  state.liveFalseStreakByThread.set(targetId, 99);
+                  state.retiringLiveText = true;
+                  state.retiringLiveThought = true;
+                  if (state.activeThread) state.activeThread.live = false;
+                  renderChatHeader();
+                  renderLiveTurn();
+                  if (trackedRunning) {
+                    triggerPollingTurnCompleted(targetId, {
+                      provider: state.activeThread?.provider || trackedRunning.provider,
+                      title: state.activeThread?.name || trackedRunning.title,
+                    });
+                  }
+                  scheduleActiveThreadReload(80, { force: true });
+                  scheduleRefreshThreads(300);
                 }
-                scheduleActiveThreadReload(80, { force: true });
-                scheduleRefreshThreads(300);
               } else if (act.changed) {
                 scheduleActiveThreadReload(120, { force: false });
               }
@@ -7567,6 +7714,9 @@ function connectSse() {
       const { method, params } = evt;
       if (method === "turn/started") {
         state.livePhaseByThread.set(tid, "Codex 正在执行…");
+        state.liveDetailByThread.delete(tid);
+        state.liveFalseStreakByThread.delete(tid);
+        state.liveStartedAtByThread.set(tid, Date.now());
         trackRunningThread(tid, { provider: evt.provider || "codex", title: evt.title });
         if (isActive) {
           state.streamingText = "";
@@ -7639,7 +7789,8 @@ function connectSse() {
         if (isActive) scheduleActiveThreadReload(420, { force: false });
       } else if (method === "turn/completed") {
         untrackRunningThread(tid);
-        state.livePhaseByThread.delete(tid);
+        clearLiveTrackingForThread(tid);
+        state.liveFalseStreakByThread.set(tid, 99);
         if (isActive) {
           state.retiringLiveText = true;
           state.retiringLiveThought = true;
@@ -7657,6 +7808,9 @@ function connectSse() {
 
     if (evt.type === "turn_started") {
       state.livePhaseByThread.set(tid, `${pName} 正在执行…`);
+      state.liveDetailByThread.delete(tid);
+      state.liveFalseStreakByThread.delete(tid);
+      state.liveStartedAtByThread.set(tid, Date.now());
       trackRunningThread(tid, { provider: evt.provider, title: evt.title });
       if (isActive) {
         state.streamingText = "";
@@ -7670,6 +7824,9 @@ function connectSse() {
       }
       renderThreadList();
     } else if (evt.type === "stream_delta") {
+      state.liveFalseStreakByThread.delete(tid);
+      ensureLiveStartedAt(tid);
+      if (isActive && state.activeThread) state.activeThread.live = true;
       if (evt.kind === "text") {
         state.livePhaseByThread.set(tid, `${pName} 回复中…`);
         if (isActive) {
@@ -7704,7 +7861,10 @@ function connectSse() {
       }
       const rawLabel = evt.update?.title || evt.toolUse?.name || "执行工具中…";
       state.livePhaseByThread.set(tid, formatLivePhaseLabel(rawLabel, evt.provider));
+      state.liveFalseStreakByThread.delete(tid);
+      ensureLiveStartedAt(tid);
       if (isActive) {
+        if (state.activeThread) state.activeThread.live = true;
         if (evt.type === "tool_use" || evt.update?.sessionUpdate === "tool_call") {
           state.retiringLiveText = true;
           state.retiringLiveThought = true;
@@ -7725,7 +7885,8 @@ function connectSse() {
       });
     } else if (evt.type === "turn_completed") {
       untrackRunningThread(tid);
-      state.livePhaseByThread.delete(tid);
+      clearLiveTrackingForThread(tid);
+      state.liveFalseStreakByThread.set(tid, 99);
       if (isActive) {
         state.retiringLiveText = true;
         state.retiringLiveThought = true;

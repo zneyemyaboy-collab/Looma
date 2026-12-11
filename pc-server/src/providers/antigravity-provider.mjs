@@ -852,9 +852,9 @@ export class AntigravityProvider {
     return visibleControlThreads(merged.map((item) => this.#normalizeThread(profile, item)));
   }
 
-  #buildActivityPayload(active, diskLive) {
-    const live = Boolean(active || diskLive?.live);
-    const cursor = `${active ? `acp:${active.turnId}:${active.seq || 0}` : "noacp"}|${diskLive?.cursor || "idle"}`;
+  #buildActivityPayload(active, diskLive, { preparing = false } = {}) {
+    const live = Boolean(active || preparing || diskLive?.live);
+    const cursor = `${active ? `acp:${active.turnId}:${active.seq || 0}` : (preparing ? "acp:preparing" : "noacp")}|${diskLive?.cursor || "idle"}`;
     if (!live) {
       return {
         live: false,
@@ -866,7 +866,7 @@ export class AntigravityProvider {
     }
     const phase = (active?.phase && active.phase !== "Antigravity 执行中")
       ? active.phase
-      : (diskLive?.phase || active?.phase || "Antigravity 执行中");
+      : (preparing && !active ? "正在载入会话上下文…" : (diskLive?.phase || active?.phase || "Antigravity 执行中"));
     const activeDetail = String(active?.detail || "").trim();
     const isNoiseDetail = /^(?:completed|in_progress|inprogress|pending|running|started|done|ok)$/i.test(activeDetail);
     const detail = (activeDetail && !isNoiseDetail)
@@ -910,12 +910,13 @@ export class AntigravityProvider {
     }) || this.#knownSessions.get(`${profile.id}:${rawId}`) || null;
 
     const active = this.#activePrompts.get(rawId);
+    const preparing = this.#preparingSessions.has(`${profile.id}:${rawId}`);
     const rawDiskLive = await readAntigravityLiveActivity(profile.home, rawId, {
       indexedThread: indexed,
       profileType,
     });
     const diskLive = this.#suppressStalePostTurnDiskLive(profile, rawId, rawDiskLive);
-    let payload = this.#buildActivityPayload(active, diskLive);
+    let payload = this.#buildActivityPayload(active, diskLive, { preparing });
 
     const { thread, nextCursor } = await readAntigravityThreadHistory(profile.home, rawId, {
       indexedThread: indexed,
@@ -1001,13 +1002,14 @@ export class AntigravityProvider {
     const profileType = profile.profileType || profile.id;
     const compositeId = formatCompositeThreadId("antigravity", profile.id, rawId);
     const active = this.#activePrompts.get(rawId);
+    const preparing = this.#preparingSessions.has(`${profile.id}:${rawId}`);
     const indexed = this.#knownSessions.get(`${profile.id}:${rawId}`) || null;
     const rawDiskLive = await readAntigravityLiveActivity(profile.home, rawId, {
       indexedThread: indexed?.live ? indexed : null,
       profileType,
     });
     const diskLive = this.#suppressStalePostTurnDiskLive(profile, rawId, rawDiskLive);
-    const payload = this.#buildActivityPayload(active, diskLive);
+    const payload = this.#buildActivityPayload(active, diskLive, { preparing });
     const nativeQueuedTurns = (Array.isArray(diskLive.nativeQueuedTurns) ? diskLive.nativeQueuedTurns : [])
       .map((item) => ({ ...item, threadId: compositeId }));
     return {
