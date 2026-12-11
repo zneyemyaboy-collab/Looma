@@ -35,7 +35,8 @@ async function fixture(t, mode, options = {}) {
     '  process.exit(1);',
     '}',
     'if (kind === "named") {',
-    '  if (!scopedToken) process.exit(3);',
+    '  const hasConfig = args.includes("--config");',
+    '  if (!scopedToken && !hasConfig) process.exit(3);',
     '  process.stderr.write("Registered tunnel connection\\n");',
     '} else if (kind === "ssh") {',
     '  process.stderr.write("https://mock.run.pinggy-free.link\\n");',
@@ -202,4 +203,32 @@ test("公网启动标识不符时启动 Named Tunnel，凭据仅传给专用子�
   assert.equal(attempts[0].scopedToken, true);
   assert.ok(!JSON.stringify(attempts).includes(MOCK_TOKEN));
   assert.ok(!logs.join("\n").includes(MOCK_TOKEN));
+});
+
+test("支持通过本地 CLOUDFLARED_TUNNEL_CONFIG 免绑卡启动 Named Tunnel", async (t) => {
+  const dir = await mkdtemp(join(os.tmpdir(), "looma-cf-cfg-"));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const cfgPath = join(dir, "config.yml");
+  await writeFile(cfgPath, "tunnel: fixture-id\n", "utf8");
+  let initialPublicProbe = true;
+  const { tunnel, events } = await fixture(t, "named", {
+    authGateway: { fixedPublicUrl: FIXED },
+    tunnelConfigPath: cfgPath,
+    fetchImpl: async (url) => {
+      if (url.startsWith(FIXED) && initialPublicProbe) {
+        initialPublicProbe = false;
+        return Response.json({ ok: true, service: "agent-control", bootId: "other-fixture" });
+      }
+      return OK();
+    },
+  });
+  const result = await tunnel.start({ includeSecrets: false });
+  assert.equal(result.publicUrl, FIXED);
+  assert.equal(result.provider, "fixed");
+  assert.equal(result.isEphemeral, false);
+  const attempts = await events();
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].kind, "named");
+  assert.ok(attempts[0].args.includes("--config"));
+  assert.ok(attempts[0].args.includes(cfgPath));
 });

@@ -1,4 +1,5 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { existsSync } from "node:fs";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { dirname, resolve } from "node:path";
@@ -648,6 +649,7 @@ export class QuickTunnelManager {
   #platform;
   #authGateway;
   #token;
+  #configPath;
   #disabled;
   #autoReconnect;
   #discoverTailscale;
@@ -679,6 +681,7 @@ export class QuickTunnelManager {
     platform = process.platform,
     authGateway = null,
     tunnelToken = env?.CLOUDFLARED_TUNNEL_TOKEN,
+    tunnelConfigPath = env?.CLOUDFLARED_TUNNEL_CONFIG,
     disabled = false,
     autoReconnect,
     discoverTailscale = async () => "",
@@ -693,6 +696,7 @@ export class QuickTunnelManager {
     this.setTargetOrigin(targetOrigin);
     this.#env = Object.fromEntries(Object.entries(env || {}).filter(([key]) => !/^((cloudflared_)?tunnel_token)$/i.test(key)));
     this.#token = String(tunnelToken || "").trim();
+    this.#configPath = String(tunnelConfigPath || "").trim();
     this.#platform = platform;
     this.#authGateway = authGateway;
     this.#disabled = Boolean(disabled);
@@ -1072,16 +1076,21 @@ export class QuickTunnelManager {
       const provider = new URL(fixedUrl).hostname.endsWith(".ts.net") ? "tailscale_funnel" : "fixed";
       const existing = await tryUrl(fixedUrl, provider);
       if (existing) return existing;
-      if (provider === "fixed" && this.#token && bin && !local.reason) {
+      const hasLocalConfig = Boolean(this.#configPath && existsSync(this.#configPath));
+      if (provider === "fixed" && (this.#token || hasLocalConfig) && bin && !local.reason) {
         const end = Date.now() + waitReadyMs;
         let candidate;
         try {
+          const runArgs = this.#token
+            ? ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"]
+            : ["tunnel", "--no-autoupdate", "--protocol", "http2", "--config", this.#configPath, "run"];
+          const runEnv = this.#token ? { ...this.#env, TUNNEL_TOKEN: this.#token } : this.#env;
           candidate = await this.#runAttempt({
             bin,
             provider: "fixed",
-            strategy: "Cloudflare Named Tunnel",
-            args: ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"],
-            env: { ...this.#env, TUNNEL_TOKEN: this.#token },
+            strategy: this.#token ? "Cloudflare Named Tunnel" : "Cloudflare Named Tunnel (local config)",
+            args: runArgs,
+            env: runEnv,
             publicUrl: fixedUrl,
           }, waitReadyMs, signal);
           do {
@@ -1098,8 +1107,8 @@ export class QuickTunnelManager {
           this.#failure("fixed", err?.message || err);
         }
       }
-    } else if (this.#token) {
-      this.#failure("fixed", "Named Tunnel 已提供令牌，缺少固定公网地址");
+    } else if (this.#token || this.#configPath) {
+      this.#failure("fixed", "Named Tunnel 已提供凭据或配置，缺少固定公网地址");
     }
 
     try {

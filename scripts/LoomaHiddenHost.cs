@@ -359,11 +359,13 @@ internal static class LoomaHiddenHost
             if (options.LanOnly)
             {
                 env.Remove("CLOUDFLARED_TUNNEL_TOKEN");
+                env.Remove("CLOUDFLARED_TUNNEL_CONFIG");
                 env.Remove("AGENT_CONTROL_FIXED_PUBLIC_URL");
             }
             else
             {
                 UseUserSetting(env, "CLOUDFLARED_TUNNEL_TOKEN");
+                UseUserSetting(env, "CLOUDFLARED_TUNNEL_CONFIG");
                 UseUserSetting(env, "AGENT_CONTROL_FIXED_PUBLIC_URL");
             }
             UseUserSetting(env, "AGENT_CONTROL_STRICT_OFFICIAL_ACP");
