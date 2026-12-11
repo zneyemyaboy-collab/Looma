@@ -1433,16 +1433,26 @@ export class ProviderHub {
             ? await provider.getActivity(parsed.profileId, parsed.rawId, { cursor: null }).catch(() => null)
             : null;
           if (this.#closed) break;
-          if (act?.live) {
-            this.#activeTurns.set(tid, { turnId: act.turnId || "", startedAt: cand.startedAt || Date.now() });
+          const isAcpDiskGhost = parsed.provider === "antigravity"
+            && String(act?.cursor || "").startsWith("noacp|");
+          if (act?.live && !isAcpDiskGhost) {
+            this.#activeTurns.set(tid, {
+              turnId: act.turnId || "",
+              startedAt: cand.startedAt || Date.now(),
+              recoveredExternal: true,
+            });
             continue;
           }
 
           const readRes = await provider.readThread(parsed.profileId, parsed.rawId, { detail: "auto", limit: 4 }).catch(() => null);
           if (this.#closed) break;
           const upstreamThread = readRes?.thread || null;
-          if (upstreamThread?.live) {
-            this.#activeTurns.set(tid, { turnId: "", startedAt: cand.startedAt || Date.now() });
+          if (upstreamThread?.live && !isAcpDiskGhost) {
+            this.#activeTurns.set(tid, {
+              turnId: "",
+              startedAt: cand.startedAt || Date.now(),
+              recoveredExternal: true,
+            });
             continue;
           }
           const turns = Array.isArray(upstreamThread?.turns) ? upstreamThread.turns : [];
@@ -3690,6 +3700,15 @@ export class ProviderHub {
     const baseCursor = String(act?.cursor || "");
     const combinedCursor = cqSig ? `${baseCursor}|cq:${cqSig}` : baseCursor;
     const changed = Boolean(act?.changed || (cursor && cursor !== combinedCursor));
+    const trackedActive = this.#activeTurns.get(compositeId);
+    if (!act?.live && trackedActive) {
+      const staleTracked = Boolean(trackedActive.recoveredExternal)
+        || (Date.now() - (Number(trackedActive.startedAt) || 0) > 60_000 && !baseCursor.startsWith("acp:preparing"));
+      if (staleTracked) {
+        this.#activeTurns.delete(compositeId);
+        this.#inflightStore.clear(compositeId);
+      }
+    }
     if (!act?.live && controlQueued.length > 0 && !this.#activeTurns.has(compositeId)) {
       this.#scheduleDeferredQueueDrain(0, compositeId);
     }

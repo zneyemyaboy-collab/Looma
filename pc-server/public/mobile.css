@@ -1706,15 +1706,6 @@ button, input, textarea, select {
   display: none;
 }
 
-.live-phase-wrap {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  width: 100%;
-  max-width: 100%;
-  min-width: 0;
-}
-
 .live-phase-row {
   display: flex;
   align-items: center;
@@ -1734,16 +1725,6 @@ button, input, textarea, select {
   font-variant-numeric: tabular-nums;
   color: var(--text-muted);
   opacity: 0.88;
-}
-
-.live-phase-detail {
-  padding-left: 28px;
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Agent 实时处理独立动效：3D 点阵魔方转动 + 轻柔扫光文字（单行截断永不溢出） */
