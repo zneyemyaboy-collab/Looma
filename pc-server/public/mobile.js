@@ -1098,7 +1098,18 @@ async function refreshQuotas({ force = false } = {}) {
       ? await apiPost("/api/quotas/refresh", {})
       : await apiGet("/api/quotas");
     const list = Array.isArray(data?.quotas) ? data.quotas : [];
-    state.quotas = list.filter((q) => ALLOWED_PROVIDERS.has(q.provider));
+    const prevByKey = new Map(
+      (state.quotas || []).map((q) => [`${q.provider}:${q.profileId || "default"}`, q]),
+    );
+    const hasQuotaData = (q) => Boolean(q && ((Array.isArray(q.buckets) && q.buckets.length > 0) || q.credits));
+    state.quotas = list
+      .filter((q) => ALLOWED_PROVIDERS.has(q.provider))
+      .map((q) => {
+        if (hasQuotaData(q)) return q;
+        const prev = prevByKey.get(`${q.provider}:${q.profileId || "default"}`)
+          || (state.quotas || []).find((item) => item.provider === q.provider && hasQuotaData(item));
+        return prev || q;
+      });
     state.quotasUpdatedAt = Number(data?.updatedAt || Math.floor(Date.now() / 1000));
     renderQuotaTrigger();
     checkClientQuotaLowAlerts(state.quotas);

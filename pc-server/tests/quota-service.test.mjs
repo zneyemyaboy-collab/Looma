@@ -846,3 +846,54 @@ test("QuotaService reads official agy usage --json in strict official ACP mode w
   assert.deepEqual(q.buckets.map((b) => b.id), ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"]);
   assert.equal(q.buckets[2].detail, "满额");
 });
+
+test("QuotaService keeps last-known-good Antigravity CLI quota on transient failure and recovers", async (t) => {
+  const root = await mkdtemp(join(os.tmpdir(), "ac-quota-agy-fallback-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+
+  let nowMs = Math.floor(Date.now() / 1000) * 1000;
+  let phase = "ok";
+  const reset5hIso = new Date(nowMs + 2 * 3600 * 1000).toISOString();
+  const svc = new QuotaService({
+    homeDir: root,
+    cockpitDir: join(root, "no-cockpit"),
+    nowFn: () => nowMs,
+    env: { ...process.env, AGENT_CONTROL_STRICT_OFFICIAL_ACP: "1" },
+    antigravityCliReader: async () => {
+      if (phase === "fail") throw new Error("timeout");
+      const frac = phase === "recovered" ? 0.82 : 0.64;
+      return {
+        quotaSummary: {
+          groups: [
+            {
+              buckets: [
+                { bucketId: "gemini-5h", displayName: "Five Hour Limit Remaining", remainingFraction: frac, resetTime: reset5hIso },
+              ],
+            },
+          ],
+        },
+        observedAtSec: Math.floor(nowMs / 1000),
+      };
+    },
+  });
+
+  const profile = { id: "desktop", provider: "antigravity", profileType: "desktop", installed: true, home: root };
+
+  const r1 = await svc.collectAll([profile], { refresh: true });
+  assert.equal(r1.byKey["antigravity:desktop"].source, "agy-cli");
+  assert.equal(r1.byKey["antigravity:desktop"].windows.fiveHour.remainingPercent, 64);
+
+  // Transient CLI timeout/failure falls back to last-known-good snapshot instead of blanking out.
+  nowMs += 60_000;
+  phase = "fail";
+  const r2 = await svc.collectAll([profile], { refresh: true });
+  assert.equal(r2.byKey["antigravity:desktop"].source, "agy-cli-cached");
+  assert.equal(r2.byKey["antigravity:desktop"].windows.fiveHour.remainingPercent, 64);
+
+  // Degraded cache retries after 5s (not stuck for full 30s TTL) and recovers cleanly.
+  nowMs += 6_000;
+  phase = "recovered";
+  const r3 = await svc.collectAll([profile], { refresh: false });
+  assert.equal(r3.byKey["antigravity:desktop"].source, "agy-cli");
+  assert.equal(r3.byKey["antigravity:desktop"].windows.fiveHour.remainingPercent, 82);
+});

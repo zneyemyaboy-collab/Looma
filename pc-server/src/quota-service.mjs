@@ -20,6 +20,9 @@ const CLAUDE_PLAN_WEEKLY_MAX_AGE_MS = 24 * 3600 * 1000;
 const CLAUDE_PLAN_STALE_DETAIL_AGE_MS = 2 * 3600 * 1000;
 const ANTIGRAVITY_CACHE_STALE_AGE_SEC = 2 * 3600;
 const ANTIGRAVITY_DAEMON_TIMEOUT_MS = 8_000;
+const ANTIGRAVITY_CLI_USAGE_TIMEOUT_MS = 20_000;
+const ANTIGRAVITY_CLI_FALLBACK_MAX_AGE_MS = 6 * 3600 * 1000;
+const QUOTA_DEGRADED_RETRY_MS = 5_000;
 
 const MONTH_NAMES = Object.freeze({
   jan: 1,
@@ -462,6 +465,8 @@ export class QuotaService {
   #nowFn;
   #cache = null;
   #inFlight = null;
+  #antigravityCliInFlight = null;
+  #lastAntigravityCliUsage = null;
 
   constructor({
     env = process.env,
@@ -490,17 +495,26 @@ export class QuotaService {
 
   async collectAll(profiles = [], { refresh = false } = {}) {
     const nowMs = this.#nowFn();
-    if (!refresh && this.#cache && (nowMs - this.#cache.at) < this.#ttlMs) {
+    if (!refresh && this.#cache) {
       const sameKeys = profiles.every((p) => {
         const key = p.key || formatProfileKey(p.provider, p.id);
         return this.#cache.byKey.has(key);
       });
       if (sameKeys) {
-        return {
-          updatedAt: this.#cache.updatedAt,
-          quotas: profiles.map((p) => this.#cache.byKey.get(p.key || formatProfileKey(p.provider, p.id))),
-          byKey: Object.fromEntries(this.#cache.byKey),
-        };
+        const hasDegraded = profiles.some((p) => {
+          if (!p?.installed || p?.health?.disabled) return false;
+          const key = p.key || formatProfileKey(p.provider, p.id);
+          const entry = this.#cache.byKey.get(key);
+          return entry && (entry.source === "none" || entry.source === "agy-cli-cached");
+        });
+        const effectiveTtlMs = hasDegraded ? Math.min(this.#ttlMs, QUOTA_DEGRADED_RETRY_MS) : this.#ttlMs;
+        if ((nowMs - this.#cache.at) < effectiveTtlMs) {
+          return {
+            updatedAt: this.#cache.updatedAt,
+            quotas: profiles.map((p) => this.#cache.byKey.get(p.key || formatProfileKey(p.provider, p.id))),
+            byKey: Object.fromEntries(this.#cache.byKey),
+          };
+        }
       }
     }
 
@@ -816,9 +830,47 @@ export class QuotaService {
     return null;
   }
 
+  #getFreshAntigravityCliFallback() {
+    const cached = this.#lastAntigravityCliUsage;
+    if (!cached) return null;
+    if ((this.#nowFn() - cached.observedAtMs) > ANTIGRAVITY_CLI_FALLBACK_MAX_AGE_MS) {
+      this.#lastAntigravityCliUsage = null;
+      return null;
+    }
+    return {
+      quotaSummary: cached.quotaSummary,
+      observedAtSec: cached.observedAtSec,
+      fromFallbackCache: true,
+    };
+  }
+
+  async #execAntigravityCliUsageOnce(binPath) {
+    const { stdout = "" } = await execFileCrossPlatform(
+      binPath,
+      ["usage", "--json"],
+      { timeout: ANTIGRAVITY_CLI_USAGE_TIMEOUT_MS, maxBuffer: 512 * 1024, env: this.#env },
+    );
+    return parseAntigravityCliUsageGroups(stdout);
+  }
+
   async #loadAntigravityCliUsage() {
     if (typeof this.#antigravityCliReader === "function") {
-      return this.#antigravityCliReader();
+      try {
+        const res = await this.#antigravityCliReader();
+        if (Array.isArray(res?.quotaSummary?.groups) && res.quotaSummary.groups.length > 0) {
+          const observedAtMs = this.#nowFn();
+          const observedAtSec = res.observedAtSec || Math.floor(observedAtMs / 1000);
+          this.#lastAntigravityCliUsage = {
+            quotaSummary: res.quotaSummary,
+            observedAtSec,
+            observedAtMs,
+          };
+          return { ...res, observedAtSec, fromFallbackCache: false };
+        }
+      } catch {
+        // Fall through to last-known-good cache.
+      }
+      return this.#getFreshAntigravityCliFallback();
     }
     const explicitBin = String(this.#env?.AGY_BIN || "").trim();
     const isRealUserHome = this.#homeDir === resolve(resolveUserHome(this.#env));
@@ -827,21 +879,51 @@ export class QuotaService {
     const binPath = explicitBin
       || resolveProviderExecutables(this.#env, this.#homeDir).antigravity;
     if (!binPath) return null;
-    try {
-      const { stdout = "" } = await execFileCrossPlatform(
-        binPath,
-        ["usage", "--json"],
-        { timeout: ANTIGRAVITY_DAEMON_TIMEOUT_MS, maxBuffer: 512 * 1024, env: this.#env },
-      );
-      const groups = parseAntigravityCliUsageGroups(stdout);
-      if (!groups) return null;
-      return {
-        quotaSummary: { groups },
-        observedAtSec: Math.floor(this.#nowFn() / 1000),
-      };
-    } catch {
-      return null;
+
+    if (this.#antigravityCliInFlight) {
+      return this.#antigravityCliInFlight;
     }
+
+    const run = (async () => {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const startedAt = Date.now();
+        try {
+          const groups = await this.#execAntigravityCliUsageOnce(binPath);
+          if (groups) {
+            const observedAtMs = this.#nowFn();
+            const observedAtSec = Math.floor(observedAtMs / 1000);
+            const result = {
+              quotaSummary: { groups },
+              observedAtSec,
+              fromFallbackCache: false,
+            };
+            this.#lastAntigravityCliUsage = {
+              quotaSummary: result.quotaSummary,
+              observedAtSec,
+              observedAtMs,
+            };
+            return result;
+          }
+        } catch {
+          // Retry once on fast transient failures (network reset / brief CLI hiccup).
+          const elapsed = Date.now() - startedAt;
+          if (attempt === 0 && elapsed < 6_000) {
+            await new Promise((r) => setTimeout(r, 300));
+            continue;
+          }
+          break;
+        }
+        break;
+      }
+      return this.#getFreshAntigravityCliFallback();
+    })().finally(() => {
+      if (this.#antigravityCliInFlight === run) {
+        this.#antigravityCliInFlight = null;
+      }
+    });
+
+    this.#antigravityCliInFlight = run;
+    return run;
   }
 
   #parseQuotaSummaryGroups(groups, nowSec, { staleDetail = "" } = {}) {
@@ -986,7 +1068,7 @@ export class QuotaService {
         windows: buildQuotaWindows(buckets),
         summaryText,
         updatedAt: cliUsage.observedAtSec || ctx.nowSec,
-        source: "agy-cli",
+        source: cliUsage.fromFallbackCache ? "agy-cli-cached" : "agy-cli",
       };
     }
 
