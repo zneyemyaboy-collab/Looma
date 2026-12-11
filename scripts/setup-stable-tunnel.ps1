@@ -8,6 +8,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+} catch {}
 $origin = "http://127.0.0.1:$Port"
 $healthPath = '/health?lite=1'
 
@@ -129,7 +132,11 @@ switch ($Mode) {
             throw '当前 Tailscale 的 HTTPS 根路径已用于其他服务。请选择 Cloudflare 模式。'
         }
         $wasPublic = $config.AllowFunnel.$key -eq $true
-        $otherPaths = @($handlers.PSObject.Properties | Where-Object { $_.Name -ne '/' })
+        $otherPaths = if ($null -ne $handlers) {
+            @($handlers.PSObject.Properties | Where-Object { $_.Name -and $_.Name -ne '/' })
+        } else {
+            @()
+        }
         if (-not $wasPublic -and $otherPaths.Count -gt 0) {
             throw '当前 Tailscale HTTPS 端口还有其他私有路径。请选择 Cloudflare 模式。'
         }
