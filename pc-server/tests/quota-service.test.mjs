@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -784,4 +784,65 @@ test("strict official ACP mode skips private Antigravity RPC even with a live ad
   const legacy = new QuotaService({ homeDir: root, env: { AGENT_CONTROL_STRICT_OFFICIAL_ACP: "0" } });
   assert.equal((await legacy.collectAll([profile], { refresh: true })).quotas[0].source, "daemon");
   assert.equal(requests, 2);
+});
+
+test("QuotaService reads official agy usage --json in strict official ACP mode with zero token cost", async (t) => {
+  const root = await mkdtemp(join(os.tmpdir(), "ac-quota-agy-cli-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const reset5hIso = new Date((nowSec + 2 * 3600) * 1000).toISOString();
+  const resetWeeklyIso = new Date((nowSec + 6 * 86400) * 1000).toISOString();
+  const mockAgy = join(root, "mock-agy.mjs");
+  await writeFile(mockAgy, [
+    "#!/usr/bin/env node",
+    'if (process.argv[2] !== "usage" || process.argv[3] !== "--json") process.exit(2);',
+    `process.stdout.write(JSON.stringify(${JSON.stringify({
+      status: "SUCCESS",
+      usage: { total_tokens: 0 },
+      command: {
+        name: "usage",
+        data: {
+          groups: [
+            {
+              name: "Gemini Models",
+              buckets: [
+                { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.582, reset_time: resetWeeklyIso },
+                { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.3604, reset_time: reset5hIso },
+              ],
+            },
+            {
+              name: "Claude and GPT models",
+              buckets: [
+                { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 1 },
+                { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 1 },
+              ],
+            },
+          ],
+        },
+      },
+    })}));`,
+  ].join("\n"), "utf8");
+  await chmod(mockAgy, 0o755);
+
+  const svc = new QuotaService({
+    homeDir: root,
+    cockpitDir: join(root, "no-cockpit"),
+    nowFn: () => nowSec * 1000,
+    env: { ...process.env, AGY_BIN: mockAgy, AGENT_CONTROL_STRICT_OFFICIAL_ACP: "1" },
+  });
+
+  const res = await svc.collectAll([
+    { id: "desktop", provider: "antigravity", profileType: "desktop", installed: true, home: root },
+  ], { refresh: true });
+
+  const q = res.byKey["antigravity:desktop"];
+  assert.equal(q.source, "agy-cli");
+  assert.equal(q.summaryText, "余 36%");
+  assert.equal(q.windows.fiveHour.remainingPercent, 36);
+  assert.equal(q.windows.weekly.remainingPercent, 58);
+  assert.equal(q.windows.thirdPartyFiveHour.remainingPercent, 100);
+  assert.equal(q.windows.thirdPartyWeekly.remainingPercent, 100);
+  assert.deepEqual(q.buckets.map((b) => b.id), ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"]);
+  assert.equal(q.buckets[2].detail, "满额");
 });

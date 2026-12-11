@@ -6,6 +6,7 @@ import { execFileCrossPlatform, resolveUserHome } from "./platform.mjs";
 import {
   defaultClaudeDesktopUserDataDir,
   readClaudeDesktopSessionsMeta,
+  resolveProviderExecutables,
 } from "./providers/profile-discovery.mjs";
 
 const TAIL_READ_BYTES = 128 * 1024;
@@ -323,6 +324,47 @@ function formatAntigravityWindowKind(bucket) {
   return "";
 }
 
+const ANTIGRAVITY_BUCKET_ORDER = Object.freeze({
+  "gemini-5h": 0,
+  "gemini-weekly": 1,
+  "3p-5h": 2,
+  "3p-weekly": 3,
+});
+
+export function parseAntigravityCliUsageGroups(raw) {
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  } catch {
+    return null;
+  }
+  const rawGroups = parsed?.command?.data?.groups
+    || parsed?.data?.groups
+    || parsed?.groups;
+  if (!Array.isArray(rawGroups) || rawGroups.length === 0) return null;
+  const groups = [];
+  for (const group of rawGroups) {
+    const rawBuckets = Array.isArray(group?.buckets) ? group.buckets : [];
+    const buckets = [];
+    for (const b of rawBuckets) {
+      const bucketId = String(b?.bucketId ?? b?.id ?? "").trim();
+      const remainingFraction = b?.remainingFraction ?? b?.remaining_fraction;
+      if (!bucketId || remainingFraction === undefined || remainingFraction === null) continue;
+      const fracNum = Number(remainingFraction);
+      if (!Number.isFinite(fracNum)) continue;
+      buckets.push({
+        bucketId,
+        displayName: String(b?.displayName ?? b?.name ?? "").trim(),
+        remainingFraction: fracNum,
+        resetTime: b?.resetTime ?? b?.reset_time ?? null,
+      });
+    }
+    if (buckets.length) groups.push({ buckets });
+  }
+  return groups.length ? groups : null;
+}
+
 function buildQuotaWindows(buckets = []) {
   const list = Array.isArray(buckets) ? buckets : [];
   return {
@@ -414,6 +456,7 @@ export class QuotaService {
   #codexQuotaReader;
   #claudeQuotaReader;
   #antigravityDaemonReader;
+  #antigravityCliReader;
   #strictOfficialAcp;
   #ttlMs;
   #nowFn;
@@ -428,6 +471,7 @@ export class QuotaService {
     codexQuotaReader = null,
     claudeQuotaReader = null,
     antigravityDaemonReader = null,
+    antigravityCliReader = null,
     ttlMs = 30_000,
     nowFn = () => Date.now(),
   } = {}) {
@@ -438,6 +482,7 @@ export class QuotaService {
     this.#codexQuotaReader = codexQuotaReader;
     this.#claudeQuotaReader = claudeQuotaReader;
     this.#antigravityDaemonReader = antigravityDaemonReader;
+    this.#antigravityCliReader = antigravityCliReader;
     this.#strictOfficialAcp = String(env.AGENT_CONTROL_STRICT_OFFICIAL_ACP ?? "1").trim() !== "0";
     this.#ttlMs = Math.max(0, Number(ttlMs) || 30_000);
     this.#nowFn = nowFn;
@@ -515,6 +560,7 @@ export class QuotaService {
       desktopClaimedByCliDir,
       antigravityCache: undefined,
       antigravityDaemon: undefined,
+      antigravityCliUsage: undefined,
       grokBillingCache: undefined,
     };
 
@@ -770,6 +816,34 @@ export class QuotaService {
     return null;
   }
 
+  async #loadAntigravityCliUsage() {
+    if (typeof this.#antigravityCliReader === "function") {
+      return this.#antigravityCliReader();
+    }
+    const explicitBin = String(this.#env?.AGY_BIN || "").trim();
+    const isRealUserHome = this.#homeDir === resolve(resolveUserHome(this.#env));
+    const hasCustomTestBin = Boolean(explicitBin) && explicitBin !== String(process.env.AGY_BIN || "").trim();
+    if (!isRealUserHome && !hasCustomTestBin) return null;
+    const binPath = explicitBin
+      || resolveProviderExecutables(this.#env, this.#homeDir).antigravity;
+    if (!binPath) return null;
+    try {
+      const { stdout = "" } = await execFileCrossPlatform(
+        binPath,
+        ["usage", "--json"],
+        { timeout: ANTIGRAVITY_DAEMON_TIMEOUT_MS, maxBuffer: 512 * 1024, env: this.#env },
+      );
+      const groups = parseAntigravityCliUsageGroups(stdout);
+      if (!groups) return null;
+      return {
+        quotaSummary: { groups },
+        observedAtSec: Math.floor(this.#nowFn() / 1000),
+      };
+    } catch {
+      return null;
+    }
+  }
+
   #parseQuotaSummaryGroups(groups, nowSec, { staleDetail = "" } = {}) {
     const out = [];
     for (const group of Array.isArray(groups) ? groups : []) {
@@ -779,6 +853,9 @@ export class QuotaService {
         const expired = resetsAt !== null && resetsAt <= nowSec;
         const remainingPercent = expired ? 100 : clampPercent(Number(b.remainingFraction) * 100);
         const usedPercent = remainingPercent !== null ? Math.max(0, 100 - remainingPercent) : null;
+        const detail = expired
+          ? "周期已重置"
+          : (staleDetail || (resetsAt === null && remainingPercent === 100 ? "满额" : ""));
         out.push({
           id,
           windowKind: formatAntigravityWindowKind(b),
@@ -786,10 +863,15 @@ export class QuotaService {
           remainingPercent,
           usedPercent,
           resetsAt: expired ? null : resetsAt,
-          detail: expired ? "周期已重置" : staleDetail,
+          detail,
         });
       }
     }
+    out.sort((a, b) => {
+      const oa = ANTIGRAVITY_BUCKET_ORDER[String(a.id || "").toLowerCase()] ?? 99;
+      const ob = ANTIGRAVITY_BUCKET_ORDER[String(b.id || "").toLowerCase()] ?? 99;
+      return oa - ob;
+    });
     return out;
   }
 
@@ -875,6 +957,36 @@ export class QuotaService {
         summaryText,
         updatedAt: daemon.observedAtSec || ctx.nowSec,
         source: "daemon",
+      };
+    }
+
+    // Official documented `agy usage --json` path (zero token cost, works in strict official ACP mode).
+    const cliUsage = ctx.antigravityCliUsage === undefined
+      ? (ctx.antigravityCliUsage = await this.#loadAntigravityCliUsage())
+      : ctx.antigravityCliUsage;
+    const cliSummaryGroups = Array.isArray(cliUsage?.quotaSummary?.groups) ? cliUsage.quotaSummary.groups : null;
+    if (cliSummaryGroups) {
+      const buckets = this.#parseQuotaSummaryGroups(cliSummaryGroups, ctx.nowSec);
+      const matchedAcct = ctx.agyAccounts[0];
+      const email = String(matchedAcct?.email || "").trim();
+      const geminiBuckets = buckets.filter((b) => b.id.startsWith("gemini-"));
+      const primary = pickLowestRemainingBucket(geminiBuckets.length ? geminiBuckets : buckets);
+      const statusTone = statusToneFromPercent(primary?.remainingPercent);
+      const summaryText = primary?.remainingPercent !== null && primary?.remainingPercent !== undefined
+        ? (primary.remainingPercent <= 0 ? "耗尽" : `余 ${primary.remainingPercent}%`)
+        : "";
+
+      return {
+        ...base,
+        planLabel: formatPlanLabel(matchedAcct?.plan_type) || (profile.profileType === "cli" ? "CLI" : "桌面端"),
+        accountLabel: email || base.accountLabel,
+        statusTone,
+        primary,
+        buckets,
+        windows: buildQuotaWindows(buckets),
+        summaryText,
+        updatedAt: cliUsage.observedAtSec || ctx.nowSec,
+        source: "agy-cli",
       };
     }
 
