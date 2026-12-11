@@ -160,3 +160,64 @@ export function bindMobileRealtime({ connect, probe, bindEvents, onState, onSync
   window.addEventListener("pageshow", resume);
   open();
 }
+
+const TRANSIENT_CAPTURE_STATUSES = new Set([502, 503, 504, 520, 522, 524, 530]);
+
+export function isWeChatCaptureNetworkError(err) {
+  if (!err) return false;
+  const status = Number(err.status || 0);
+  if (status > 0) return TRANSIENT_CAPTURE_STATUSES.has(status);
+  const msg = String(err.message || err || "");
+  const name = String(err.name || "");
+  if (name === "TypeError" || name === "AbortError") return true;
+  return /failed to fetch|load failed|network|timeout|timed out|aborted|connection|reset|offline|断|超时/i.test(msg);
+}
+
+export async function recoverWeChatCaptureResult({
+  baselineId = "",
+  baselineCreatedAtMs = 0,
+  fetchInbox,
+  maxWaitMs = 55_000,
+  intervalMs = 2_000,
+  now = Date.now,
+  sleep = (ms) => new Promise((r) => setTimeout(r, ms)),
+  onPoll = null,
+} = {}) {
+  const deadline = now() + Math.max(0, Number(maxWaitMs) || 0);
+  let attempt = 0;
+  let lastInbox = null;
+  while (true) {
+    attempt += 1;
+    try {
+      onPoll?.(attempt);
+      const inbox = await fetchInbox();
+      if (inbox && typeof inbox === "object") {
+        lastInbox = inbox;
+        const items = Array.isArray(inbox.items) ? inbox.items : [];
+        const top = items[0] || null;
+        if (top && top.id) {
+          const topCreated = Number(top.createdAtMs || 0);
+          const isNewAfterBaseline = baselineId
+            ? (top.id !== baselineId && (baselineCreatedAtMs <= 0 || topCreated >= baselineCreatedAtMs))
+            : Boolean(top.text || (Array.isArray(top.files) && top.files.length));
+          if (isNewAfterBaseline) {
+            return {
+              recovered: true,
+              attempts: attempt,
+              res: {
+                ...top,
+                config: inbox.config,
+                items,
+              },
+            };
+          }
+        }
+      }
+    } catch {}
+    if (now() >= deadline) {
+      return { recovered: false, attempts: attempt, lastInbox };
+    }
+    const waitMs = Math.min(intervalMs, Math.max(0, deadline - now()));
+    if (waitMs > 0) await sleep(waitMs);
+  }
+}

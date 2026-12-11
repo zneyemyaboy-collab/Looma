@@ -1,4 +1,4 @@
-import { bindMobileRealtime } from "./mobile-realtime.js";
+import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "./mobile-realtime.js";
 
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
 
@@ -7049,6 +7049,53 @@ function finishWxProgressBar({ ok = true, label = "" } = {}) {
   }, ok ? 1400 : 2800);
 }
 
+function applyWeChatCaptureResult(res, { recovered = false } = {}) {
+  if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
+  if (Array.isArray(res?.items)) state.wxInboxItems = res.items;
+  renderWxConfigUi();
+  renderWxInboxList();
+
+  const incomingText = String(res?.text || "").trim();
+  const textarea = $("wxRawTextInput");
+  if (incomingText && textarea) {
+    textarea.value = incomingText;
+  }
+  const incomingFiles = Array.isArray(res?.files) ? res.files : [];
+  if (incomingText || incomingFiles.length) {
+    state.wxCapturedFiles = incomingFiles.slice(0, 10);
+  }
+  renderWxCapturedFiles();
+  renderWxParseMeta();
+  const parts = [];
+  if (recovered) parts.push("公网抖动已自动回查恢复");
+  if (res?.sourceWindow) parts.push(`来源：${res.sourceWindow}`);
+  if (res?.isMergedRecord) parts.push("已展开合并聊天记录");
+  if (incomingText) {
+    const clientParsed = parseWeChatTextClient(incomingText);
+    parts.push(`已获取 ${clientParsed.messageCount || res.messageCount || 1} 段文本`);
+  }
+  if (incomingFiles.length) {
+    const shots = incomingFiles.filter((f) => f.kind === "screenshot").length;
+    const docs = incomingFiles.length - shots;
+    const fBits = [];
+    if (shots) fBits.push(`${shots} 张截屏`);
+    if (docs) fBits.push(`${docs} 个文件`);
+    parts.push(`附 ${fBits.join(" + ")}`);
+  }
+  const hasData = Boolean(incomingText || incomingFiles.length);
+  finishWxProgressBar({
+    ok: hasData,
+    label: hasData ? (recovered ? "已自动回查并载入结果" : "抓取完成") : "未获取到新内容",
+  });
+  if (res?.warning) {
+    setWxCaptureStatus(parts.length ? `${parts.join(" · ")}。${res.warning}` : res.warning, hasData ? "ok" : "warn");
+  } else if (parts.length) {
+    setWxCaptureStatus(parts.join(" · "), "ok");
+  } else {
+    setWxCaptureStatus("未获取到新内容，请先在手机微信转发到「文件传输助手」后再试。", "warn");
+  }
+}
+
 async function triggerPcWeChatCapture() {
   const trBtn = $("wxCaptureTransferBtn");
   const origTrLabel = trBtn?.textContent || "一键抓取「文件传输助手」最新记录";
@@ -7058,55 +7105,64 @@ async function triggerPcWeChatCapture() {
   }
   startWxProgressBar("正在连接电脑并唤起微信…");
   setWxCaptureStatus("");
+  const baselineTop = state.wxInboxItems?.[0] || null;
+  const baselineId = String(baselineTop?.id || "");
+  const baselineCreatedAtMs = Number(baselineTop?.createdAtMs || 0);
+  const startedAt = Date.now();
+  const payload = {
+    mode: "transfer",
+    captureScreenshots: state.wxConfig?.captureScreenshots !== false,
+  };
   try {
-    const res = await apiPost("/api/wechat/capture", {
-      mode: "transfer",
-      captureScreenshots: state.wxConfig?.captureScreenshots !== false,
-    });
-    if (res?.config) state.wxConfig = { ...state.wxConfig, ...res.config };
-    if (Array.isArray(res?.items)) state.wxInboxItems = res.items;
-    renderWxConfigUi();
-    renderWxInboxList();
-
-    const incomingText = String(res?.text || "").trim();
-    const textarea = $("wxRawTextInput");
-    if (incomingText && textarea) {
-      textarea.value = incomingText;
+    let res = null;
+    try {
+      res = await apiPost("/api/wechat/capture", payload);
+    } catch (firstErr) {
+      if (!isWeChatCaptureNetworkError(firstErr)) throw firstErr;
+      if (Date.now() - startedAt < 4_000) {
+        renderWxProgressBar(18, "网络短暂波动，正在自动重连电脑…", { monotonic: true });
+        await new Promise((r) => setTimeout(r, 1500));
+        try {
+          res = await apiPost("/api/wechat/capture", payload);
+        } catch (retryErr) {
+          if (!isWeChatCaptureNetworkError(retryErr)) throw retryErr;
+        }
+      }
+      if (!res) {
+        renderWxProgressBar(Math.max(wxCurrentProgressPct, 58), "公网抖动，正在自动回查电脑抓取结果…", { monotonic: true });
+        setWxCaptureStatus("公网连接短暂抖动，电脑端仍在后台采集，正在自动回查结果…", "warn");
+        const recovered = await recoverWeChatCaptureResult({
+          baselineId,
+          baselineCreatedAtMs,
+          fetchInbox: () => apiGet("/api/wechat/inbox"),
+          maxWaitMs: 55_000,
+          intervalMs: 2_000,
+          onPoll: (attempt) => {
+            renderWxProgressBar(Math.min(94, 60 + attempt * 2), `公网抖动，正在回查电脑抓取结果（第 ${attempt} 次）…`, { monotonic: true });
+          },
+        });
+        if (recovered.recovered && recovered.res) {
+          applyWeChatCaptureResult(recovered.res, { recovered: true });
+          return;
+        }
+        if (recovered.lastInbox) {
+          if (recovered.lastInbox.config) state.wxConfig = { ...state.wxConfig, ...recovered.lastInbox.config };
+          if (Array.isArray(recovered.lastInbox.items)) state.wxInboxItems = recovered.lastInbox.items;
+          renderWxConfigUi();
+          renderWxInboxList();
+        }
+        throw Object.assign(new Error("公网连接中断且暂未查到新批次；若电脑刚抓完，点下方记录即可直接载入或稍后重试"), {
+          isRecoveredTimeout: true,
+        });
+      }
     }
-    const incomingFiles = Array.isArray(res?.files) ? res.files : [];
-    if (incomingText || incomingFiles.length) {
-      state.wxCapturedFiles = incomingFiles.slice(0, 10);
-    }
-    renderWxCapturedFiles();
-    renderWxParseMeta();
-    const parts = [];
-    if (res?.sourceWindow) parts.push(`来源：${res.sourceWindow}`);
-    if (res?.isMergedRecord) parts.push("已展开合并聊天记录");
-    if (incomingText) {
-      const clientParsed = parseWeChatTextClient(incomingText);
-      parts.push(`已获取 ${clientParsed.messageCount || res.messageCount || 1} 段文本`);
-    }
-    if (incomingFiles.length) {
-      const shots = incomingFiles.filter((f) => f.kind === "screenshot").length;
-      const docs = incomingFiles.length - shots;
-      const fBits = [];
-      if (shots) fBits.push(`${shots} 张截屏`);
-      if (docs) fBits.push(`${docs} 个文件`);
-      parts.push(`附 ${fBits.join(" + ")}`);
-    }
-    const hasData = Boolean(incomingText || incomingFiles.length);
-    finishWxProgressBar({ ok: hasData, label: hasData ? "抓取完成" : "未获取到新内容" });
-    if (res?.warning) {
-      setWxCaptureStatus(parts.length ? `${parts.join(" · ")}。${res.warning}` : res.warning, hasData ? "ok" : "warn");
-    } else if (parts.length) {
-      setWxCaptureStatus(parts.join(" · "), "ok");
-    } else {
-      setWxCaptureStatus("未获取到新内容，请先在手机微信转发到「文件传输助手」后再试。", "warn");
-    }
+    applyWeChatCaptureResult(res, { recovered: false });
   } catch (err) {
-    finishWxProgressBar({ ok: false, label: "抓取失败" });
+    finishWxProgressBar({ ok: false, label: err?.isRecoveredTimeout ? "等待回查超时" : "抓取失败" });
     if (Number(err?.status) === 404) {
       setWxCaptureStatus("电脑端守护服务尚未加载微信采集接口，重启服务（install-daemon.bat -Restart）后生效。", "warn");
+    } else if (err?.isRecoveredTimeout) {
+      setWxCaptureStatus(err.message, "warn");
     } else {
       setWxCaptureStatus(`采集失败：${err.message}`, "warn");
     }

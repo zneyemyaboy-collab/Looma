@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { bindMobileRealtime } from "../public/mobile-realtime.js";
+import { bindMobileRealtime, isWeChatCaptureNetworkError, recoverWeChatCaptureResult } from "../public/mobile-realtime.js";
 
 function createHarness() {
   let time = 0;
@@ -150,4 +150,60 @@ test("relay host_offline gets a grace period and healthy HTTP clears an extended
   assert.equal(t.states.at(-1), "reconnecting");
   assert.equal(t.syncs.length, 2);
   assert.equal(t.notices.length, 1);
+});
+
+test("isWeChatCaptureNetworkError classifies transient network/gateway errors without swallowing 4xx", () => {
+  assert.equal(isWeChatCaptureNetworkError(new TypeError("Failed to fetch")), true);
+  assert.equal(isWeChatCaptureNetworkError(Object.assign(new Error("HTTP 504"), { status: 504 })), true);
+  assert.equal(isWeChatCaptureNetworkError(Object.assign(new Error("HTTP 530"), { status: 530 })), true);
+  assert.equal(isWeChatCaptureNetworkError(Object.assign(new Error("电脑已锁屏"), { status: 400 })), false);
+  assert.equal(isWeChatCaptureNetworkError(Object.assign(new Error("Not Found"), { status: 404 })), false);
+  assert.equal(isWeChatCaptureNetworkError(Object.assign(new Error("Unauthorized"), { status: 401 })), false);
+});
+
+test("recoverWeChatCaptureResult polls past transient errors and recovers newly completed PC batch", async () => {
+  let nowMs = 10_000;
+  let calls = 0;
+  const responses = [
+    () => { throw new TypeError("Failed to fetch"); },
+    () => ({ ok: true, config: {}, items: [{ id: "wx_old", createdAtMs: 5_000, text: "旧内容" }] }),
+    () => ({
+      ok: true,
+      config: { unreadCount: 0 },
+      items: [
+        { id: "wx_new", createdAtMs: 12_000, text: "新客户需求", files: [{ name: "a.png" }] },
+        { id: "wx_old", createdAtMs: 5_000, text: "旧内容" },
+      ],
+    }),
+  ];
+  const result = await recoverWeChatCaptureResult({
+    baselineId: "wx_old",
+    baselineCreatedAtMs: 5_000,
+    maxWaitMs: 20_000,
+    intervalMs: 2_000,
+    now: () => nowMs,
+    sleep: async (ms) => { nowMs += ms; },
+    fetchInbox: async () => responses[calls++](),
+  });
+  assert.equal(result.recovered, true);
+  assert.equal(result.attempts, 3);
+  assert.equal(result.res.id, "wx_new");
+  assert.equal(result.res.text, "新客户需求");
+  assert.equal(result.res.files.length, 1);
+  assert.equal(result.res.items.length, 2);
+});
+
+test("recoverWeChatCaptureResult returns recovered=false on timeout without returning stale baseline", async () => {
+  let nowMs = 10_000;
+  const result = await recoverWeChatCaptureResult({
+    baselineId: "wx_old",
+    baselineCreatedAtMs: 5_000,
+    maxWaitMs: 4_000,
+    intervalMs: 2_000,
+    now: () => nowMs,
+    sleep: async (ms) => { nowMs += ms; },
+    fetchInbox: async () => ({ ok: true, config: {}, items: [{ id: "wx_old", createdAtMs: 5_000, text: "旧内容" }] }),
+  });
+  assert.equal(result.recovered, false);
+  assert.equal(result.attempts, 3);
 });
