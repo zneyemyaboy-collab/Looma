@@ -11115,6 +11115,9 @@ function renderFixedTunnelStatus(fixed) {
     } else if (fixed.active) {
       pill.textContent = "Funnel 运行中";
       pill.className = "tunnel-state-pill is-running";
+    } else if (fixed.skippedProbe) {
+      pill.textContent = "已使用自定义固定域名";
+      pill.className = "tunnel-state-pill";
     } else if (fixed.dnsName) {
       pill.textContent = "已就绪（未开启）";
       pill.className = "tunnel-state-pill";

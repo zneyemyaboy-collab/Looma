@@ -196,6 +196,14 @@ export function normalizeFixedPublicUrl(rawUrl) {
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
 }
 
+export function isTailscalePublicUrl(rawUrl) {
+  try {
+    return /\.ts\.net$/i.test(new URL(String(rawUrl || "").trim()).hostname);
+  } catch {
+    return false;
+  }
+}
+
 export function parseTailscaleStatusJson(raw) {
   if (!raw) return { backendState: "", dnsName: "", online: false };
   try {
@@ -1267,7 +1275,7 @@ export class TailscaleFunnelManager {
     }
   }
 
-  async status({ includeQr = false, includeSecrets = false } = {}) {
+  async status({ includeQr = false, includeSecrets = false, forceProbe = false } = {}) {
     const fixed = this.#authGateway
       ? await this.#authGateway.fixedPairStatus({ includeQr, includeSecrets })
       : { fixedPublicUrl: "", pairUrl: "" };
@@ -1287,7 +1295,29 @@ export class TailscaleFunnelManager {
       };
     }
 
+    let configuredFixedUrl = fixed.fixedPublicUrl || "";
+    if (!configuredFixedUrl && this.#env?.AGENT_CONTROL_FIXED_PUBLIC_URL) {
+      try {
+        configuredFixedUrl = normalizeFixedPublicUrl(this.#env.AGENT_CONTROL_FIXED_PUBLIC_URL);
+      } catch {}
+    }
+    if (!forceProbe && configuredFixedUrl && !isTailscalePublicUrl(configuredFixedUrl)) {
+      return {
+        disabled: this.#disabled,
+        installed: true,
+        active: false,
+        backendState: "Skipped",
+        skippedProbe: true,
+        dnsName: "",
+        publicUrl: "",
+        installHint,
+        lastError: this.#lastError,
+        ...fixed,
+      };
+    }
+
     let parsedStatus = { backendState: "", dnsName: "", online: false };
+    let statusOk = false;
     try {
       const { stdout } = await execFileCrossPlatform(
         binPath,
@@ -1296,33 +1326,39 @@ export class TailscaleFunnelManager {
         { platform: this.#platform },
       );
       parsedStatus = parseTailscaleStatusJson(stdout);
+      statusOk = true;
     } catch {}
 
     const dnsUrl = parsedStatus.dnsName ? `https://${parsedStatus.dnsName}` : "";
     let active = false;
-    try {
-      const { stdout } = await execFileCrossPlatform(
-        binPath,
-        ["funnel", "status", "--json"],
-        { timeout: 2500, env: this.#env },
-        { platform: this.#platform },
-      );
-      const rawJson = String(stdout || "").trim();
-      if (rawJson && rawJson !== "{}") {
-        const port = this.#targetPort();
-        active = rawJson.includes(`:${port}`) || rawJson.includes(this.#targetOrigin) || (Boolean(dnsUrl) && rawJson.includes(parsedStatus.dnsName));
-      }
-    } catch {
+    const canProbeFunnel = statusOk
+      && Boolean(parsedStatus.dnsName)
+      && (!parsedStatus.backendState || parsedStatus.backendState === "Running");
+    if (canProbeFunnel) {
       try {
         const { stdout } = await execFileCrossPlatform(
           binPath,
-          ["funnel", "status"],
+          ["funnel", "status", "--json"],
           { timeout: 2500, env: this.#env },
           { platform: this.#platform },
         );
-        const txt = String(stdout || "");
-        active = txt.includes(`:${this.#targetPort()}`) || (Boolean(parsedStatus.dnsName) && txt.includes(parsedStatus.dnsName));
-      } catch {}
+        const rawJson = String(stdout || "").trim();
+        if (rawJson && rawJson !== "{}") {
+          const port = this.#targetPort();
+          active = rawJson.includes(`:${port}`) || rawJson.includes(this.#targetOrigin) || (Boolean(dnsUrl) && rawJson.includes(parsedStatus.dnsName));
+        }
+      } catch {
+        try {
+          const { stdout } = await execFileCrossPlatform(
+            binPath,
+            ["funnel", "status"],
+            { timeout: 2500, env: this.#env },
+            { platform: this.#platform },
+          );
+          const txt = String(stdout || "");
+          active = txt.includes(`:${this.#targetPort()}`) || (Boolean(parsedStatus.dnsName) && txt.includes(parsedStatus.dnsName));
+        } catch {}
+      }
     }
 
     return {
@@ -1349,7 +1385,7 @@ export class TailscaleFunnelManager {
       throw Object.assign(new Error(this.#lastError), { status: 400, code: "tailscale_missing" });
     }
 
-    const before = await this.status({ includeQr: false, includeSecrets: false });
+    const before = await this.status({ includeQr: false, includeSecrets: false, forceProbe: true });
     if (!before.dnsName) {
       this.#lastError = "Tailscale 尚未登录或未开启 MagicDNS，请先在 Tailscale 客户端完成登录并启用 HTTPS / MagicDNS。";
       throw Object.assign(new Error(this.#lastError), { status: 400, code: "tailscale_not_ready" });
@@ -1377,7 +1413,7 @@ export class TailscaleFunnelManager {
     if (this.#authGateway) {
       await this.#authGateway.setFixedPublicUrl(publicUrl);
     }
-    return this.status({ includeQr: true, includeSecrets: true });
+    return this.status({ includeQr: true, includeSecrets: true, forceProbe: true });
   }
 
   async stop() {

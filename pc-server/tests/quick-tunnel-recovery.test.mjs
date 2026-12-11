@@ -4,13 +4,22 @@ import os from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
-import { QuickTunnelManager, normalizeFixedPublicUrl } from "../src/quick-tunnel.mjs";
+import { QuickTunnelManager, TailscaleFunnelManager, normalizeFixedPublicUrl } from "../src/quick-tunnel.mjs";
 
 const LOCAL = "http://127.0.0.1:43399";
 const FIXED = "https://service.example.com";
 const FUNNEL = "https://example-node.demo-tailnet.ts.net";
 const MOCK_TOKEN = "fixture-only-cloudflare-token";
 const OK = () => Response.json({ ok: true, service: "agent-control", bootId: "fixture-boot-id" });
+
+function cleanTunnelEnv(extra = {}) {
+  const base = { ...process.env };
+  delete base.AGENT_CONTROL_FIXED_PUBLIC_URL;
+  delete base.CLOUDFLARED_TUNNEL_CONFIG;
+  delete base.CLOUDFLARED_TUNNEL_TOKEN;
+  delete base.TUNNEL_TOKEN;
+  return { ...base, ...extra };
+}
 
 async function fixture(t, mode, options = {}) {
   const root = await mkdtemp(join(os.tmpdir(), "looma-tunnel-recovery-"));
@@ -50,15 +59,14 @@ async function fixture(t, mode, options = {}) {
   const states = [];
   const tunnel = new QuickTunnelManager({
     targetOrigin: LOCAL,
-    env: {
-      ...process.env,
+    env: cleanTunnelEnv({
       CLOUDFLARED_BIN: executable,
       SSH_BIN: executable,
       AGENT_CONTROL_TUNNEL_SSH_FALLBACK: mode === "fallback" ? "1" : "0",
       HTTPS_PROXY: "http://proxy.example.com:7897",
       FIXTURE_MODE: mode,
       FIXTURE_LOG: invocations,
-    },
+    }),
     onDiagnostic: (entry) => logs.push(entry),
     onStateChange: (snapshot) => states.push(snapshot),
     fetchImpl: async () => OK(),
@@ -231,4 +239,65 @@ test("支持通过本地 CLOUDFLARED_TUNNEL_CONFIG 免绑卡启动 Named Tunnel"
   assert.equal(attempts[0].kind, "named");
   assert.ok(attempts[0].args.includes("--config"));
   assert.ok(attempts[0].args.includes(cfgPath));
+});
+
+test("已配置非 Tailscale 固定域名时跳过冗余 tailscale 探测，显式 forceProbe 才执行探测", async (t) => {
+  const dir = await mkdtemp(join(os.tmpdir(), "looma-ts-skip-"));
+  t.after(() => rm(dir, { force: true, recursive: true }));
+  const logPath = join(dir, "ts-calls.jsonl");
+  const mockTs = join(dir, "mock-tailscale.mjs");
+  await writeFile(mockTs, [
+    "#!/usr/bin/env node",
+    'import { appendFileSync } from "node:fs";',
+    'appendFileSync(process.env.TS_LOG, JSON.stringify(process.argv.slice(2)) + "\\n");',
+    'if (process.env.TS_FAIL === "1") process.exit(1);',
+    'if (process.argv[2] === "status") {',
+    '  process.stdout.write(JSON.stringify({ BackendState: "Running", Self: { DNSName: "demo.tailnet.ts.net.", Online: true } }));',
+    '  process.exit(0);',
+    '}',
+    'process.stdout.write("{}");',
+  ].join("\n"), "utf8");
+  await chmod(mockTs, 0o755);
+
+  const authGateway = {
+    fixedPublicUrl: FIXED,
+    async fixedPairStatus() {
+      return { fixedPublicUrl: FIXED, pairUrl: "" };
+    },
+  };
+  const manager = new TailscaleFunnelManager({
+    targetOrigin: LOCAL,
+    authGateway,
+    env: cleanTunnelEnv({ TAILSCALE_BIN: mockTs, TS_LOG: logPath }),
+  });
+
+  const skipped = await manager.status();
+  assert.equal(skipped.installed, true);
+  assert.equal(skipped.active, false);
+  assert.equal(skipped.skippedProbe, true);
+  assert.equal(skipped.fixedPublicUrl, FIXED);
+  let rawLog = "";
+  try { rawLog = await readFile(logPath, "utf8"); } catch {}
+  assert.equal(rawLog, "");
+
+  const forced = await manager.status({ forceProbe: true });
+  assert.equal(forced.skippedProbe, undefined);
+  assert.equal(forced.dnsName, "demo.tailnet.ts.net");
+  const forcedCalls = (await readFile(logPath, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(forcedCalls.length, 2);
+  assert.deepEqual(forcedCalls[0], ["status", "--json"]);
+  assert.deepEqual(forcedCalls[1], ["funnel", "status", "--json"]);
+
+  // Tailscale 服务未运行时，status --json 失败后不再继续执行两次 funnel status 探活
+  const failLog = join(dir, "ts-fail.jsonl");
+  const stoppedManager = new TailscaleFunnelManager({
+    targetOrigin: LOCAL,
+    env: cleanTunnelEnv({ TAILSCALE_BIN: mockTs, TS_LOG: failLog, TS_FAIL: "1" }),
+  });
+  const stopped = await stoppedManager.status();
+  assert.equal(stopped.installed, true);
+  assert.equal(stopped.active, false);
+  const failCalls = (await readFile(failLog, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.equal(failCalls.length, 1);
+  assert.deepEqual(failCalls[0], ["status", "--json"]);
 });

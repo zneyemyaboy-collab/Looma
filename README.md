@@ -115,6 +115,44 @@
 
 ---
 
+## 进阶：配置永久固定域名（Cloudflare 免费 Named Tunnel，免绑卡）
+
+免费临时隧道（`trycloudflare.com`）每次重启会换地址，且偶尔会遇到公共边缘限流。如果你希望 **手机一次配对、电脑重启也不再重新扫码、5G/Wi-Fi 长期稳定直连，同时不改动本机代理（如 Clash TUN）规则**，可以用任意一个低价自购域名 + **Cloudflare 免费 Named Tunnel（本地配置模式，无需绑定信用卡）**：
+
+1. **托管域名到 Cloudflare（Free 免费计划）**
+   - 在任意注册商购买一个域名（例如 `example.com`），添加到 Cloudflare 免费版，并按提示在注册商把名称服务器（NS）改为 Cloudflare 分配的两条地址，等待域名状态变为 **Active**。
+2. **在本机登录并创建永久隧道**（以 Windows PowerShell 为例，假设已安装 `cloudflared`）：
+   ```powershell
+   # 1. 浏览器授权域名（证书默认保存在 %USERPROFILE%\.cloudflared\cert.pem）
+   cloudflared tunnel login
+
+   # 2. 创建永久隧道（记下输出的 <TUNNEL_ID>）
+   cloudflared tunnel create looma-pc
+
+   # 3. 绑定自定义子域名（如 looma.example.com）
+   cloudflared tunnel route dns looma-pc looma.example.com
+   ```
+3. **编写本地隧道配置文件**
+   - 将上述证书与 `<TUNNEL_ID>.json` 放到数据目录（例如 `%APPDATA%\Agent Control\.cloudflared\`；macOS/Linux 可放 `~/.cloudflared/`），并在同目录新建 `config.yml`：
+     ```yaml
+     tunnel: <TUNNEL_ID>
+     credentials-file: <credentials-json 的绝对路径>
+
+     ingress:
+       - hostname: looma.example.com
+         service: http://127.0.0.1:43310
+       - service: http_status:404
+     ```
+4. **设置用户级环境变量并重启 Looma**
+   - `CLOUDFLARED_TUNNEL_CONFIG` = 上一步 `config.yml` 的完整路径
+   - `AGENT_CONTROL_FIXED_PUBLIC_URL` = `https://looma.example.com`
+   - （可选）如果 `cloudflared` 不在系统默认 `PATH`，额外设置 `CLOUDFLARED_BIN` 指向 `cloudflared` 可执行文件路径。
+   - 重启后台守护：`.\install-daemon.bat -Restart`（或在控制面板「远程」设置里保存该固定域名）。待公网 HTTPS 证书生效后，手机扫码一次即可永久使用。
+
+> **隐私提示**：域名证书、`<TUNNEL_ID>.json` 与 `config.yml` 仅保存在你自己的电脑本地，切勿提交到任何公开代码仓库。
+
+---
+
 ## Android 手机原生 App 安装
 
 原生 Android 客户端提供 **3D 魔方开机动画、本地离线 ZXing 扫码（不依赖 Google 服务，华为/小米/OPPO/vivo/三星通用）、多线路自动切换与断线恢复页**。
@@ -179,7 +217,7 @@
 | 双击 `start-remote.bat` 一闪而过 / 提示 `'node' 不是内部或外部命令` | 未安装 **Node.js ≥ 22.15**（或刚装完没生效）。请从 [nodejs.org](https://nodejs.org/) 下载安装 **v24 LTS** 后，重启终端或再次双击。 |
 | 手机扫 **[线路 1] 局域网二维码** 一直转圈打不开 | 1. 确认手机和电脑连着**同一个家用路由器 Wi-Fi**（手机不要连 5G 流量或访客 Wi-Fi；公司/校园网通常开启了「AP 隔离」禁止设备互访，此时请改扫 **线路 2 公网隧道**）；<br>2. **Windows 防火墙拦截了 `43310` 端口**：在 `Looma` 文件夹按 `Shift + 右键 -> 在终端中打开`，运行 `.\start-remote.bat -OpenFirewall` 点击确认放行即可。 |
 | 手机进去了，但任务列表是空的 | 请确认电脑上已经安装 **Antigravity** / **Codex** / **DeepSeek Harness** 中至少一个，并且在该软件里发起过至少 1 次对话；若仍未显示，点手机右上角刷新按钮或切换顶部筛选标签。 |
-| 电脑重启后，昨天手机里存的公网 `trycloudflare.com` 链接打不开了 | 免费版 Cloudflare 临时隧道每次重启进程会随机分配新的公网域名；在家优先使用 **线路 1（局域网固定 IP，重启不失效）**，或者重新在终端/面板扫一次新的线路 2 二维码，也可双击 `install-daemon.bat` 保持后台长期不断线。 |
+| 电脑重启后，昨天手机里存的公网 `trycloudflare.com` 链接打不开了 | 免费版 Cloudflare 临时隧道每次重启进程会随机分配新的公网域名；在家优先使用 **线路 1（局域网固定 IP，重启不失效）**，或者重新在终端/面板扫一次新的线路 2 二维码；希望彻底告别重扫码，可参考上文 **「配置永久固定域名（Cloudflare 免费 Named Tunnel）」** 并配合 `install-daemon.bat` 长期常驻。 |
 | PowerShell 提示「未对文件进行数字签名，无法在此系统上运行该脚本」 | 这是 Windows 默认脚本安全拦截。优先用 `.bat` 入口（如 `.\start-remote.bat`、`.\install-daemon.bat`），或在命令前加上 `powershell -ExecutionPolicy Bypass -File` 即可。 |
 | 终端里的二维码太大/换行变形扫不出来 | 把终端窗口拉宽/最大化，或直接在电脑自动弹出的浏览器页面 `http://127.0.0.1:43310` 右上角点 **「远程」**，用高清大图二维码来扫。 |
 | 鸿蒙安装提示失败 / 未签名 | 确认手机已通过数据线连接电脑并授权 USB 调试，且在 DevEco Studio 的 `Signing Configs` 里用**当前这台真机**勾过 `Automatically generate signature`。 |
