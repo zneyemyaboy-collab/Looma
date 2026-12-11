@@ -8,6 +8,11 @@ import {
   cleanPlainPreview,
   MobileNotificationService,
 } from "../src/notification-service.mjs";
+import {
+  classifyProfileError,
+  isTurnTimeoutError,
+  normalizeProfileHealth,
+} from "../src/profile-health.mjs";
 
 function createFakeHub() {
   return {
@@ -290,4 +295,53 @@ test("webhook payload formatters and test dispatch", async () => {
   });
   assert.equal(failRes.webhookResult.ok, false);
   assert.match(failRes.webhookResult.detail, /invalid webhook url/);
+});
+
+test("turn_timeout classifies separately from network errors, cleans legacy health, and titles notifications accurately", async () => {
+  const legacyErr = new Error("Antigravity ACP 请求超时 (session/prompt)");
+  assert.equal(isTurnTimeoutError(legacyErr), true);
+  assert.equal(classifyProfileError(legacyErr).reasonCode, "turn_timeout");
+
+  const idleErr = Object.assign(new Error("Antigravity 单回合超过 20 分钟无新响应 (session/prompt)"), {
+    code: "turn_timeout",
+  });
+  assert.equal(isTurnTimeoutError(idleErr), true);
+  assert.equal(classifyProfileError(idleErr).reasonCode, "turn_timeout");
+
+  const cleaned = normalizeProfileHealth({
+    status: "unavailable",
+    reasonCode: "network",
+    shortReason: "线路不通",
+    detail: "Antigravity ACP 请求超时 (session/prompt)",
+  });
+  assert.equal(cleaned.status, "unknown");
+  assert.equal(cleaned.reasonCode, "");
+  assert.equal(cleaned.detail, "");
+
+  const emitted = [];
+  const svc = new MobileNotificationService({
+    hub: createFakeHub(),
+    onNotice: (n) => emitted.push(n),
+  });
+  await svc.updateConfig({ enabled: true });
+  svc.handleHubEvent("provider_event", {
+    type: "turn_completed",
+    provider: "antigravity",
+    threadId: "antigravity:desktop:t2",
+    turnId: "turn_timeout_1",
+    status: "failed",
+    error: idleErr,
+  });
+  assert.equal(emitted.length, 1);
+  assert.equal(emitted[0].title, "任务执行超时 · Antigravity");
+  assert.match(emitted[0].body, /小学英语课件制作/);
+
+  // Profile health update with turn_timeout must not fire profile-level network alert
+  svc.handleHubEvent("profiles_updated", {
+    profiles: [{ key: "antigravity:desktop", provider: "antigravity", id: "desktop", installed: true, health: { status: "healthy" } }],
+  });
+  svc.handleHubEvent("profiles_updated", {
+    profiles: [{ key: "antigravity:desktop", provider: "antigravity", id: "desktop", installed: true, health: { status: "unavailable", reasonCode: "turn_timeout", detail: idleErr.message } }],
+  });
+  assert.equal(emitted.length, 1);
 });

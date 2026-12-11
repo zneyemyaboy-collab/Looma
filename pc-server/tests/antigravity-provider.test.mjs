@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, readFile, rm, utimes, writeFile, chmod } from "node:fs/promises";
 import os from "node:os";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  AntigravityAcpClient,
   DEFAULT_AGY_MODEL,
   FALLBACK_AGY_MODELS,
   fetchAgyModelsFromCli,
@@ -3660,4 +3663,110 @@ test("internal worker model keeps turn.models transition without polluting turn.
   });
   const readWorkerOnly = await provider.readThread("desktop", convWorkerOnly);
   assert.equal(readWorkerOnly.thread.model, DEFAULT_AGY_MODEL);
+});
+
+test("AntigravityAcpClient refreshes idle prompt timeout on session/update and enforces idle/max turn_timeout bounds", async (t) => {
+  function spawnFakeAcp(onPrompt) {
+    const proc = new EventEmitter();
+    proc.stdin = new PassThrough();
+    proc.stdout = new PassThrough();
+    proc.stderr = new PassThrough();
+    proc.exitCode = null;
+    proc.pid = 99999;
+    proc.kill = () => {
+      if (proc.exitCode === null) {
+        proc.exitCode = 0;
+        queueMicrotask(() => proc.emit("exit", 0, null));
+      }
+      return true;
+    };
+    let buf = "";
+    proc.stdin.on("data", (chunk) => {
+      buf += chunk.toString("utf8");
+      while (true) {
+        const idx = buf.indexOf("\n");
+        if (idx < 0) break;
+        const line = buf.slice(0, idx).trim();
+        buf = buf.slice(idx + 1);
+        if (!line) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === "initialize") {
+          proc.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } })}\n`);
+        } else if (msg.method === "session/prompt") {
+          onPrompt(msg, proc);
+        }
+      }
+    });
+    return proc;
+  }
+
+  // 1) Active session/update stream extends past promptIdleTimeoutMs and completes cleanly.
+  let activeIntervals = [];
+  const client1 = new AntigravityAcpClient({
+    launch: { args: ["acp"], cwd: process.cwd(), env: process.env },
+    executable: "mock-agy",
+    promptIdleTimeoutMs: 140,
+    promptMaxTimeoutMs: 1200,
+    spawnImpl: () => spawnFakeAcp((msg, proc) => {
+      let ticks = 0;
+      const iv = setInterval(() => {
+        ticks += 1;
+        proc.stdout.write(`${JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `tick-${ticks}` } } },
+        })}\n`);
+        if (ticks >= 5) {
+          clearInterval(iv);
+          proc.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } })}\n`);
+        }
+      }, 55);
+      activeIntervals.push(iv);
+    }),
+  });
+  t.after(async () => {
+    for (const iv of activeIntervals) clearInterval(iv);
+    await client1.close().catch(() => {});
+  });
+  const okRes = await client1.sendPrompt("sess-active", [{ type: "text", text: "go" }]);
+  assert.equal(okRes.stopReason, "end_turn");
+
+  // 2) Silence beyond promptIdleTimeoutMs rejects with code=turn_timeout (idle).
+  const client2 = new AntigravityAcpClient({
+    launch: { args: ["acp"], cwd: process.cwd(), env: process.env },
+    executable: "mock-agy",
+    promptIdleTimeoutMs: 100,
+    promptMaxTimeoutMs: 1200,
+    spawnImpl: () => spawnFakeAcp(() => {
+      // Intentionally silent.
+    }),
+  });
+  t.after(async () => { await client2.close().catch(() => {}); });
+  await assert.rejects(
+    () => client2.sendPrompt("sess-idle", [{ type: "text", text: "go" }]),
+    (err) => err?.code === "turn_timeout" && err?.timeoutKind === "idle" && /无新响应/.test(err.message),
+  );
+
+  // 3) Even with continuous updates, exceeding promptMaxTimeoutMs rejects with code=turn_timeout (max).
+  const client3 = new AntigravityAcpClient({
+    launch: { args: ["acp"], cwd: process.cwd(), env: process.env },
+    executable: "mock-agy",
+    promptIdleTimeoutMs: 120,
+    promptMaxTimeoutMs: 260,
+    spawnImpl: () => spawnFakeAcp((msg, proc) => {
+      const iv = setInterval(() => {
+        proc.stdout.write(`${JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: msg.params.sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "." } } },
+        })}\n`);
+      }, 45);
+      activeIntervals.push(iv);
+    }),
+  });
+  t.after(async () => { await client3.close().catch(() => {}); });
+  await assert.rejects(
+    () => client3.sendPrompt("sess-max", [{ type: "text", text: "go" }]),
+    (err) => err?.code === "turn_timeout" && err?.timeoutKind === "max" && /超过上限/.test(err.message),
+  );
 });

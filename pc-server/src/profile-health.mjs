@@ -1,8 +1,18 @@
 const RATE_LIMIT_RE = /(?:^|\b)(?:429|rate[_\s-]?limit|usage[_\s-]?limit|too many requests|quota|overloaded|credit balance)(?:\b|$)|限额|额度|限流|频控/i;
 const AUTH_ERROR_RE = /(?:^|\b)(?:401|403|unauthorized|forbidden|invalid[_\s-]?api[_\s-]?key|authentication|auth[_\s-]?error|not logged in|login required|token expired|invalid token)(?:\b|$)|鉴权|未登录|密钥无效|认证失败/i;
 const NETWORK_ERROR_RE = /(?:^|\b)(?:502|503|504|timeout|timed[_\s-]?out|econnrefused|enotfound|ehostunreach|enetunreach|econnreset|socket hang up|bad gateway|fetch failed)(?:\b|$)|线路|连接失败|无法连接|网络|超时/i;
+const TURN_TIMEOUT_RE = /(?:单回合.*(?:无新响应|超过上限)|ACP 请求超时 \(session\/prompt\)|\bturn_timeout\b)/i;
 const NOT_INSTALLED_RE = /(?:^|\b)(?:enoent|command not found|not installed)(?:\b|$)|未安装|找不到命令/i;
 const CODEX_OFFICIAL_CLIENT_ONLY_RE = /only allows codex official clients/i;
+
+export function isTurnTimeoutError(errorOrMessage) {
+  if (!errorOrMessage) return false;
+  if (typeof errorOrMessage === "object" && errorOrMessage.code === "turn_timeout") {
+    return true;
+  }
+  const msg = extractErrorMessage(errorOrMessage);
+  return TURN_TIMEOUT_RE.test(msg);
+}
 
 export function isCodexOfficialClientError(errorOrMessage) {
   if (!errorOrMessage) return false;
@@ -82,6 +92,15 @@ export function classifyProfileError(errorOrMessage, { now = Date.now(), cooldow
       cooldownUntil: 0,
     };
   }
+  if (isTurnTimeoutError(errorOrMessage) || TURN_TIMEOUT_RE.test(detail)) {
+    return {
+      status: "unavailable",
+      reasonCode: "turn_timeout",
+      shortReason: "任务超时",
+      detail,
+      cooldownUntil: 0,
+    };
+  }
   if (NETWORK_ERROR_RE.test(detail)) {
     return {
       status: "unavailable",
@@ -149,8 +168,14 @@ export function normalizeProfileHealth(rawMeta = {}, { installed = true, now = D
     status = "unknown";
   }
 
-  // 历史曾因会话并发占用锁（如 already has an active writer）误标成实例不可用时，自动清洗恢复为 unknown。
-  if (status === "unavailable" && detail && isIgnorableTurnError({ message: detail })) {
+  // 历史曾因会话并发占用锁（如 already has an active writer）或单回合长任务超时误标成实例不可用时，自动清洗恢复为 unknown。
+  if (
+    status === "unavailable"
+    && (
+      reasonCode === "turn_timeout"
+      || (detail && (isIgnorableTurnError({ message: detail }) || isTurnTimeoutError({ message: detail })))
+    )
+  ) {
     status = "unknown";
     reasonCode = "";
     shortReason = "";

@@ -40,6 +40,7 @@ import {
   classifyProfileError,
   isCodexOfficialClientError,
   isIgnorableTurnError,
+  isTurnTimeoutError,
   normalizeProfileHealth,
   sortProfilesByHealth,
 } from "./profile-health.mjs";
@@ -2186,7 +2187,7 @@ export class ProviderHub {
   }
 
   async #recordProfileFailure(provider, profileId, error, { broadcast = true } = {}) {
-    if (this.#closed || !provider || !profileId || isIgnorableTurnError(error)) return;
+    if (this.#closed || !provider || !profileId || isIgnorableTurnError(error) || isTurnTimeoutError(error)) return;
     const key = formatProfileKey(provider, profileId);
     const prev = this.#metaStore.getProfileMeta(key);
     const classified = classifyProfileError(error);

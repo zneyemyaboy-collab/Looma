@@ -305,6 +305,8 @@ function modelIssueTitleByReason(reasonCode = "", providerName = "AI") {
       return `模型鉴权失效 · ${providerName}`;
     case "official_client_only":
       return `模型受客户端限制 · ${providerName}`;
+    case "turn_timeout":
+      return `任务执行超时 · ${providerName}`;
     case "network":
       return `模型线路异常 · ${providerName}`;
     default:
@@ -829,7 +831,8 @@ export class MobileNotificationService {
       if (firstPass) continue;
       const wasOk = !prev || prev.status === "healthy" || prev.status === "unknown";
       const becameBad = (nextStatus === "cooldown" || nextStatus === "unavailable")
-        && reasonCode !== "not_installed";
+        && reasonCode !== "not_installed"
+        && reasonCode !== "turn_timeout";
       if (wasOk && becameBad) {
         const pName = providerDisplayName(p.provider);
         const detail = shortText(

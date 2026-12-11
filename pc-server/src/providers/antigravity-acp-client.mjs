@@ -18,7 +18,8 @@ const CLIENT_INFO = {
   version: "0.1.0",
 };
 const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
-const PROMPT_TIMEOUT_MS = 30 * 60 * 1000;
+export const PROMPT_IDLE_TIMEOUT_MS = 20 * 60 * 1000;
+export const PROMPT_MAX_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 
 export const DEFAULT_AGY_MODEL = "gemini-pro-orchestrator";
 
@@ -361,6 +362,9 @@ export class AntigravityAcpClient extends EventEmitter {
   #launch;
   #clientCapabilities;
   #agentName;
+  #promptIdleTimeoutMs;
+  #promptMaxTimeoutMs;
+  #serverRequestSessions = new Map();
 
   constructor({
     appDataDir = "",
@@ -372,6 +376,8 @@ export class AntigravityAcpClient extends EventEmitter {
     launch = null,
     clientCapabilities = {},
     agentName = "Antigravity",
+    promptIdleTimeoutMs = PROMPT_IDLE_TIMEOUT_MS,
+    promptMaxTimeoutMs = PROMPT_MAX_TIMEOUT_MS,
   } = {}) {
     super();
     this.#appDataDir = appDataDir;
@@ -383,6 +389,8 @@ export class AntigravityAcpClient extends EventEmitter {
     this.#launch = launch;
     this.#clientCapabilities = clientCapabilities;
     this.#agentName = agentName;
+    this.#promptIdleTimeoutMs = Math.max(50, Number(promptIdleTimeoutMs) || PROMPT_IDLE_TIMEOUT_MS);
+    this.#promptMaxTimeoutMs = Math.max(0, Number(promptMaxTimeoutMs) || PROMPT_MAX_TIMEOUT_MS);
   }
 
   get skipPermissions() {
@@ -496,7 +504,7 @@ export class AntigravityAcpClient extends EventEmitter {
       const entry = this.#pending.get(String(msg.id));
       if (!entry) return;
       this.#pending.delete(String(msg.id));
-      clearTimeout(entry.timer);
+      this.#clearEntryTimers(entry);
       if (msg.error) {
         entry.reject(Object.assign(new Error(msg.error.message || `${this.#agentName} ACP 调用失败`), {
           code: msg.error.code,
@@ -508,11 +516,19 @@ export class AntigravityAcpClient extends EventEmitter {
       return;
     }
     if (hasId && msg.method) {
+      const reqSessionId = String(msg.params?.sessionId || "").trim();
+      if (reqSessionId) {
+        this.#serverRequestSessions.set(String(msg.id), reqSessionId);
+        this.#touchSessionPrompt(reqSessionId);
+      }
       this.emit("serverRequest", msg);
       return;
     }
     if (msg.method === "session/update") {
       const sessionId = msg.params?.sessionId;
+      if (sessionId) {
+        this.#touchSessionPrompt(sessionId);
+      }
       if (sessionId && this.#replayingSessions.has(sessionId)) {
         return; // Suppress history replay notifications while session/load runs.
       }
@@ -520,7 +536,60 @@ export class AntigravityAcpClient extends EventEmitter {
       return;
     }
     if (msg.method) {
+      if (msg.params?.sessionId) {
+        this.#touchSessionPrompt(msg.params.sessionId);
+      }
       this.emit("notification", msg);
+    }
+  }
+
+  #clearEntryTimers(entry) {
+    if (!entry) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (entry.maxTimer) {
+      clearTimeout(entry.maxTimer);
+      entry.maxTimer = null;
+    }
+  }
+
+  #formatDurationLabel(ms) {
+    const val = Math.max(1, Number(ms) || 1);
+    if (val < 60_000) return `${Math.max(1, Math.round(val / 1000))} 秒`;
+    if (val < 3_600_000) return `${Math.max(1, Math.round(val / 60_000))} 分钟`;
+    const hours = Math.round((val / 3_600_000) * 10) / 10;
+    return `${hours} 小时`;
+  }
+
+  #armIdleTimer(idKey, entry) {
+    if (!entry || !(entry.idleTimeoutMs > 0)) return;
+    if (entry.timer) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    const timer = setTimeout(() => {
+      if (!this.#pending.has(idKey)) return;
+      this.#pending.delete(idKey);
+      this.#clearEntryTimers(entry);
+      const label = this.#formatDurationLabel(entry.idleTimeoutMs);
+      entry.reject(Object.assign(
+        new Error(`${this.#agentName} 单回合超过 ${label} 无新响应 (${entry.method})`),
+        { code: "turn_timeout", timeoutKind: "idle" },
+      ));
+    }, entry.idleTimeoutMs);
+    timer.unref?.();
+    entry.timer = timer;
+  }
+
+  #touchSessionPrompt(sessionId) {
+    const cleanId = String(sessionId || "").trim();
+    if (!cleanId) return;
+    for (const [key, entry] of this.#pending.entries()) {
+      if (entry.method === "session/prompt" && entry.sessionId === cleanId && entry.idleTimeoutMs > 0) {
+        this.#armIdleTimer(key, entry);
+      }
     }
   }
 
@@ -531,35 +600,70 @@ export class AntigravityAcpClient extends EventEmitter {
     this.#process.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  #sendRequest(method, params, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS) {
+  #sendRequest(method, params, timeoutOrOptions = DEFAULT_REQUEST_TIMEOUT_MS) {
     const id = this.#nextId++;
+    const idKey = String(id);
+    const isActivityMode = typeof timeoutOrOptions === "object" && timeoutOrOptions !== null;
+    const idleTimeoutMs = isActivityMode ? Math.max(0, Number(timeoutOrOptions.idleTimeoutMs) || 0) : 0;
+    const maxTimeoutMs = isActivityMode ? Math.max(0, Number(timeoutOrOptions.maxTimeoutMs) || 0) : 0;
+    const fixedTimeoutMs = isActivityMode ? 0 : Math.max(1, Number(timeoutOrOptions) || DEFAULT_REQUEST_TIMEOUT_MS);
+
     return new Promise((resolveReq, rejectReq) => {
-      const timer = setTimeout(() => {
-        this.#pending.delete(String(id));
-        rejectReq(new Error(`${this.#agentName} ACP 请求超时 (${method})`));
-      }, timeoutMs);
-      timer.unref?.();
-      this.#pending.set(String(id), {
+      const entry = {
         resolve: resolveReq,
         reject: rejectReq,
-        timer,
+        timer: null,
+        maxTimer: null,
+        idleTimeoutMs,
         method,
         sessionId: String(params?.sessionId || ""),
-      });
+      };
+
+      if (isActivityMode) {
+        if (idleTimeoutMs > 0) {
+          this.#armIdleTimer(idKey, entry);
+        }
+        if (maxTimeoutMs > 0) {
+          const maxTimer = setTimeout(() => {
+            if (!this.#pending.has(idKey)) return;
+            this.#pending.delete(idKey);
+            this.#clearEntryTimers(entry);
+            const label = this.#formatDurationLabel(maxTimeoutMs);
+            rejectReq(Object.assign(
+              new Error(`${this.#agentName} 单回合执行超过上限 (${label}) 已中止 (${method})`),
+              { code: "turn_timeout", timeoutKind: "max" },
+            ));
+          }, maxTimeoutMs);
+          maxTimer.unref?.();
+          entry.maxTimer = maxTimer;
+        }
+      } else {
+        const timer = setTimeout(() => {
+          if (!this.#pending.has(idKey)) return;
+          this.#pending.delete(idKey);
+          this.#clearEntryTimers(entry);
+          rejectReq(new Error(`${this.#agentName} ACP 请求超时 (${method})`));
+        }, fixedTimeoutMs);
+        timer.unref?.();
+        entry.timer = timer;
+      }
+
+      this.#pending.set(idKey, entry);
       try {
         this.#writeLine({ jsonrpc: "2.0", id, method, params });
       } catch (error) {
-        clearTimeout(timer);
-        this.#pending.delete(String(id));
+        this.#clearEntryTimers(entry);
+        this.#pending.delete(idKey);
         rejectReq(error);
       }
     });
   }
 
   #failAll(error) {
+    this.#serverRequestSessions.clear();
     for (const [key, entry] of [...this.#pending.entries()]) {
       this.#pending.delete(key);
-      clearTimeout(entry.timer);
+      this.#clearEntryTimers(entry);
       entry.reject(error);
     }
   }
@@ -635,11 +739,14 @@ export class AntigravityAcpClient extends EventEmitter {
     }
   }
 
-  async sendPrompt(sessionId, promptBlocks) {
+  async sendPrompt(sessionId, promptBlocks, options = {}) {
     return this.request("session/prompt", {
       sessionId,
       prompt: promptBlocks,
-    }, PROMPT_TIMEOUT_MS);
+    }, {
+      idleTimeoutMs: options?.idleTimeoutMs ?? this.#promptIdleTimeoutMs,
+      maxTimeoutMs: options?.maxTimeoutMs ?? this.#promptMaxTimeoutMs,
+    });
   }
 
   async cancel(sessionId) {
@@ -658,7 +765,7 @@ export class AntigravityAcpClient extends EventEmitter {
     let abortedCount = 0;
     for (const [key, entry] of [...this.#pending.entries()]) {
       if (entry.method === "session/prompt" && entry.sessionId === cleanId) {
-        clearTimeout(entry.timer);
+        this.#clearEntryTimers(entry);
         this.#pending.delete(key);
         abortedCount += 1;
         entry.reject(Object.assign(new Error(reason), {
@@ -672,10 +779,20 @@ export class AntigravityAcpClient extends EventEmitter {
   }
 
   respond(rawId, result) {
+    const sessionId = this.#serverRequestSessions.get(String(rawId));
+    if (sessionId) {
+      this.#serverRequestSessions.delete(String(rawId));
+      this.#touchSessionPrompt(sessionId);
+    }
     this.#writeLine({ jsonrpc: "2.0", id: rawId, result });
   }
 
   respondError(rawId, code = -32000, message = "用户拒绝请求") {
+    const sessionId = this.#serverRequestSessions.get(String(rawId));
+    if (sessionId) {
+      this.#serverRequestSessions.delete(String(rawId));
+      this.#touchSessionPrompt(sessionId);
+    }
     this.#writeLine({ jsonrpc: "2.0", id: rawId, error: { code, message } });
   }
 

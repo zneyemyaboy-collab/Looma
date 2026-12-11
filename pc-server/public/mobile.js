@@ -6130,6 +6130,9 @@ function classifyClientModelErrorTitle(errText = "", pName = "AI") {
   if (/(?:401|403|unauthorized|forbidden|invalid[_\s-]?api[_\s-]?key|token expired|鉴权|未登录|认证失败)/i.test(s)) {
     return `模型鉴权失效 · ${pName}`;
   }
+  if (/(?:单回合.*(?:无新响应|超过上限)|ACP 请求超时 \(session\/prompt\)|\bturn_timeout\b)/i.test(s)) {
+    return `任务执行超时 · ${pName}`;
+  }
   if (/(?:502|503|504|timeout|econnrefused|fetch failed|bad gateway|线路|网络|超时)/i.test(s)) {
     return `模型线路异常 · ${pName}`;
   }
