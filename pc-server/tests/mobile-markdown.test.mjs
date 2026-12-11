@@ -268,3 +268,9 @@ test("mobile typography injects semantic <wbr> soft breaks for inline code, URLs
   assert.ok(html.includes(">https://<wbr>gofile<wbr>.io/<wbr>d/<wbr>pK9GcmZR</a>"), "URL visible text gets semantic soft breaks");
   assert.ok(!html.includes('class="md-link is-breakable"'), "short URL slug does not force mid-token break");
 });
+
+test("mobile CSS avoids text-wrap balance/pretty on CJK headings, paragraphs, list items, and user bubbles", () => {
+  const css = fs.readFileSync(resolve(process.cwd(), "public", "mobile.css"), "utf8");
+  assert.doesNotMatch(css, /text-wrap:\s*balance\b/, "headings must not use text-wrap: balance (breaks Chinese titles at ~50% width)");
+  assert.doesNotMatch(css, /text-wrap:\s*pretty\b/, "paragraphs/lists/bubbles must not use text-wrap: pretty (pulls CJK chars early to avoid short last lines)");
+});

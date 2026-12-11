@@ -639,7 +639,7 @@ button, input, textarea, select {
   line-height: 1.56;
   overflow-wrap: break-word;
   word-break: normal;
-  text-wrap: pretty;
+  text-wrap: wrap;
 }
 
 .msg-user-text {
@@ -777,7 +777,7 @@ button, input, textarea, select {
 
 .msg-agent p {
   margin: 0 0 12px;
-  text-wrap: pretty;
+  text-wrap: wrap;
 }
 
 .msg-agent p:last-child {
@@ -808,7 +808,7 @@ button, input, textarea, select {
   font-weight: 650;
   line-height: 1.4;
   letter-spacing: -0.01em;
-  text-wrap: balance;
+  text-wrap: wrap;
 }
 
 .msg-agent h1 {
@@ -853,14 +853,18 @@ button, input, textarea, select {
 .msg-agent ul ol,
 .msg-agent ol ol {
   margin: 5px 0 4px;
-  padding-left: 17px;
+  padding-left: 15px;
+}
+
+.msg-agent :is(ul, ol) :is(ul, ol) :is(ul, ol) {
+  padding-left: 13px;
 }
 
 .msg-agent li {
   margin: 5.5px 0;
   padding-left: 0;
   line-height: 1.66;
-  text-wrap: pretty;
+  text-wrap: wrap;
 }
 
 .msg-agent li::marker {
