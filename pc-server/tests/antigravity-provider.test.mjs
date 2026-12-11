@@ -28,6 +28,7 @@ import {
   isPendingAskQuestionInSteps,
   parseAntigravityContextUsage,
   parseAntigravityTranscript,
+  readAntigravityIndexedThreadById,
   readAntigravityIndexedThreads,
   readAntigravityIndexedThreadsAsync,
   readAntigravityLiveActivity,
@@ -42,6 +43,7 @@ import { discoverAntigravityProfiles } from "../src/providers/profile-discovery.
 import { CodexProvider } from "../src/providers/codex-provider.mjs";
 import { readCodexQueuedCountsByThread, readCodexQueuedItems } from "../src/providers/codex-thread-index.mjs";
 import { ProviderHub } from "../src/provider-hub.mjs";
+import { createAgentControlServer } from "../src/server.mjs";
 import { queuedTurnsPath } from "../src/queued-turns.mjs";
 
 const MOCK_AGY_BIN = fileURLToPath(new URL("./helpers/mock-agy-cli.mjs", import.meta.url));
@@ -60,7 +62,8 @@ function waitFor(predicate, timeoutMs = 5_000) {
 }
 
 test("resolveAgyAcpLaunch keeps --app-data-dir and --gemini-dir relative to HOME", () => {
-  const cliLaunch = resolveAgyAcpLaunch({
+  const launchPosix = (args) => resolveAgyAcpLaunch({ platform: "darwin", ...args });
+  const cliLaunch = launchPosix({
     appDataDir: "/Users/tester/.gemini/antigravity-cli",
     homeDir: "/Users/tester",
     env: { PATH: "/usr/bin", CLAUDECODE: "1" },
@@ -69,14 +72,14 @@ test("resolveAgyAcpLaunch keeps --app-data-dir and --gemini-dir relative to HOME
   assert.equal(cliLaunch.cwd, "/Users/tester");
   assert.equal(cliLaunch.env.CLAUDECODE, undefined);
 
-  const desktopLaunch = resolveAgyAcpLaunch({
+  const desktopLaunch = launchPosix({
     appDataDir: "/Users/tester/.gemini/antigravity",
     homeDir: "/Users/tester",
     env: {},
   });
   assert.deepEqual(desktopLaunch.args, ["acp", "--stdio", "--app-data-dir", "antigravity"]);
 
-  const skipPermLaunch = resolveAgyAcpLaunch({
+  const skipPermLaunch = launchPosix({
     appDataDir: "/Users/tester/.gemini/antigravity",
     homeDir: "/Users/tester",
     env: {},
@@ -86,7 +89,7 @@ test("resolveAgyAcpLaunch keeps --app-data-dir and --gemini-dir relative to HOME
     "acp", "--stdio", "--dangerously-skip-permissions", "--app-data-dir", "antigravity",
   ]);
 
-  const customUnderHome = resolveAgyAcpLaunch({
+  const customUnderHome = launchPosix({
     appDataDir: "/Users/tester/.custom-agy/profile1",
     homeDir: "/Users/tester",
     env: {},
@@ -95,7 +98,7 @@ test("resolveAgyAcpLaunch keeps --app-data-dir and --gemini-dir relative to HOME
     "acp", "--stdio", "--gemini-dir", ".custom-agy", "--app-data-dir", "profile1",
   ]);
 
-  const externalTmp = resolveAgyAcpLaunch({
+  const externalTmp = launchPosix({
     appDataDir: "/var/tmp/ac-agy-prov-123/desktop",
     homeDir: "/Users/tester",
     env: {},
@@ -105,6 +108,115 @@ test("resolveAgyAcpLaunch keeps --app-data-dir and --gemini-dir relative to HOME
   ]);
   assert.equal(externalTmp.env.HOME, "/var/tmp");
   assert.equal(externalTmp.cwd, "/var/tmp");
+
+  const windowsLaunch = resolveAgyAcpLaunch({
+    appDataDir: "D:\\Fixtures\\profiles\\desktop",
+    homeDir: "C:\\Users\\tester",
+    env: {},
+    platform: "win32",
+  });
+  assert.deepEqual(windowsLaunch.args, ["acp", "--stdio", "--gemini-dir", "profiles", "--app-data-dir", "desktop"]);
+  assert.equal(windowsLaunch.cwd, "D:\\Fixtures");
+  assert.equal(windowsLaunch.env.USERPROFILE, "D:\\Fixtures");
+});
+
+test("Antigravity indexes and HTTP list fill visible pages before applying the cross-provider limit", async (t) => {
+  const fixture = await mkdtemp(resolve(os.tmpdir(), "ac-agy-index-visibility-"));
+  const home = resolve(fixture, ".gemini", "antigravity");
+  await mkdir(home, { recursive: true });
+  const dbPath = resolve(home, "conversation_summaries.db");
+  const database = new DatabaseSync(dbPath);
+  try {
+    database.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, step_count INTEGER,
+        last_modified_time TEXT, workspace_uris TEXT, status TEXT, source TEXT,
+        parent_conversation_id TEXT, not_fully_idle INTEGER, killed INTEGER, app_data_dir TEXT
+      );
+    `);
+    const write = database.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, 0, ?, ?, '', '', ?, 0, 0, '')");
+    const now = Date.now();
+    for (let index = 0; index < 28; index++) {
+      write.run(`real-${index}`, "User conversation", "User prompt", new Date(now + index * 1000).toISOString(),
+        index % 2 ? null : '["file:///demo/work"]', index % 2 ? null : " ");
+    }
+    for (let index = 0; index < 180; index++) {
+      const variant = index % 6;
+      const cwd = [
+        '["file:///daemon/overview-worker"]',
+        '["file:///daemon/iq-bench-worker"]',
+        '["file:///demo/work"]',
+        '["file:///demo/work"]',
+        '["file:///demo/work"]',
+        '["file:///daemon/%6fverview-worker"]',
+      ][variant];
+      write.run(`worker-${index}`, variant === 2 ? "[MISSION_OVERVIEW_WORKER] summary" : "Internal conversation",
+        variant === 3 ? "[mission_overview_worker] preview" : "", new Date(now + (1000 + index) * 1000).toISOString(),
+        cwd, variant === 4 ? " real-1 " : "");
+    }
+  } finally {
+    database.close();
+  }
+
+  const expected = Array.from({ length: 20 }, (_, index) => `real-${27 - index}`);
+  for (const readIndex of [readAntigravityIndexedThreads, readAntigravityIndexedThreadsAsync]) {
+    assert.deepEqual((await readIndex(home, { limit: 20 })).map((thread) => thread.id), expected);
+  }
+
+  const codex = {
+    id: "codex",
+    label: "Fixture Codex",
+    setCallbacks() {},
+    async listProfiles() { return [{ id: "default", provider: "codex", installed: true, home: fixture }]; },
+    async listThreads(profileId, { limit }) {
+      return Array.from({ length: limit }, (_, index) => ({
+        id: `codex:${profileId}:recent-${index}`, provider: "codex", profileId,
+        title: "Recent Codex conversation", updatedAt: Math.floor(Date.now() / 1000) + 500 - index,
+      }));
+    },
+    async readThread() { return { thread: { turns: [] } }; },
+    async close() {},
+  };
+  const env = {
+    ...process.env,
+    HOME: fixture,
+    USERPROFILE: fixture,
+    AGY_BIN: MOCK_AGY_BIN,
+    AGENT_CONTROL_AGY_APP_DATA_DIRS: JSON.stringify([{ id: "desktop", home }]),
+    AGENT_CONTROL_DISABLE_AUTOMATIONS: "1",
+    AGENT_CONTROL_BG_HARVEST_AI: "0",
+  };
+  const antigravity = new AntigravityProvider({ env });
+  const server = await createAgentControlServer({
+    port: 0,
+    dataDir: resolve(fixture, "data"),
+    env, providers: [codex, antigravity], disableRelay: true, disableTunnel: true, disableUpdateCheck: true,
+  });
+  t.after(async () => { await server.close(); await rm(fixture, { recursive: true, force: true }); });
+  await server.start();
+  const get = async (path) => {
+    const response = await fetch(`${server.url}${path}`);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const all = await get("/api/threads?limit=80");
+  assert.equal(all.threads.length, 80);
+  assert.equal(all.threads.filter((thread) => thread.provider === "antigravity").length, 12);
+  assert.ok(all.threads.every((thread) => !thread.rawId?.startsWith("worker-")));
+  const byProvider = await get("/api/threads?provider=antigravity&limit=80");
+  assert.equal(byProvider.threads.length, 28);
+  assert.ok(byProvider.threads.every((thread) => thread.id.includes(":real-") && thread.threadSource !== "subagent"));
+
+  let judging = 0;
+  server.overviewService.assistant.llm = { available: async () => { judging++; return true; } };
+  for (const path of ["/api/overview", "/api/overview?trigger=open", "/api/overview"]) await get(path);
+  assert.equal(judging, 0);
+  const reopened = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    assert.equal(reopened.prepare("SELECT count(*) AS total FROM conversation_summaries").get().total, 208);
+  } finally {
+    reopened.close();
+  }
 });
 
 test("antigravity-history decodes workspace URIs, deduplicates CLI rows, cleans tags, and reads transcript_full", async (t) => {
@@ -157,10 +269,10 @@ test("antigravity-history decodes workspace URIs, deduplicates CLI rows, cleans 
   db.close();
 
   const indexed = readAntigravityIndexedThreads(desktopDir, { profileType: "desktop" });
-  assert.equal(indexed.length, 2); // conv-cli-mirrored without local brain folder filtered out
+  assert.equal(indexed.length, 1); // The mirror and subagent are omitted from the list.
   const main = indexed.find((item) => item.id === "conv-desktop-1");
   assert.equal(main.cwd, "/workspace/demo/中文");
-  assert.equal(indexed.find((item) => item.id === "conv-subagent")?.threadSource, "subagent");
+  assert.equal(readAntigravityIndexedThreadById(desktopDir, "conv-subagent")?.threadSource, "subagent");
 
   const logsDir = resolve(desktopDir, "brain", "conv-desktop-1", ".system_generated", "logs");
   await mkdir(logsDir, { recursive: true });

@@ -1,139 +1,229 @@
 ﻿param(
+  [ValidateRange(1, 65535)]
   [int]$Port = 43310,
   [switch]$LanOnly,
+  [switch]$LoopbackOnly,
+  [switch]$NoBrowser,
   [switch]$Uninstall,
   [switch]$Status,
   [switch]$Restart
 )
 
 $ErrorActionPreference = 'Stop'
-$TaskName = 'LoomaRemoteDaemon'
-$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$Root = Split-Path -Parent $ScriptDir
-$DaemonScript = Join-Path $ScriptDir 'looma-daemon.ps1'
-$LogDir = Join-Path $env:LOCALAPPDATA 'Looma\logs'
+$taskName = if ($Port -eq 43310) { 'LoomaRemoteDaemon' } else { "LoomaRemoteDaemon_$Port" }
+$root = Split-Path -Parent $PSScriptRoot
+$pcDir = Join-Path $root 'pc-server'
+$toolsDir = Join-Path $root 'tools'
+$legacyScript = Join-Path $PSScriptRoot 'looma-daemon.ps1'
+$logDir = if ($Port -eq 43310) {
+  Join-Path $env:LOCALAPPDATA 'Looma\logs'
+} else {
+  Join-Path $env:LOCALAPPDATA "Looma\instances\$Port\logs"
+}
 
-. (Join-Path $ScriptDir 'resolve-node.ps1')
+. (Join-Path $PSScriptRoot 'resolve-node.ps1')
+. (Join-Path $PSScriptRoot 'looma-host-tools.ps1')
 
+function Get-LoomaListener {
+  Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+}
+
+function Get-LoomaLegacyOwner {
+  param($Task, $Listener)
+  if (-not $Task -or -not $Listener -or $Task.Actions.Arguments -notmatch [regex]::Escape($legacyScript)) { return }
+  $nodeProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $($Listener.OwningProcess)" -ErrorAction SilentlyContinue
+  if ($nodeProcess.Name -ne 'node.exe' -or $nodeProcess.SessionId -lt 1) { return }
+  $parent = Get-CimInstance Win32_Process -Filter "ProcessId = $($nodeProcess.ParentProcessId)" -ErrorAction SilentlyContinue
+  if ($parent.Name -eq 'powershell.exe' -and $parent.CommandLine -match [regex]::Escape($legacyScript)) {
+    [PSCustomObject]@{ HostPid = $parent.ProcessId; Child = Get-Process -Id $nodeProcess.ProcessId -ErrorAction SilentlyContinue }
+  }
+}
+
+function Stop-LoomaDaemonTask {
+  param($Task)
+  $legacy = Get-LoomaLegacyOwner -Task $Task -Listener (Get-LoomaListener)
+  $taskExe = [string]$Task.Actions[0].Execute
+  if ([System.IO.Path]::GetFileName($taskExe) -notlike 'LoomaHiddenHost*.exe') {
+    $taskExe = Join-Path $toolsDir 'LoomaHiddenHost.exe'
+  }
+  if (Test-Path -LiteralPath $taskExe -PathType Leaf) {
+    $signal = Start-LoomaHostProcess -Executable $taskExe -CommandLine "--port $Port --stop" -RepositoryRoot $root
+    try {
+      if (-not $signal.WaitForExit(2000)) { $signal.Kill() }
+      elseif ($signal.ExitCode -eq 0) {
+        for ($i = 0; $i -lt 28 -and (Get-ScheduledTask -TaskName $taskName).State -eq 'Running'; $i++) {
+          Start-Sleep -Milliseconds 200
+        }
+      }
+    } finally {
+      $signal.Dispose()
+    }
+  }
+  if ((Get-ScheduledTask -TaskName $taskName).State -eq 'Running') {
+    Stop-ScheduledTask -TaskName $taskName
+  }
+  if ($legacy) {
+    $legacyHost = Get-Process -Id $legacy.HostPid -ErrorAction SilentlyContinue
+    if ($legacyHost -and -not $legacyHost.HasExited) {
+      $null = $legacyHost.WaitForExit(3000)
+    }
+    if ($legacy.Child -and -not $legacy.Child.HasExited) {
+      # 只清理确认为旧任务子进程的 Node，避免终止同一端口上的外部服务。
+      Stop-Process -InputObject $legacy.Child -ErrorAction SilentlyContinue
+      $null = $legacy.Child.WaitForExit(2000)
+    }
+  }
+}
+
+function Test-LoomaHealth {
+  try {
+    $health = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health?lite=1" -TimeoutSec 2
+    return ($health.ok -eq $true -and $health.service -eq 'agent-control')
+  } catch { return $false }
+}
+
+function Show-LoomaDaemonStatus {
+  param($Task)
+  $listener = Get-LoomaListener
+  $stateFile = Join-Path $logDir 'daemon-state.json'
+  $daemonState = if (Test-Path -LiteralPath $stateFile) {
+    try { Get-Content -LiteralPath $stateFile -Encoding UTF8 -Raw | ConvertFrom-Json } catch {}
+  }
+  $hostProcess = if ($daemonState.hostPid) {
+    Get-Process -Id $daemonState.hostPid -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'LoomaHiddenHost*' }
+  }
+  if (-not $hostProcess) {
+    $legacy = Get-LoomaLegacyOwner -Task $Task -Listener $listener
+    if ($legacy) { $hostProcess = Get-Process -Id $legacy.HostPid -ErrorAction SilentlyContinue }
+  }
+  $nodeProcess = if ($listener) {
+    Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'node'
+  } elseif ($hostProcess -and $daemonState.nodePid) {
+    Get-Process -Id $daemonState.nodePid -ErrorAction SilentlyContinue | Where-Object ProcessName -eq 'node'
+  }
+
+  $taskStatus = if ($Task) { [string]$Task.State } else { '未安装' }
+  $daemonStatus = if ($hostProcess) { '{0}（会话 {1}）' -f $hostProcess.Id, $hostProcess.SessionId } else { '未运行' }
+  $nodeStatus = if ($nodeProcess) { '{0}（会话 {1}）' -f $nodeProcess.Id, $nodeProcess.SessionId } else { '未运行' }
+  $uptime = if ($nodeProcess) { '{0:N1} 秒' -f ((Get-Date) - $nodeProcess.StartTime).TotalSeconds } else { '暂无' }
+  $exitCode = if ($null -ne $daemonState.lastExitCode) { $daemonState.lastExitCode } else { '暂无' }
+  $healthy = $listener -and (Test-LoomaHealth)
+  Write-Host "守护任务     $taskStatus"
+  Write-Host "守护宿主 PID $daemonStatus"
+  Write-Host "Node PID     $nodeStatus"
+  Write-Host "Node 运行时长 $uptime"
+  Write-Host "最近退出码   $exitCode"
+  Write-Host "本机健康     $(if ($healthy) { '正常' } else { '未就绪' })"
+
+  $tunnel = if ($healthy) {
+    try { Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/tunnel" -TimeoutSec 2 } catch {}
+  }
+  $tunnelType = switch ([string]$tunnel.provider) {
+    { $_ -in 'cloudflared', 'pinggy', 'localhost.run', 'tailscale_funnel', 'fixed' } { $_ }
+    default { '无' }
+  }
+  $tunnelState = switch ([string]$tunnel.state) {
+    'running' { '运行中' }
+    'ready' { '已就绪' }
+    'healthy' { '正常' }
+    'starting' { '正在启动' }
+    'reconnecting' { '正在重连' }
+    'error' { '异常' }
+    'disabled' { '已禁用' }
+    default { '未连接' }
+  }
+  Write-Host "公网隧道     $tunnelType / $tunnelState"
+  $session = (Get-Process -Id $PID).SessionId
+  $consoleNames = @('WindowsTerminal', 'OpenConsole', 'conhost', 'powershell', 'pwsh', 'cmd')
+  $visible = @(Get-Process -Name $consoleNames -ErrorAction SilentlyContinue | Where-Object {
+    $_.SessionId -eq $session -and $_.MainWindowHandle -ne [IntPtr]::Zero
+  })
+  Write-Host "当前会话可见终端窗口 $(if ($visible.Count) { '有（' + $visible.Count + ' 个）' } else { '无' })"
+  Write-Host "日志目录     $logDir"
+}
+
+$existing = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+if ($Status) {
+  Show-LoomaDaemonStatus -Task $existing
+  exit 0
+}
 if ($Uninstall) {
-  $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
   if ($existing) {
-    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-    Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-    Write-Host "[已卸载] Windows 后台守护任务 '$TaskName' 已移除。" -ForegroundColor Yellow
-  } else {
-    Write-Host "[提示] 未发现已安装的守护任务 '$TaskName'。" -ForegroundColor Gray
+    Stop-LoomaDaemonTask -Task $existing
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+    Write-Host "已移除守护任务 $taskName。" -ForegroundColor Yellow
   }
   exit 0
+}
+if ($existing -and $existing.State -eq 'Running' -and -not $Restart) {
+  Write-Host '现有守护任务正在运行。使用 -Restart 可明确要求切换宿主。' -ForegroundColor Cyan
+  Show-LoomaDaemonStatus -Task $existing
+  exit 0
+}
+if ($Restart -and $existing -and -not ($PSBoundParameters.ContainsKey('LanOnly') -or $PSBoundParameters.ContainsKey('LoopbackOnly'))) {
+  $LanOnly = $existing.Actions.Arguments -match '(?:^|\s)(?:--lan-only|-LanOnly)(?:\s|$)'
+  $LoopbackOnly = $existing.Actions.Arguments -match '(?:^|\s)--loopback-only(?:\s|$)'
 }
 
 $nodeInfo = Get-PreferredLoomaNode -MinMajor 22 -PreferMinor 15
-
-if ($Status) {
-  $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-  if (-not $task) {
-    Write-Host "守护任务状态 : 未安装（运行 .\install-daemon.bat 即可安装）" -ForegroundColor Yellow
-  } else {
-    $info = Get-ScheduledTaskInfo -TaskName $TaskName -ErrorAction SilentlyContinue
-    Write-Host "守护任务状态 : $($task.State) (上次运行: $($info.LastRunTime))" -ForegroundColor Cyan
-  }
-  if ($nodeInfo -and $nodeInfo.Exe) {
-    Write-Host "Node 运行时  : $($nodeInfo.Exe) (v$($nodeInfo.Version))" -ForegroundColor Cyan
-  } else {
-    $bestMsg = if ($nodeInfo.BestFoundVersion) { "v$($nodeInfo.BestFoundVersion)" } else { "未找到" }
-    Write-Host "Node 运行时  : 不满足 >= 22.15（检测到: $bestMsg）" -ForegroundColor Red
-  }
-  $conn = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($conn) {
-    Write-Host "端口 $Port   : 监听中 (PID=$($conn.OwningProcess))" -ForegroundColor Green
-    try {
-      $t = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/tunnel" -TimeoutSec 2
-      Write-Host "公网隧道     : $($t.state) $($t.publicUrl)" -ForegroundColor Cyan
-    } catch {
-      Write-Host "公网隧道     : 查询失败" -ForegroundColor Gray
-    }
-  } else {
-    Write-Host "端口 $Port   : 未监听" -ForegroundColor Red
-    Write-Host "公网隧道     : 未连接" -ForegroundColor Gray
-  }
-  Write-Host "日志目录     : $LogDir" -ForegroundColor Gray
-  exit 0
+if (-not $nodeInfo.Exe) { throw 'Looma 需要 Node.js 22 或更新版本（推荐 24 LTS）。' }
+if (-not (Test-Path -LiteralPath (Join-Path $pcDir 'node_modules') -PathType Container)) {
+  $npm = Join-Path $nodeInfo.Dir 'npm.cmd'
+  if (-not (Test-Path -LiteralPath $npm -PathType Leaf)) { throw '缺少 npm，无法安装 pc-server 依赖。' }
+  & $npm --prefix $pcDir install
+  if ($LASTEXITCODE -ne 0) { throw 'pc-server 依赖安装失败。' }
 }
 
-if (-not $nodeInfo -or -not $nodeInfo.Exe) {
-  $bestMsg = if ($nodeInfo.BestFoundVersion) { "当前最高版本为 v$($nodeInfo.BestFoundVersion)" } else { "未检测到 Node.js" }
-  throw "Looma 需要 Node.js >= 22.15（推荐 v24 LTS），$bestMsg。请从 https://nodejs.org/ 安装新版 Node.js 后重试。"
+$hostExe = Get-LoomaHostExecutable -RepositoryRoot $root
+$arguments = Get-LoomaHostArguments -Port $Port -RepositoryRoot $root -NodeExe $nodeInfo.Exe -LanOnly:$LanOnly -LoopbackOnly:$LoopbackOnly
+$action = New-ScheduledTaskAction -Execute $hostExe -Argument $arguments -WorkingDirectory $root
+$account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+$settingOptions = @{
+  Hidden = $true
+  AllowStartIfOnBatteries = $true
+  DontStopIfGoingOnBatteries = $true
+  StartWhenAvailable = $true
+  ExecutionTimeLimit = [TimeSpan]::Zero
+  RestartCount = 999
+  RestartInterval = New-TimeSpan -Minutes 1
+  MultipleInstances = 'IgnoreNew'
+}
+$settings = New-ScheduledTaskSettingsSet @settingOptions
+$principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+$taskOptions = @{
+  TaskName = $taskName
+  Action = $action
+  Trigger = $trigger
+  Settings = $settings
+  Principal = $principal
+  Description = 'Looma 当前登录用户的无窗守护任务。'
+  Force = $true
 }
 
-if (-not (Test-Path $DaemonScript)) {
-  throw "未找到守护脚本: $DaemonScript"
-}
-
-$argParts = @(
-  '-NoProfile',
-  '-NonInteractive',
-  '-WindowStyle', 'Hidden',
-  '-ExecutionPolicy', 'Bypass',
-  '-File', "`"$DaemonScript`"",
-  '-Port', "$Port"
-)
-if ($LanOnly) { $argParts += '-LanOnly' }
-$argLine = $argParts -join ' '
-
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $argLine -WorkingDirectory $Root
-$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$settings = New-ScheduledTaskSettingsSet `
-  -AllowStartIfOnBatteries `
-  -DontStopIfGoingOnBatteries `
-  -StartWhenAvailable `
-  -ExecutionTimeLimit ([TimeSpan]::Zero) `
-  -RestartCount 999 `
-  -RestartInterval (New-TimeSpan -Minutes 1) `
-  -MultipleInstances IgnoreNew
-$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-
-Register-ScheduledTask `
-  -TaskName $TaskName `
-  -Action $action `
-  -Trigger $trigger `
-  -Settings $settings `
-  -Principal $principal `
-  -Description 'Looma PC 独立后台常驻守护服务（不依赖 Antigravity/终端生命周期，断线与开机自动自愈）' `
-  -Force | Out-Null
-
-Write-Host "[成功] 已注册 Windows 独立后台守护任务 '$TaskName'（Node v$($nodeInfo.Version)，开机自启、崩溃自愈、Antigravity 重启不掉线）" -ForegroundColor Green
-
-if ($Restart) {
-  Write-Host "正在重启并切换至独立守护进程..." -ForegroundColor Yellow
-  Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-  $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
-  foreach ($c in $conns) {
-    Stop-Process -Id $c.OwningProcess -Force -ErrorAction SilentlyContinue
+$oldXml = if ($Restart -and $existing) { Export-ScheduledTask -TaskName $taskName }
+if ($Restart -and $existing) { Stop-LoomaDaemonTask -Task $existing }
+try {
+  Register-ScheduledTask @taskOptions | Out-Null
+  Start-ScheduledTask -TaskName $taskName
+} catch {
+  if ($oldXml) {
+    Register-ScheduledTask -TaskName $taskName -Xml $oldXml -Force | Out-Null
+    Start-ScheduledTask -TaskName $taskName
   }
-  Start-Sleep -Seconds 1
+  throw
 }
+Write-Host "已注册并启动交互会话守护任务 $taskName（Node v$($nodeInfo.Version)）。" -ForegroundColor Green
 
-Start-ScheduledTask -TaskName $TaskName
-Write-Host "已触发后台守护任务启动（日志位于 $LogDir）。" -ForegroundColor Cyan
-
-# 等待服务就绪（先检查端口监听，避免对未监听端口做耗时 TCP 重试）
 $ready = $false
 for ($i = 0; $i -lt 30; $i++) {
-  $listen = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($listen) {
-    try {
-      $h = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health?lite=1" -TimeoutSec 1
-      if ($h.ok) { $ready = $true; break }
-    } catch {}
-  }
-  Start-Sleep -Milliseconds 500
+  if (Test-LoomaHealth) { $ready = $true; break }
+  Start-Sleep -Milliseconds 300
 }
-
 if ($ready) {
-  Write-Host "[就绪] Looma 服务已在 http://127.0.0.1:$Port 正常运行！" -ForegroundColor Green
-  $pairArgs = @((Join-Path $ScriptDir 'print-pairing.mjs'))
-  if (-not $LanOnly) { $pairArgs += '--start-tunnel' }
-  & $nodeInfo.Exe @pairArgs
+  $localUrl = "http://127.0.0.1:$Port/"
+  Write-Host "服务健康，可在电脑本机控制台的「手机远程配对与隧道」查看配对二维码。$localUrl" -ForegroundColor Green
+  if (-not $NoBrowser) { Start-Process $localUrl }
 } else {
-  Write-Host "[提示] 守护进程仍在后台初始化，稍后可运行 .\install-daemon.bat -Status 查看状态。" -ForegroundColor Yellow
+  Write-Host "守护进程仍在初始化，请运行 .\install-daemon.bat -Port $Port -Status 查看状态。" -ForegroundColor Yellow
 }

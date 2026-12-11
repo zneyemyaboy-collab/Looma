@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 import test from "node:test";
 import { createThreadMetaStore } from "../src/thread-meta-store.mjs";
 import {
@@ -2239,11 +2239,11 @@ test("Auto-discovery rejects noise/subagent job dirs, rolls up git subdirs to re
       readRepoMetaImpl: (cwd) => readRepoMetadata(mapFakeToReal(cwd)),
       inspectDiscoveryCwdImpl: async (cwd) => {
         const info = await inspectDiscoveryCwd(mapFakeToReal(cwd));
-        if (info.resolvedCwd && info.resolvedCwd.startsWith(realWsRoot)) {
-          return {
-            ...info,
-            resolvedCwd: `${fakeWsRoot}${info.resolvedCwd.slice(realWsRoot.length)}`,
-          };
+        if (info.resolvedCwd) {
+          const suffix = relative(realWsRoot, info.resolvedCwd);
+          if (suffix && !suffix.startsWith("..") && !isAbsolute(suffix)) {
+            return { ...info, resolvedCwd: `${fakeWsRoot}/${suffix.split(sep).join("/")}` };
+          }
         }
         return info;
       },

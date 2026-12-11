@@ -1123,6 +1123,36 @@ export function compactThreadProcessItems(thread, {
   return turnsChanged ? { ...thread, turns: nextTurns } : thread;
 }
 
+function selectThreadList(sorted, limit, installedProviders) {
+  const seen = new Set();
+  const visible = sorted.filter((thread) => {
+    if (seen.has(thread.id)) return false;
+    seen.add(thread.id);
+    return true;
+  });
+  if (visible.length <= limit || !installedProviders) return visible.slice(0, limit);
+  const counts = new Map();
+  for (const thread of visible) {
+    if (installedProviders.has(thread.provider)) counts.set(thread.provider, 0);
+  }
+  if (counts.size < 2) return visible.slice(0, limit);
+
+  const quota = Math.max(1, Math.min(12, Math.floor(limit / counts.size)));
+  const chosen = new Set();
+  for (const thread of visible) {
+    const count = counts.get(thread.provider);
+    if (count === undefined || count >= quota) continue;
+    counts.set(thread.provider, count + 1);
+    chosen.add(thread.id);
+    if (chosen.size >= limit) break;
+  }
+  for (const thread of visible) {
+    if (chosen.size >= limit) break;
+    chosen.add(thread.id);
+  }
+  return visible.filter((thread) => chosen.has(thread.id));
+}
+
 const INFLIGHT_RECOVERY_MAX_AGE_MS = 30 * 60 * 1000;
 const MAX_AUTO_RESUME_ATTEMPTS = 2;
 const RESUME_AFTER_RESTART_PROMPT = [
@@ -1388,7 +1418,8 @@ export class ProviderHub {
 
     for (const item of this.#inflightStore.all()) {
       if (!item?.threadId) continue;
-      if ((now - (Number(item.startedAt) || 0)) > INFLIGHT_RECOVERY_MAX_AGE_MS || (Number(item.resumeAttempts) || 0) >= MAX_AUTO_RESUME_ATTEMPTS) {
+      const worker = isInternalAssistantThread({ cwd: item.cwd || this.#metaStore.get(item.threadId)?.cwd });
+      if (worker || (now - (Number(item.startedAt) || 0)) > INFLIGHT_RECOVERY_MAX_AGE_MS || (Number(item.resumeAttempts) || 0) >= MAX_AUTO_RESUME_ATTEMPTS) {
         this.#inflightStore.clear(item.threadId);
         continue;
       }
@@ -2871,10 +2902,8 @@ export class ProviderHub {
     const existing = this.#listThreadsInFlight.get(scopeKey);
     if (existing && existing.limit >= effectiveLimit) {
       const res = await existing.promise;
-      return {
-        ...res,
-        threads: res.threads.slice(0, effectiveLimit),
-      };
+      const { threads, installedProviders, ...rest } = res;
+      return { ...rest, threads: selectThreadList(threads, effectiveLimit, installedProviders) };
     }
 
     const runPromise = (async () => {
@@ -2926,7 +2955,8 @@ export class ProviderHub {
 
       filtered.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
       return {
-        threads: filtered.slice(0, effectiveLimit),
+        threads: filtered,
+        installedProviders: provider ? null : new Set(targetProfiles.filter((p) => p.installed).map((p) => p.provider)),
         projectsMeta: this.#metaStore.listProjects(),
         warnings,
       };
@@ -2938,10 +2968,8 @@ export class ProviderHub {
     }
     try {
       const res = await runPromise;
-      return {
-        ...res,
-        threads: res.threads.slice(0, effectiveLimit),
-      };
+      const { threads, installedProviders, ...rest } = res;
+      return { ...rest, threads: selectThreadList(threads, effectiveLimit, installedProviders) };
     } finally {
       if (this.#listThreadsInFlight.get(scopeKey) === entry) {
         this.#listThreadsInFlight.delete(scopeKey);

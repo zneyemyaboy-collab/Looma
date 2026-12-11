@@ -157,6 +157,11 @@ function parseTicketDraft(raw) {
   return { title: clipText(value.title, 30), goal: clipText(value.goal, 120), criteria };
 }
 
+export function isHarvestRateLimit(error) {
+  const details = [error?.status, error?.statusCode, error?.code, error?.message, typeof error === "string" ? error : ""];
+  return details.some((detail) => /\b429\b|rate[ _-]?limit|resource[ _-]?exhausted|cooldown|too many requests|限流/i.test(String(detail ?? "")));
+}
+
 function parseJudgement(raw) {
   const value = jsonObject(raw);
   if (typeof value?.delivered !== "boolean" || typeof value?.verified !== "boolean") return null;
@@ -312,7 +317,10 @@ export class AssistantLLM {
       if (verdict.verified && !verdict.evidence) verdict.verified = false;
       this.#remember(key, verdict);
       return verdict;
-    } catch { return null; }
+    } catch (error) {
+      if (isHarvestRateLimit(error)) throw error;
+      return null;
+    }
   }
 
   // Drafts goal + acceptance criteria for a session being pinned as a 工单.

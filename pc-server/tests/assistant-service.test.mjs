@@ -8,8 +8,8 @@ import { cardSubject, harvestEvidenceForThread, isCardHandled } from "../src/ass
 import { inferPipelineStage } from "../src/mission-overview-service.mjs";
 import { assistantFixture, assistantThread, ASSISTANT_NOW } from "./helpers/assistant-fixtures.mjs";
 
-async function fixture(t) {
-  const f = await assistantFixture();
+async function fixture(t, options) {
+  const f = await assistantFixture(options);
   t.after(() => rm(f.dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }));
   return f;
 }
@@ -314,7 +314,9 @@ test("工单处理按主体记：类型变了照样能标完成，新动静后�
 });
 
 test("收菜由模型判：模型裁决覆盖措辞规则，无实锤不亮金，裁决持久化", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { env: { AGENT_CONTROL_BG_HARVEST_AI: "1" } });
+  f.threads.forEach((thread, index) => { thread.updatedAt = ASSISTANT_NOW / 1000 + (index === 2 ? 4 : index + 1); });
+  f.setNow(ASSISTANT_NOW + 5000);
   const prompts = [];
   f.assistant.llm = new AssistantLLM({ dataDir: f.dataDir, config: { enabled: true }, now: () => ASSISTANT_NOW, completeImpl: async (input) => {
     assert.match(input.system, /验收员/);
@@ -326,13 +328,13 @@ test("收菜由模型判：模型裁决覆盖措辞规则，无实锤不亮金�
   } });
   const harvestOf = (o, i) => allTopics(o)[i].assistantSignals.cards.find((c) => c.type === "harvest");
   // Before verdicts arrive the wording rule is the fallback.
-  assert.ok(harvestOf(await f.overview.getOverview(), 2));
-  let overview;
-  for (let i = 0; i < 50; i++) {
-    overview = await f.overview.getOverview();
-    if (harvestOf(overview, 3)) break;
-    await new Promise((r) => setTimeout(r, 20));
-  }
+  assert.ok(harvestOf(await f.overview.getOverview({ trigger: "open" }), 2));
+  await waitFor(async () => !(harvestOf(await f.overview.getOverview(), 2)));
+  f.setNow(ASSISTANT_NOW + 36_000);
+  const overview = await waitFor(async () => {
+    const current = await f.overview.getOverview({ trigger: "open" });
+    return harvestOf(current, 3) ? current : null;
+  });
   assert.equal(harvestOf(overview, 3).line, "分类脚本已跑通，输出 12 类");
   assert.equal(harvestOf(overview, 2), undefined, "模型说没有实锤，措辞再像也不亮金");
   assert.equal(allTopics(overview)[2].readyToHarvest, false);
@@ -360,8 +362,110 @@ const waitFor = async (fn, tries = 60) => {
   return null;
 };
 
-test("钉成工单：模型起草目标与验收标准，幂等；验收标准进判定，未逐条满足不亮金；续做走 goal", async (t) => {
+
+test("背景验收默认关闭，规则证据继续显示", async (t) => {
   const f = await fixture(t);
+  f.threads[2].updatedAt = ASSISTANT_NOW / 1000 + 1;
+  f.setNow(ASSISTANT_NOW + 2000);
+  let availableChecks = 0;
+  f.assistant.llm = { available: async () => { availableChecks++; return true; } };
+  for (const trigger of ["view", "open", "open", "assistant"]) {
+    const result = await f.overview.getOverview({ trigger });
+    assert.ok(allTopics(result)[2].readyToHarvest);
+  }
+  assert.equal(availableChecks, 0);
+});
+
+function seedRecentJudgeThreads(f, size) {
+  const samples = Array.from({ length: size }, (_, index) => assistantThread(
+    `judge-${index}`, f.topics[3], 0, `已完成示例验收 ${index}`,
+    { updatedAt: ASSISTANT_NOW / 1000 + index + 1 },
+  ));
+  f.threads.push(...samples);
+  return samples.map(({ turns, ...thread }) => thread);
+}
+const verifiedJudgement = { delivered: true, verified: true, evidence: "示例验收通过" };
+
+test("后台验收只在打开总览时运行，串行、间隔 30 秒、每滚动小时最多 6 次", async (t) => {
+  const f = await fixture(t, { env: { AGENT_CONTROL_BG_HARVEST_AI: "1" } });
+  const threads = seedRecentJudgeThreads(f, 9);
+  const historical = { ...threads[0], updatedAt: ASSISTANT_NOW / 1000 - 60 };
+  let release;
+  const blocked = new Promise((resolve) => { release = resolve; });
+  const calls = [];
+  f.assistant.llm = {
+    available: async () => true,
+    judgeHarvest: async (input) => {
+      calls.push(input.reply);
+      if (calls.length === 1) await blocked;
+      return verifiedJudgement;
+    },
+  };
+  const load = (candidates = threads, allowHarvestAi = true) => f.assistant.readThreadEvidence(candidates, { allowHarvestAi });
+  f.setNow(ASSISTANT_NOW + 10_000);
+  await load(threads, false);
+  await load([historical]);
+  assert.equal(calls.length, 0);
+  await load();
+  assert.equal(calls.length, 1);
+  f.setNow(ASSISTANT_NOW + 50_000);
+  await Promise.all([load(), load(), load()]);
+  assert.equal(calls.length, 1);
+  release();
+  const storedCount = async () => Object.keys(await f.assistant.store.read("harvest-judgments")).length;
+  assert.ok(await waitFor(async () => await storedCount() === 1));
+
+  for (let i = 2; i <= 6; i++) {
+    f.setNow(ASSISTANT_NOW + 50_000 + (i - 2) * 30_000);
+    await load();
+    assert.ok(await waitFor(async () => await storedCount() === i));
+    await load();
+    assert.equal(calls.length, i);
+  }
+  f.setNow(ASSISTANT_NOW + 3_600_000);
+  await load();
+  assert.equal(calls.length, 6);
+  f.setNow(ASSISTANT_NOW + 3_610_000);
+  await load();
+  assert.ok(await waitFor(async () => await storedCount() === 7));
+  assert.equal(new Set(calls).size, 7);
+});
+
+test("后台验收收到 429、rate_limit 或 cooldown 时全局熔断 30 分钟", async (t) => {
+  for (const failure of [Object.assign(new Error("RESOURCE_EXHAUSTED"), { status: 429 }), new Error("rate_limit"), new Error("cooldown")]) {
+    const f = await fixture(t, { env: { AGENT_CONTROL_BG_HARVEST_AI: "1" } });
+    const [older, newer] = seedRecentJudgeThreads(f, 2);
+    let calls = 0;
+    let rejected;
+    f.assistant.llm = new AssistantLLM({
+      dataDir: f.dataDir,
+      now: () => ASSISTANT_NOW,
+      completeImpl: async () => {
+        if (++calls === 1) {
+          rejected = true;
+          throw failure;
+        }
+        return JSON.stringify(verifiedJudgement);
+      },
+    });
+    const load = (threads) => f.assistant.readThreadEvidence(threads, { allowHarvestAi: true });
+    f.setNow(ASSISTANT_NOW + 3000);
+    await load([newer]);
+    assert.ok(await waitFor(() => rejected));
+    f.setNow(ASSISTANT_NOW + 30 * 60_000 + 2999);
+    await load([older]);
+    assert.equal(calls, 1);
+    f.setNow(ASSISTANT_NOW + 30 * 60_000 + 3000);
+    await load([older]);
+    assert.ok(await waitFor(() => calls === 2));
+    assert.ok(await waitFor(async () => Object.keys(await f.assistant.store.read("harvest-judgments")).length === 1));
+  }
+});
+
+test("钉成工单：模型起草目标与验收标准，幂等；验收标准进判定，未逐条满足不亮金；续做走 goal", async (t) => {
+  const f = await fixture(t, { env: { AGENT_CONTROL_BG_HARVEST_AI: "1" } });
+  f.threads[3].updatedAt = ASSISTANT_NOW / 1000 + 1;
+  f.setNow(ASSISTANT_NOW + 2000);
   const judged = [];
   f.assistant.llm = new AssistantLLM({ dataDir: f.dataDir, config: { enabled: true }, now: () => ASSISTANT_NOW, completeImpl: async (input) => {
     const payload = JSON.parse(input.prompt);
@@ -381,7 +485,7 @@ test("钉成工单：模型起草目标与验收标准，幂等；验收标准�
   assert.equal(ticket.topicId, "line-3");
   assert.equal((await f.assistant.createTicket({ threadId: thread.id })).existed, true);
   const overview = await waitFor(async () => {
-    const o = await f.overview.getOverview();
+    const o = await f.overview.getOverview({ trigger: "open" });
     return o.assistantTickets?.[0]?.state === "missing" ? o : null;
   });
   assert.ok(overview, "带验收标准的判定应回写到工单状态");
@@ -390,9 +494,10 @@ test("钉成工单：模型起草目标与验收标准，幂等；验收标准�
   assert.equal(allTopics(overview)[3].assistantSignals.cards.find((c) => c.type === "harvest"), undefined, "验收标准没满足就不亮金");
   // Editing the criteria re-judges against the new list.
   await f.assistant.updateTicket(ticket.id, { criteria: "能导出 CSV" });
-  assert.ok(await waitFor(async () => { await f.overview.getOverview(); return judged.some((p) => p.criteria?.[0] === "能导出 CSV"); }));
+  f.setNow(ASSISTANT_NOW + 33_000);
+  assert.ok(await waitFor(async () => { await f.overview.getOverview({ trigger: "open" }); return judged.some((p) => p.criteria?.[0] === "能导出 CSV"); }));
   // Continuing a ticket card carries goal and criteria and runs as a goal.
-  f.setNow(ASSISTANT_NOW + 3 * 86400000);
+  f.setNow(ASSISTANT_NOW + 3 * 86400000 + 2000);
   const stale = await f.overview.getOverview();
   const card = allTopics(stale)[3].assistantSignals.cards.find((c) => c.id === `ruin:ticket:${ticket.id}`);
   assert.ok(card, "停了 3 天的工单重新浮出");
@@ -653,7 +758,9 @@ test("精准跳转链接提取：回复点名具体会话（含无 refs 兜底�
 });
 
 test("后台验收判定携带 background=true 隔离交互队列，外部 signal 可中止 ask()", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, { env: { AGENT_CONTROL_BG_HARVEST_AI: "1" } });
+  f.threads[2].updatedAt = ASSISTANT_NOW / 1000 + 1;
+  f.setNow(ASSISTANT_NOW + 2000);
   const bgFlags = [];
   let resolveChatEntered;
   const chatEntered = new Promise((resolve) => { resolveChatEntered = resolve; });
@@ -670,7 +777,7 @@ test("后台验收判定携带 background=true 隔离交互队列，外部 signa
       return JSON.stringify({ reply: "延迟回答", spokenReply: "延迟回答", intent: "chat", action: {} });
     },
   });
-  await f.overview.getOverview();
+  await f.overview.getOverview({ trigger: "open" });
   await waitFor(async () => bgFlags.some((x) => x.isJudge));
   assert.equal(bgFlags.find((x) => x.isJudge)?.background, true);
 

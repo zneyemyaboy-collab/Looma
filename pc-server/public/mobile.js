@@ -1,3 +1,5 @@
+import { bindMobileRealtime } from "./mobile-realtime.js";
+
 const ALLOWED_PROVIDERS = new Set(["codex", "antigravity", "deepseek"]);
 
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i;
@@ -208,7 +210,6 @@ const state = {
   pendingReloadAfterFlight: false,
   lockConflict: null,
   sseConnected: false,
-  es: null,
   newProvider: "codex",
   newModel: "",
   newEffort: "",
@@ -5233,7 +5234,7 @@ function hydrateCachedThreads() {
   return false;
 }
 
-async function refreshThreads() {
+async function refreshThreads({ silent = false } = {}) {
   try {
     if (!state.profiles.length) {
       void apiGet("/health").then((h) => {
@@ -5265,14 +5266,14 @@ async function refreshThreads() {
       }
     }
   } catch (err) {
-    showToast(`刷新任务失败：${err.message}`);
+    if (!silent) showToast(`刷新任务失败：${err.message}`);
   }
 }
 
 function scheduleRefreshThreads(delayMs = 450) {
   clearTimeout(refreshListTimer);
   refreshListTimer = setTimeout(() => {
-    void refreshThreads();
+    void refreshThreads({ silent: true });
   }, delayMs);
 }
 
@@ -7273,7 +7274,6 @@ async function consumeNativeSharedPayload() {
   showToast(`已接收系统分享的${summary.join("与")}`, 2600);
 }
 
-let sseReconnectTimer = null;
 let activityPollTimer = null;
 let activityPollInFlight = false;
 let activityPollTick = 0;
@@ -7421,7 +7421,7 @@ function startLiveActivityPolling() {
         }
       } else if (!targetId && activityPollTick % 5 === 0) {
         // 首页任务清单：静默保持列表最新状态
-        void refreshThreads();
+        void refreshThreads({ silent: true });
       }
     } catch {
       // 忽略单次心跳网络抖动
@@ -7432,33 +7432,8 @@ function startLiveActivityPolling() {
 }
 
 /* SSE 实时流监听 */
-function connectSse() {
-  clearTimeout(sseReconnectTimer);
-  if (state.es) {
-    try { state.es.close(); } catch {}
-  }
-  const es = new EventSource("/api/events");
-  state.es = es;
-
-  es.addEventListener("open", () => {
-    state.sseConnected = true;
-    setConnDot("online");
-  });
-
-  es.addEventListener("error", () => {
-    state.sseConnected = false;
-    setConnDot("error");
-    if (es.readyState === EventSource.CLOSED) {
-      clearTimeout(sseReconnectTimer);
-      sseReconnectTimer = setTimeout(() => {
-        if (document.visibilityState !== "hidden") connectSse();
-      }, 2500);
-    }
-  });
-
-  es.addEventListener("ready", (ev) => {
-    state.sseConnected = true;
-    setConnDot("online");
+function bindSseEvents(listen) {
+  listen("ready", (ev) => {
     try {
       const data = JSON.parse(ev.data || "{}");
       if (Array.isArray(data.pendingRequests)) {
@@ -7486,14 +7461,14 @@ function connectSse() {
     }
   });
 
-  es.addEventListener("mobile_notice", (ev) => {
+  listen("mobile_notice", (ev) => {
     try {
       const { notice } = JSON.parse(ev.data || "{}");
       if (notice) deliverMobileNotice(notice, { force: notice.kind === "test" });
     } catch {}
   });
 
-  es.addEventListener("notification_config_updated", (ev) => {
+  listen("notification_config_updated", (ev) => {
     try {
       const { config } = JSON.parse(ev.data || "{}");
       if (config) {
@@ -7506,7 +7481,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("wechat_inbox_item", (ev) => {
+  listen("wechat_inbox_item", (ev) => {
     try {
       const data = JSON.parse(ev.data || "{}");
       if (data.config) state.wxConfig = { ...state.wxConfig, ...data.config };
@@ -7519,7 +7494,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("wechat_inbox_config", (ev) => {
+  listen("wechat_inbox_config", (ev) => {
     try {
       const { config } = JSON.parse(ev.data || "{}");
       if (config) {
@@ -7529,7 +7504,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("wechat_capture_progress", (ev) => {
+  listen("wechat_capture_progress", (ev) => {
     try {
       const prog = JSON.parse(ev.data || "{}");
       if (prog?.active) {
@@ -7538,7 +7513,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("human_verify_created", (ev) => {
+  listen("human_verify_created", (ev) => {
     try {
       const data = JSON.parse(ev.data || "{}");
       deliverMobileNotice({
@@ -7555,7 +7530,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("profile_auth_updated", (ev) => {
+  listen("profile_auth_updated", (ev) => {
     try {
       const data = JSON.parse(ev.data || "{}");
       if (data.success === false) {
@@ -7573,21 +7548,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("host_offline", () => {
-    state.sseConnected = false;
-    setConnDot("error");
-    showToast("电脑连接暂时中断，等待重连…");
-    deliverMobileNotice({
-      kind: "model_issue",
-      severity: "urgent",
-      title: "电脑端连接暂时中断 · Looma",
-      body: "正在自动重连，如长时间未恢复请检查电脑端服务或切换线路",
-      dedupeKey: `host_offline:${Math.floor(Date.now() / 120_000)}`,
-      createdAtMs: Date.now(),
-    });
-  });
-
-  es.addEventListener("thread_prefs_updated", (ev) => {
+  listen("thread_prefs_updated", (ev) => {
     try {
       const { threadId, prefs } = JSON.parse(ev.data || "{}");
       if (state.activeThread?.id === threadId && prefs) {
@@ -7599,7 +7560,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("server_request", (ev) => {
+  listen("server_request", (ev) => {
     try {
       const { request } = JSON.parse(ev.data || "{}");
       if (!request?.id) return;
@@ -7617,7 +7578,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("server_request_resolved", (ev) => {
+  listen("server_request_resolved", (ev) => {
     try {
       const { requestId } = JSON.parse(ev.data || "{}");
       state.pendingRequests = state.pendingRequests.filter((r) => r.id !== requestId);
@@ -7627,7 +7588,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("queued_turn_event", (ev) => {
+  listen("queued_turn_event", (ev) => {
     try {
       const data = JSON.parse(ev.data || "{}");
       if (data.threadId === state.activeThreadId && Array.isArray(data.queuedTurns)) {
@@ -7651,7 +7612,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("thread_renamed", (ev) => {
+  listen("thread_renamed", (ev) => {
     try {
       const { threadId, name } = JSON.parse(ev.data || "{}");
       const target = state.threads.find((t) => t.id === threadId);
@@ -7664,7 +7625,7 @@ function connectSse() {
     } catch {}
   });
 
-  es.addEventListener("provider_event", (ev) => {
+  listen("provider_event", (ev) => {
     let evt;
     try {
       evt = JSON.parse(ev.data || "{}");
@@ -8782,10 +8743,6 @@ function bindEvents() {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       void consumeNativeSharedPayload();
-      void refreshThreads();
-      void refreshQuotas();
-      if (state.activeThreadId) void loadActiveThread(state.activeThreadId, { silent: true });
-      if (!state.sseConnected) connectSse();
       if (state.notifyServerSupported && state.notifyPrefs.enabled && state.lastNoticePollMs > 0) {
         void apiGet(`/api/notifications/history?since=${state.lastNoticePollMs}&limit=8`)
           .then((res) => {
@@ -8817,7 +8774,44 @@ async function boot() {
   initNotifications();
   const hadCache = hydrateCachedThreads();
   if (!hadCache) ensureMobiusLoaderLoop();
-  connectSse();
+  const connectionBase = window.location.pathname.match(/^\/i\/[^/]+(?=\/|$)/)?.[0] || "";
+  bindMobileRealtime({
+    document,
+    window,
+    connect: () => new EventSource(connectionBase + "/api/events"),
+    probe: async () => {
+      const abort = new AbortController();
+      const deadline = setTimeout(() => abort.abort(), 3_000);
+      try {
+        const response = await fetch(connectionBase + "/health?lite=1", { cache: "no-store", signal: abort.signal });
+        if (!response.ok) return null;
+        const health = await response.json();
+        return health?.ok && health.service === "agent-control" ? health : null;
+      } finally {
+        clearTimeout(deadline);
+      }
+    },
+    bindEvents: bindSseEvents,
+    onState: (status) => {
+      state.sseConnected = status === "online";
+      setConnDot(status);
+    },
+    onSync: () => {
+      scheduleRefreshThreads(100);
+      void refreshQuotas();
+      if (state.activeThreadId) scheduleActiveThreadReload(150, { force: true });
+    },
+    onOffline: () => {
+      deliverMobileNotice({
+        kind: "model_issue",
+        severity: "urgent",
+        title: "电脑端连接暂时中断 · Looma",
+        body: "正在自动重连，如长时间未恢复请检查电脑端服务或切换线路",
+        dedupeKey: "host_offline:" + Math.floor(Date.now() / 120_000),
+        createdAtMs: Date.now(),
+      });
+    },
+  });
   startLiveActivityPolling();
   void consumeNativeSharedPayload();
   void syncWeChatInboxFromServer();
@@ -8827,11 +8821,11 @@ async function boot() {
   void refreshQuotas();
   if (initialThread) {
     history.replaceState({ view: "chat", threadId: initialThread }, "", `/m?thread=${encodeURIComponent(initialThread)}`);
-    void refreshThreads();
+    void refreshThreads({ silent: true });
     await openThread(initialThread, { pushState: false });
   } else {
     history.replaceState({ view: "home" }, "", "/m");
-    await refreshThreads();
+    await refreshThreads({ silent: true });
   }
 }
 

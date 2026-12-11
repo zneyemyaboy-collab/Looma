@@ -1,6 +1,6 @@
 # 手机远程与固定链接全方案指南
 
-RemoDeck（原 Agent Control）支持 **4 种远程访问方式**，默认推荐使用 **一键免费隧道（Cloudflare Quick Tunnel）**，零门槛 5 秒上手；如果你需要 **永久不变的固定 URL**（把网页添加到手机桌面、电脑重启后无需重新扫码），可以按需选择下面的 **Tailscale Funnel**、**Cloudflare Named Tunnel** 或 **Sealos / Docker 一键容器**。
+RemoDeck（原 Agent Control）支持四种公网访问方式。已有可用固定线路时优先走固定线路，临时外出也能使用 Cloudflare Quick Tunnel。希望在电脑重启后继续使用同一手机地址，可选择 Tailscale Funnel、Cloudflare Named Tunnel 或自托管中继。
 
 ---
 
@@ -27,24 +27,25 @@ RemoDeck（原 Agent Control）支持 **4 种远程访问方式**，默认推荐
    - Linux：`curl -fsSL https://tailscale.com/install.sh | sh && sudo tailscale up`。
 2. **开启 MagicDNS、HTTPS 与 Funnel 权限**（仅首次需要）：
    - 登录 [Tailscale Admin Console → DNS](https://login.tailscale.com/admin/dns)，开启 **MagicDNS** 与 **HTTPS Certificates**；
-   - 在控制台「手机远程 → 固定链接隧道 → Tailscale Funnel」点击 **「一键开启 Tailscale Funnel」**（或在终端执行 `tailscale funnel --bg 43310`）。如果 Tailnet 尚未开通 Funnel ACL，控制台会直接给出一条官方授权链接，点开确认一次后重试即可。
+   - Windows 可在仓库根目录运行 `.\scripts\setup-stable-tunnel.ps1 -Mode Tailscale`。脚本验证当前服务、启用 Funnel、从 HTTPS 公网端探活并保存固定地址。其他平台可在控制台「手机远程 → 固定链接隧道 → Tailscale Funnel」点击「一键开启 Tailscale Funnel」。首次开通在 [Tailscale 管理后台](https://login.tailscale.com/admin) 确认 Funnel 权限。[Tailscale Funnel CLI 文档](https://tailscale.com/docs/reference/tailscale-cli/funnel)
 3. **扫码绑定**：
    - 开启后会自动生成带鉴权码的二维码（`https://你的设备名.tailxxxx.ts.net/connect/...`），手机相机扫一次即可；以后即使电脑重启，`tailscale funnel --bg` 也会由 Tailscale 后台继续托管同一固定域名。
 
 ---
 
-## 三、方案 3：Cloudflare Named Tunnel（0 元固定隧道 · 需自备域名）
+## 三、方案 3：Cloudflare Named Tunnel（固定域名）
 
-如果你名下已有任意一个托管在 Cloudflare DNS 的域名（例如 `yourdomain.com`），可以使用官方 **Named Tunnel**（完全免费且不限时）：
+1. 在 [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) 中创建 Cloudflare Tunnel，添加公开主机名，并把 HTTP 源站设为 `127.0.0.1:43310`。确保本机已安装 `cloudflared`。[Cloudflare 设置文档](https://developers.cloudflare.com/tunnel/get-started/)
+2. Windows 从仓库根目录运行 `.\scripts\setup-stable-tunnel.ps1 -Mode Cloudflare -PublicUrl https://looma.example.com`，把示例域名换为自己的公网域名，按提示粘贴连接器令牌。脚本用独立连接器验证公网，成功后保存 `fixedPublicUrl`，并把连接器令牌存入当前 Windows 用户的 `CLOUDFLARED_TUNNEL_TOKEN` 环境变量。Looma 从自己的进程环境接收该变量，并仅通过 `TUNNEL_TOKEN` 子进程环境传给 `cloudflared`。[Cloudflare 运行参数](https://developers.cloudflare.com/tunnel/reference/run-parameters/#token)
+3. Windows 新配置在下次正式启动时接管。通过本机「手机远程 → 固定链接隧道」查看配对二维码。已有外部连接器的用户可在这个界面直接保存固定公网地址。其他平台可在 Looma 启动环境提供 `CLOUDFLARED_TUNNEL_TOKEN`，并通过本机界面保存地址或设置 `AGENT_CONTROL_FIXED_PUBLIC_URL`。
 
-1. 登录 [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) → **Networks → Tunnels → Create a tunnel**（选择 **Cloudflared**）。
-2. 复制页面给出的 `cloudflared service install <TOKEN>` 命令，在本机终端执行一次即可注册为系统常驻服务（若尚未安装 `cloudflared`，macOS 先 `brew install cloudflared`，Windows 先 `winget install --id Cloudflare.cloudflared`）。
-3. 在同一个 Tunnel 的 **Public Hostname** 标签页添加一条路由：
-   - **Subdomain / Domain**：例如 `agent.yourdomain.com`
-   - **Service Type**：`HTTP`
-   - **URL**：`127.0.0.1:43310`（不要填 `https`）
-4. 打开 Agent Control 左上角 **「手机远程 → 固定链接隧道」**，在「固定公网地址」填入 `https://agent.yourdomain.com`，点击 **「生成固定链接配对二维码」** 即可扫码接入。
-   - 若怀疑手机链接泄露，随时点击 **「重置二维码」**，已配对旧手机会立即失效。
+### 启动选线与公网自愈
+
+启用 `AGENT_CONTROL_AUTO_TUNNEL=1` 后，Looma 先检查已配置的固定公网地址或已就绪的 Tailscale Funnel。只有公网 `/health?lite=1` 的启动标识与本机一致时才采用该线路。若设置了连接器令牌且固定域名尚未就绪，Looma 会在尝试临时隧道前启动 Cloudflare Named Tunnel。Windows 可运行 `.\scripts\setup-stable-tunnel.ps1 -Mode Check -PublicUrl https://looma.example.com` 复核当前公网连通性。
+
+临时 Cloudflare 线路默认先走 HTTP/2，失败后依次尝试去除进程的代理环境变量并使用 IPv4，以及切换传输协议。必要时会降级到 Pinggy 或 localhost.run。用 `AGENT_CONTROL_TUNNEL_SSH_FALLBACK=0` 可关闭 SSH 降级。Pinggy 免费线路最多维持 60 分钟，Looma 每 10 分钟探测优先线路，只有探活通过后才切换。[Pinggy 免费线路说明](https://pinggy.io/)
+
+公网默认每 30 秒探活，连续失败三次自动重建。设置 `AGENT_CONTROL_TUNNEL_AUTO_RECONNECT=0` 可关闭自动重建和优先线路回切。`/api/tunnel` 提供当前提供商、健康状态、临时线路期限、重连次数和最近失败原因。Cloudflare Quick Tunnel 官方不支持 SSE，需持续接收实时事件时请选择固定线路。[Cloudflare Quick Tunnel 限制](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/#limitations)
 
 ---
 

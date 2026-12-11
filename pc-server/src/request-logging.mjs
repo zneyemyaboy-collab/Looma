@@ -1,3 +1,5 @@
+import { redactLogText } from "./log-redaction.mjs";
+
 export function logRequestError(context, error, {
   now = Date.now,
   write = (line) => process.stderr.write(line),
@@ -9,17 +11,17 @@ export function logRequestError(context, error, {
     event: "request_failed",
     requestId: context.requestId,
     method: context.method,
-    path: context.path,
-    threadId: context.threadId || null,
-    provider: context.provider || null,
-    profileId: context.profileId || null,
+    path: redactLogText(context.path),
+    threadId: redactLogText(context.threadId) || null,
+    provider: redactLogText(context.provider) || null,
+    profileId: redactLogText(context.profileId) || null,
     status: Number(error?.status) || 500,
     durationMs: Math.max(0, finishedAt - context.startedAt),
     error: {
-      name: error?.name || "Error",
-      code: error?.code || null,
-      message: error?.message || "Agent Control 请求失败",
-      stack: error?.stack || null,
+      name: redactLogText(error?.name) || "Error",
+      code: redactLogText(error?.code) || null,
+      message: redactLogText(error?.message) || "Agent Control 请求失败",
+      stack: redactLogText(error?.stack) || null,
     },
   };
   write(`${JSON.stringify(entry)}\n`);

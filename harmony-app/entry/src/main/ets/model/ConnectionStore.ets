@@ -160,6 +160,26 @@ export class ConnectionStore {
     }
   }
 
+  getLineId(profileId: string): string {
+    try {
+      return (this.pref?.getSync('line_id_' + profileId, '') as string) || '';
+    } catch {
+      return '';
+    }
+  }
+
+  rememberLineId(profileId: string, lineId: string): void {
+    if (this.pref === null || this.getLineId(profileId) === lineId) {
+      return;
+    }
+    try {
+      this.pref.putSync('line_id_' + profileId, lineId);
+      this.pref.flush().catch(() => {});
+    } catch {
+      // A later successful probe can retry saving the identity.
+    }
+  }
+
   getActiveProfileId(): string {
     if (this.pref === null) {
       return '';

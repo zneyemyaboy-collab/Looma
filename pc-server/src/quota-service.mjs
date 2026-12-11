@@ -414,6 +414,7 @@ export class QuotaService {
   #codexQuotaReader;
   #claudeQuotaReader;
   #antigravityDaemonReader;
+  #strictOfficialAcp;
   #ttlMs;
   #nowFn;
   #cache = null;
@@ -437,6 +438,7 @@ export class QuotaService {
     this.#codexQuotaReader = codexQuotaReader;
     this.#claudeQuotaReader = claudeQuotaReader;
     this.#antigravityDaemonReader = antigravityDaemonReader;
+    this.#strictOfficialAcp = String(env.AGENT_CONTROL_STRICT_OFFICIAL_ACP ?? "1").trim() !== "0";
     this.#ttlMs = Math.max(0, Number(ttlMs) || 30_000);
     this.#nowFn = nowFn;
   }
@@ -731,6 +733,7 @@ export class QuotaService {
   }
 
   async #loadAntigravityDaemonStatus() {
+    if (this.#strictOfficialAcp) return null;
     if (typeof this.#antigravityDaemonReader === "function") {
       return this.#antigravityDaemonReader();
     }

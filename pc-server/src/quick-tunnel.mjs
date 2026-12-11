@@ -2,8 +2,11 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { dirname, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
 import { defaultDataDir } from "./instance-identity.mjs";
+import { redactLogText } from "./log-redaction.mjs";
 import {
   cloudflaredInstallHint,
   execFileCrossPlatform,
@@ -179,6 +182,15 @@ export function normalizeFixedPublicUrl(rawUrl) {
   }
   if (parsed.username || parsed.password) {
     throw Object.assign(new Error("固定链接不能包含内嵌账号密码"), { status: 400 });
+  }
+  let pathname;
+  try {
+    pathname = decodeURIComponent(parsed.pathname);
+  } catch {
+    throw Object.assign(new Error("固定链接路径无效"), { status: 400 });
+  }
+  if (/\/connect(?:\/|$)/i.test(pathname)) {
+    throw Object.assign(new Error("固定链接请填写公网域名地址"), { status: 400 });
   }
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
 }
@@ -622,74 +634,78 @@ export class TunnelAuthGateway {
   }
 }
 
+const FALLBACK_PROVIDERS = new Set(["pinggy", "localhost.run"]);
+const PROXY_ENV_KEYS = new Set(["http_proxy", "https_proxy", "all_proxy", "no_proxy"]);
+const PINGGY_DURATION_MS = 60 * 60_000;
+
+function tunnelError(message, status = 502, code = "tunnel_start_failed") {
+  return Object.assign(new Error(message), { status, code });
+}
+
 export class QuickTunnelManager {
   #targetOrigin;
   #env;
   #platform;
   #authGateway;
+  #token;
   #disabled;
+  #autoReconnect;
+  #discoverTailscale;
   #onStateChange;
+  #onDiagnostic;
+  #fetch;
+  #healthIntervalMs;
+  #healthTimeoutMs;
+  #preferredRetryMs;
+  #retryDelayMs;
   #state;
-  #publicUrl = "";
-  #startedAt = null;
+  #active = null;
   #lastError = "";
-  #child = null;
-  #stopping = false;
-  #closed = false;
-  #wantRunning = false;
-  #autoReconnect = true;
-  #reconnectTimer = null;
-  #reconnectAttempts = 0;
+  #lastFailureReason = "";
+  #failedProbes = 0;
+  #nextPreferredProbe = 0;
+  #reconnectCount = 0;
+  #consecutiveRetries = 0;
+  #controller = null;
   #startPromise = null;
+  #monitorPromise = null;
+  #stopPromise = null;
+  #monitorTimer = null;
+  #reconnectTimer = null;
 
   constructor({
     targetOrigin = "",
     env = process.env,
     platform = process.platform,
     authGateway = null,
+    tunnelToken = env?.CLOUDFLARED_TUNNEL_TOKEN,
     disabled = false,
-    autoReconnect = undefined,
+    autoReconnect,
+    discoverTailscale = async () => "",
     onStateChange = () => {},
+    onDiagnostic = () => {},
+    fetchImpl = globalThis.fetch,
+    healthIntervalMs = 30_000,
+    healthTimeoutMs = 4_000,
+    preferredRetryMs = 10 * 60_000,
+    retryDelayMs = 3_000,
   } = {}) {
-    this.#targetOrigin = String(targetOrigin || "").trim().replace(/\/+$/, "");
-    this.#env = env;
+    this.setTargetOrigin(targetOrigin);
+    this.#env = Object.fromEntries(Object.entries(env || {}).filter(([key]) => !/^((cloudflared_)?tunnel_token)$/i.test(key)));
+    this.#token = String(tunnelToken || "").trim();
     this.#platform = platform;
     this.#authGateway = authGateway;
     this.#disabled = Boolean(disabled);
-    const envReconnect = String(env?.AGENT_CONTROL_TUNNEL_AUTO_RECONNECT ?? "1").trim().toLowerCase();
-    this.#autoReconnect = autoReconnect !== undefined
-      ? Boolean(autoReconnect)
-      : (envReconnect !== "0" && envReconnect !== "false" && envReconnect !== "off");
+    this.#autoReconnect = autoReconnect ?? !/^(0|false|off)$/i.test(String(env?.AGENT_CONTROL_TUNNEL_AUTO_RECONNECT ?? "").trim());
+    this.#discoverTailscale = discoverTailscale;
     this.#onStateChange = onStateChange;
+    this.#onDiagnostic = onDiagnostic;
+    this.#fetch = fetchImpl;
+    this.#healthIntervalMs = healthIntervalMs;
+    this.#healthTimeoutMs = healthTimeoutMs;
+    this.#preferredRetryMs = preferredRetryMs;
+    this.#retryDelayMs = retryDelayMs;
     this.#state = this.#disabled ? "disabled" : "stopped";
-  }
-
-  #clearReconnectTimer() {
-    if (this.#reconnectTimer) {
-      clearTimeout(this.#reconnectTimer);
-      this.#reconnectTimer = null;
-    }
-  }
-
-  #scheduleReconnect(reason = "") {
-    if (!this.#autoReconnect || !this.#wantRunning || this.#stopping || this.#closed || this.#disabled) return;
-    if (this.#reconnectTimer || this.#startPromise) return;
-    const delayMs = Math.min(30_000, 3_000 * (2 ** Math.min(this.#reconnectAttempts, 4)));
-    this.#reconnectAttempts += 1;
-    const sec = Math.max(1, Math.round(delayMs / 1000));
-    const detail = reason ? `（${reason}）` : "";
-    this.#lastError = `隧道意外断开${detail}，${sec} 秒后自动重连（第 ${this.#reconnectAttempts} 次）...`;
-    this.#emitState();
-    this.#reconnectTimer = setTimeout(() => {
-      this.#reconnectTimer = null;
-      if (!this.#wantRunning || this.#stopping || this.#closed || this.#disabled) return;
-      void this.start().catch((err) => {
-        if (this.#wantRunning && !this.#stopping && !this.#closed) {
-          this.#scheduleReconnect(err?.message || "");
-        }
-      });
-    }, delayMs);
-    this.#reconnectTimer.unref?.();
   }
 
   setTargetOrigin(origin) {
@@ -697,195 +713,308 @@ export class QuickTunnelManager {
   }
 
   statusSnapshot({ includeSecrets = false } = {}) {
-    const installed = Boolean(resolveCloudflaredExecutable(this.#env, { platform: this.#platform }));
+    const { provider = "", publicUrl = "", startedAt = null } = this.#active || {};
     const rawToken = includeSecrets ? (this.#authGateway?.browserToken || "") : "";
-    const pairUrl = (includeSecrets && this.#publicUrl && rawToken)
-      ? `${this.#publicUrl}/connect/${encodeURIComponent(rawToken)}`
-      : "";
     return {
       disabled: this.#disabled,
-      installed,
+      installed: Boolean(resolveCloudflaredExecutable(this.#env, { platform: this.#platform })),
       state: this.#state,
-      publicUrl: this.#publicUrl,
-      startedAt: this.#startedAt,
+      provider,
+      publicUrl,
+      startedAt,
+      isEphemeral: provider === "cloudflared" || FALLBACK_PROVIDERS.has(provider),
+      expiresAtHint: provider === "pinggy" ? new Date(startedAt + PINGGY_DURATION_MS).toISOString() : null,
+      reconnectCount: this.#reconnectCount,
+      lastFailureReason: this.#lastFailureReason,
+      healthState: this.#active?.healthState || "unknown",
       lastError: this.#lastError,
       installHint: cloudflaredInstallHint(this.#platform),
-      pairUrl,
+      pairUrl: publicUrl && rawToken ? publicUrl + "/connect/" + encodeURIComponent(rawToken) : "",
     };
-  }
-
-  #emitState() {
-    this.#onStateChange(this.statusSnapshot({ includeSecrets: false }));
   }
 
   async status({ includeQr = false, includeSecrets = false } = {}) {
     const base = this.statusSnapshot({ includeSecrets });
-    if (includeQr && includeSecrets && base.pairUrl) {
+    if (includeQr && base.pairUrl) {
       base.qrDataUrl = await QRCode.toDataURL(base.pairUrl, { margin: 1, width: 260 });
     }
     return base;
   }
 
-  async #terminateChild(child = this.#child) {
-    if (!child) return;
-    if (child.exitCode !== null || child.signalCode !== null) {
-      if (this.#child === child) this.#child = null;
-      return;
-    }
-    await new Promise((resolveExit) => {
-      let finished = false;
-      const done = () => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(killTimer);
-        if (this.#child === child) this.#child = null;
-        resolveExit();
-      };
-      const killTimer = setTimeout(() => {
-        killProcessTreeCrossPlatform(child, { signal: "SIGKILL", platform: this.#platform });
-        done();
-      }, 1500);
-      killTimer.unref?.();
-      child.once("close", done);
-      child.once("error", done);
-      try {
-        killProcessTreeCrossPlatform(child, { signal: "SIGTERM", platform: this.#platform });
-      } catch {
-        done();
-      }
-    });
+  #emitState() {
+    this.#onStateChange(this.statusSnapshot());
   }
 
-  async #runTunnelAttempt(binPath, args, { waitReadyMs = 25_000, providerLabel = "cloudflared", extraEnv = null } = {}) {
-    if (this.#child) {
-      this.#stopping = true;
-      await this.#terminateChild(this.#child);
+  #redact(value) {
+    let text = String(value ?? "");
+    for (const secret of [this.#token, this.#authGateway?.browserToken]) {
+      if (secret) text = text.replaceAll(secret, "[redacted]");
+    }
+    return redactLogText(text).replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 1800);
+  }
+
+  #log(message) {
+    this.#onDiagnostic("[" + new Date().toISOString() + "][tunnel] " + this.#redact(message));
+  }
+
+  #failure(provider, reason) {
+    this.#lastFailureReason = this.#redact(provider + ": " + reason);
+    this.#log(this.#lastFailureReason);
+  }
+
+  async #health(baseUrl, signal) {
+    try {
+      const response = await this.#fetch(baseUrl + "/health?lite=1", {
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.any([signal, AbortSignal.timeout(this.#healthTimeoutMs)]),
+      });
+      if (!response.ok) {
+        await response.body?.cancel();
+        return { reason: "HTTP " + response.status };
+      }
+      const body = await response.json();
+      if (body?.ok === true && body.service === "agent-control" && typeof body.bootId === "string" && body.bootId) {
+        return { bootId: body.bootId };
+      }
+      return { reason: "未返回有效的 Looma 启动标识" };
+    } catch (err) {
+      signal.throwIfAborted();
+      return { reason: err?.name === "TimeoutError" ? "探活超时" : (err?.message || "健康请求失败") };
+    }
+  }
+
+  async #publicHealth(publicUrl, local, signal) {
+    const remote = await this.#health(publicUrl, signal);
+    if (remote.reason) return remote.reason;
+    return remote.bootId === local.bootId ? "" : "公网返回了其他 Looma 实例";
+  }
+
+  async #activate(candidate) {
+    const previous = this.#active;
+    this.#active = { healthState: "checking", ...candidate, startedAt: Date.now() };
+    this.#state = "running";
+    this.#lastError = "";
+    this.#failedProbes = 0;
+    this.#nextPreferredProbe = Date.now() + this.#preferredRetryMs;
+    this.#consecutiveRetries = 0;
+    this.#log(previous ? "切换 " + previous.provider + " -> " + candidate.provider : "启用 " + candidate.provider);
+    this.#emitState();
+    this.#scheduleMonitor();
+    if (previous?.connection) await this.#terminateChild(previous.connection);
+  }
+
+  #scheduleMonitor() {
+    if (!this.#controller || this.#controller.signal.aborted || !this.#active || this.#monitorTimer || this.#monitorPromise) return;
+    const { signal } = this.#controller;
+    this.#monitorTimer = setTimeout(() => {
+      this.#monitorTimer = null;
+      this.#monitorPromise = this.#monitor(signal).catch((err) => {
+        if (!signal.aborted) this.#log("探活异常: " + (err?.message || err));
+      }).finally(() => {
+        this.#monitorPromise = null;
+        this.#scheduleMonitor();
+      });
+    }, this.#healthIntervalMs);
+    this.#monitorTimer.unref?.();
+  }
+
+  async #monitor(signal) {
+    const active = this.#active;
+    if (!active || signal.aborted) return;
+    const local = await this.#health(this.#targetOrigin, signal);
+    if (local.reason) return;
+    const reason = await this.#publicHealth(active.publicUrl, local, signal);
+    if (active !== this.#active || signal.aborted) return;
+    if (reason) {
+      this.#failedProbes += 1;
+      this.#failure(active.provider, "公网探活失败 " + this.#failedProbes + "/3: " + reason);
+      active.healthState = "degraded";
+      this.#emitState();
+      if (this.#failedProbes >= 3) {
+        this.#markDisconnected(active, "连续 3 次公网探活失败: " + reason);
+        if (active.connection) await this.#terminateChild(active.connection);
+        return;
+      }
+    } else if (active.healthState !== "healthy") {
+      if (this.#failedProbes) this.#log(active.provider + " 公网探活恢复");
+      this.#failedProbes = 0;
+      active.healthState = "healthy";
+      this.#emitState();
     }
 
-    this.#stopping = false;
-    this.#state = "starting";
-    this.#publicUrl = "";
-    this.#startedAt = null;
-    this.#lastError = "";
+    if (this.#autoReconnect && FALLBACK_PROVIDERS.has(active.provider) && Date.now() >= this.#nextPreferredProbe) {
+      this.#nextPreferredProbe = Date.now() + this.#preferredRetryMs;
+      this.#log(active.provider + " 保持在线，探测固定线路及 cloudflared");
+      const candidate = await this.#selectCandidate(15_000, signal, { preferredOnly: true, local });
+      if (!candidate) return;
+      if (signal.aborted || this.#active !== active || candidate.connection?.ended) {
+        if (candidate.connection) await this.#terminateChild(candidate.connection);
+        return;
+      }
+      this.#reconnectCount += 1;
+      await this.#activate(candidate);
+    }
+  }
+
+  #markDisconnected(active, reason) {
+    if (this.#active !== active) return;
+    this.#active = null;
+    this.#state = "error";
+    this.#failure(active.provider, reason);
+    this.#lastError = this.#lastFailureReason;
     this.#emitState();
+    this.#scheduleReconnect();
+  }
 
-    const child = spawnCrossPlatform(binPath, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: extraEnv ? { ...this.#env, ...extraEnv } : this.#env,
-    }, { platform: this.#platform });
-    this.#child = child;
+  #scheduleReconnect() {
+    if (!this.#autoReconnect || !this.#controller || this.#controller.signal.aborted || this.#reconnectTimer) return;
+    const { signal } = this.#controller;
+    const delay = Math.min(30_000, this.#retryDelayMs * (2 ** Math.min(this.#consecutiveRetries, 4)));
+    this.#consecutiveRetries += 1;
+    this.#reconnectTimer = setTimeout(() => {
+      this.#reconnectTimer = null;
+      if (signal.aborted || this.#active || this.#startPromise) return;
+      this.#reconnectCount += 1;
+      void this.start({ includeSecrets: false }).catch(() => {});
+    }, delay);
+    this.#reconnectTimer.unref?.();
+    this.#log("约 " + Math.round(delay / 1000) + " 秒后自动重连");
+  }
 
-    const tailLines = [];
-    let lineRemainder = "";
-    await new Promise((resolveReady, rejectReady) => {
-      let settled = false;
-      let candidateUrl = "";
-      let registered = false;
-      const failStart = (message, status = 502, code = "tunnel_start_failed") => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(readyTimer);
-        rejectReady(Object.assign(new Error(message), { status, code }));
+  async #terminateChild(connection) {
+    const { child } = connection;
+    if (connection.ended || child.exitCode !== null || child.signalCode !== null) return;
+    if (connection.stopPromise) return connection.stopPromise;
+    connection.stopPromise = new Promise((done) => {
+      const finish = () => {
+        clearTimeout(timer);
+        child.off("close", finish);
+        child.off("error", finish);
+        done();
       };
-
-      const readyTimer = setTimeout(() => {
-        const message = candidateUrl
-          ? `${providerLabel} 已分配地址但边缘连接注册超时（请检查网络或代理设置）`
-          : `等待 ${providerLabel} 分配公网地址超时`;
-        this.#stopping = true;
-        this.#state = "error";
-        this.#publicUrl = "";
-        this.#startedAt = null;
-        this.#lastError = message;
-        this.#emitState();
-        void this.#terminateChild(child);
-        failStart(message, 504, "tunnel_timeout");
-      }, waitReadyMs);
-      readyTimer.unref?.();
-
-      const processLine = (rawLine) => {
-        const clean = String(rawLine || "").trim();
-        if (!clean) return;
-        tailLines.push(clean);
-        if (tailLines.length > 16) tailLines.shift();
-        const url = extractQuickTunnelUrl(clean);
-        if (url) candidateUrl = url;
-        if (isTunnelConnectionRegistered(clean)) registered = true;
-        if (candidateUrl && registered && !settled && !this.#stopping && this.#child === child) {
-          settled = true;
-          clearTimeout(readyTimer);
-          this.#state = "running";
-          this.#publicUrl = candidateUrl;
-          this.#startedAt = Date.now();
-          this.#lastError = "";
-          this.#emitState();
-          resolveReady();
-        }
-      };
-
-      const onChunk = (chunk) => {
-        lineRemainder += String(chunk || "");
-        const parts = lineRemainder.split(/\r?\n/);
-        lineRemainder = parts.pop() || "";
-        for (const line of parts) processLine(line);
-        if (lineRemainder && (extractQuickTunnelUrl(lineRemainder) || isTunnelConnectionRegistered(lineRemainder))) {
-          const flushed = lineRemainder;
-          lineRemainder = "";
-          processLine(flushed);
-        }
-      };
-
-      child.stdout?.on("data", onChunk);
-      child.stderr?.on("data", onChunk);
-
-      child.once("error", (err) => {
-        if (lineRemainder) processLine(lineRemainder);
-        if (this.#child === child) this.#child = null;
-        if (this.#stopping) {
-          failStart("隧道已停止", 499, "tunnel_stopped");
-          return;
-        }
-        const wasRunning = settled;
-        const msg = err?.message || `启动 ${providerLabel} 失败`;
-        this.#state = "error";
-        this.#publicUrl = "";
-        this.#startedAt = null;
-        this.#lastError = msg;
-        this.#emitState();
-        failStart(msg);
-        if (wasRunning) {
-          this.#scheduleReconnect(msg);
-        }
-      });
-
-      child.once("close", (code, signal) => {
-        if (lineRemainder) {
-          processLine(lineRemainder);
-          lineRemainder = "";
-        }
-        if (this.#child === child) this.#child = null;
-        if (this.#stopping) {
-          failStart("隧道已停止", 499, "tunnel_stopped");
-          return;
-        }
-        const wasRunning = settled;
-        const diagnostic = tailLines.slice(-4).join(" | ")
-          || `${providerLabel} 异常退出（code=${code ?? "null"}${signal ? `, signal=${signal}` : ""}）`;
-        this.#state = "error";
-        this.#publicUrl = "";
-        this.#startedAt = null;
-        this.#lastError = diagnostic;
-        this.#emitState();
-        failStart(diagnostic);
-        if (wasRunning) {
-          this.#scheduleReconnect(diagnostic);
-        }
-      });
+      const timer = setTimeout(() => {
+        killProcessTreeCrossPlatform(child, { signal: "SIGKILL", platform: this.#platform });
+        finish();
+      }, 1500);
+      child.once("close", finish);
+      child.once("error", finish);
+      killProcessTreeCrossPlatform(child, { signal: "SIGTERM", platform: this.#platform });
     });
+    return connection.stopPromise;
+  }
+
+  async #runAttempt({ bin, args, provider, env, strategy, publicUrl = "" }, waitReadyMs, signal) {
+    signal.throwIfAborted();
+    this.#log("尝试 " + provider + " (" + strategy + ") args=" + JSON.stringify(args));
+    let child;
+    try {
+      child = spawnCrossPlatform(bin, args, { stdio: ["ignore", "pipe", "pipe"], env }, { platform: this.#platform });
+    } catch (err) {
+      throw tunnelError(this.#redact(err?.message || err));
+    }
+    const connection = { child, ended: false };
+    const stderrTail = [];
+    const diagnostic = (reason) => [reason, ...stderrTail.slice(-4)].filter(Boolean).join(" | ");
+    try {
+      const readyUrl = await new Promise((resolveReady, rejectReady) => {
+        let candidateUrl = publicUrl;
+        let registered = false;
+        let ready = false;
+        const fail = (message, status, code) => rejectReady(tunnelError(this.#redact(message), status, code));
+        const onAbort = () => fail("隧道已停止", 499, "tunnel_stopped");
+        const timer = setTimeout(() => {
+          const reason = candidateUrl ? "边缘连接注册超时" : "等待域名分配超时";
+          fail(diagnostic(reason), 504, "tunnel_timeout");
+        }, waitReadyMs);
+        connection.cleanupReadiness = () => {
+          clearTimeout(timer);
+          signal.removeEventListener("abort", onAbort);
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        const onLine = (line, fromStderr) => {
+          if (fromStderr && line.trim()) {
+            stderrTail.push(this.#redact(line).slice(-350));
+            if (stderrTail.length > 4) stderrTail.shift();
+          }
+          if (!ready && !signal.aborted) {
+            if (!publicUrl) candidateUrl = candidateUrl || extractQuickTunnelUrl(line);
+            registered ||= isTunnelConnectionRegistered(line);
+            if (candidateUrl && registered) {
+              let normalized;
+              try {
+                normalized = normalizeFixedPublicUrl(candidateUrl);
+              } catch {
+                fail("隧道提供商返回的地址无效");
+                return;
+              }
+              ready = true;
+              resolveReady(normalized);
+            }
+          }
+        };
+        for (const [stream, isStderr] of [[child.stdout, false], [child.stderr, true]]) {
+          let remainder = "";
+          stream?.setEncoding("utf8");
+          stream?.on("data", (chunk) => {
+            const lines = (remainder + chunk).split(/\r?\n/);
+            remainder = lines.pop().slice(-8192);
+            for (const line of lines) onLine(line, isStderr);
+          });
+          stream?.on("end", () => { if (remainder) onLine(remainder, isStderr); });
+        }
+        const onExit = (reason) => {
+          if (connection.ended) return;
+          connection.ended = true;
+          if (connection.stopPromise || signal.aborted) {
+            onAbort();
+            return;
+          }
+          if (this.#active?.connection === connection) {
+            this.#markDisconnected(this.#active, diagnostic(reason));
+          }
+          fail(diagnostic(reason));
+        };
+        child.once("error", (err) => onExit(err?.message || "无法启动进程"));
+        child.once("close", (code, exitSignal) => onExit("进程退出 " + (exitSignal || code)));
+      });
+      if (connection.ended) throw tunnelError(this.#redact(diagnostic("进程就绪后立即退出")));
+      signal.throwIfAborted();
+      return { provider, publicUrl: readyUrl, connection };
+    } catch (err) {
+      await this.#terminateChild(connection);
+      throw err;
+    } finally {
+      connection.cleanupReadiness?.();
+      delete connection.cleanupReadiness;
+    }
+  }
+
+  #cloudflaredAttempts(bin) {
+    const rawProtocol = String(this.#env.AGENT_CONTROL_CLOUDFLARED_PROTOCOL || "").trim().toLowerCase();
+    const protocol = ["http2", "quic", "auto"].includes(rawProtocol) ? rawProtocol : "http2";
+    const directEnv = Object.fromEntries(Object.entries(this.#env).filter(([key]) => !PROXY_ENV_KEYS.has(key.toLowerCase())));
+    const make = (strategy, env, mode, ipv4 = false) => ({
+      provider: "cloudflared",
+      strategy,
+      bin,
+      env,
+      args: [
+        "tunnel", "--no-autoupdate", ...(ipv4 ? [] : ["--no-prechecks"]), "--protocol", mode,
+        ...(ipv4 ? ["--edge-ip-version", "4"] : []),
+        "--url", this.#targetOrigin,
+      ],
+    });
+    return [
+      make("首选传输 " + protocol + "（保留当前环境）", this.#env, protocol),
+      make("切换 IPv4，清除代理环境变量", directEnv, protocol === "auto" ? "http2" : protocol, true),
+      make("切换传输协议及 IPv4", directEnv, protocol === "quic" ? "http2" : "quic", true),
+    ];
   }
 
   #resolveSshFallbacks() {
-    const sshBin = resolveExecutableCrossPlatform({
+    if (/^(0|false|off)$/i.test(String(this.#env.AGENT_CONTROL_TUNNEL_SSH_FALLBACK || "").trim())) return [];
+    const bin = resolveExecutableCrossPlatform({
       envVar: "SSH_BIN",
       candidates: this.#platform === "win32"
         ? ["C:\\Windows\\System32\\OpenSSH\\ssh.exe"]
@@ -893,177 +1022,204 @@ export class QuickTunnelManager {
       binaryName: "ssh",
       env: this.#env,
       platform: this.#platform,
+      strictExplicit: true,
       preferPath: true,
     });
-    if (!sshBin) return [];
-    let hostPort = "127.0.0.1:43310";
-    try {
-      const parsed = new URL(this.#targetOrigin);
-      const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-      hostPort = `${parsed.hostname}:${port}`;
-    } catch {
-      // Keep default loopback target.
-    }
+    if (!bin) return [];
+    const parsed = new URL(this.#targetOrigin);
+    const hostPort = parsed.hostname + ":" + (parsed.port || (parsed.protocol === "https:" ? "443" : "80"));
     const nullKnownHosts = this.#platform === "win32" ? "NUL" : "/dev/null";
-    const askPassScript = resolve(dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1")), "..", "..", "tools", "empty-askpass.cmd");
-    const fallbacks = [];
-    fallbacks.push({
-      providerLabel: "pinggy.io",
-      binPath: sshBin,
-      args: [
-        "-p", "443",
-        "-T",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", `UserKnownHostsFile=${nullKnownHosts}`,
-        "-o", "PubkeyAuthentication=no",
-        "-o", "ServerAliveInterval=30",
-        "-o", "ExitOnForwardFailure=yes",
-        "-R", `0:${hostPort}`,
-        "qr@free.pinggy.io",
-      ],
-      extraEnv: this.#platform === "win32"
-        ? { SSH_ASKPASS: askPassScript, SSH_ASKPASS_REQUIRE: "force", DISPLAY: "none" }
-        : { SSH_ASKPASS_REQUIRE: "force", DISPLAY: "none" },
-    });
-    fallbacks.push({
-      providerLabel: "localhost.run",
-      binPath: sshBin,
-      args: [
-        "-T",
-        "-o", "StrictHostKeyChecking=no",
-        "-o", `UserKnownHostsFile=${nullKnownHosts}`,
-        "-o", "BatchMode=yes",
-        "-o", "ServerAliveInterval=30",
-        "-o", "ExitOnForwardFailure=yes",
-        "-R", `80:${hostPort}`,
-        "nokey@localhost.run",
-      ],
-      extraEnv: null,
-    });
-    return fallbacks;
+    const askPass = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "tools", "empty-askpass.cmd");
+    const options = ["-T", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=" + nullKnownHosts,
+      "-o", "ServerAliveInterval=30", "-o", "ExitOnForwardFailure=yes"];
+    return [
+      {
+        provider: "pinggy",
+        strategy: "临时 SSH 降级",
+        bin,
+        args: ["-p", "443", ...options, "-o", "PubkeyAuthentication=no", "-R", "0:" + hostPort, "qr@free.pinggy.io"],
+        env: { ...this.#env, ...(this.#platform === "win32" ? { SSH_ASKPASS: askPass } : {}), SSH_ASKPASS_REQUIRE: "force", DISPLAY: "none" },
+      },
+      {
+        provider: "localhost.run",
+        strategy: "临时 SSH 降级",
+        bin,
+        args: [...options, "-o", "BatchMode=yes", "-R", "80:" + hostPort, "nokey@localhost.run"],
+        env: this.#env,
+      },
+    ];
   }
 
-  async start({ waitReadyMs = 25_000 } = {}) {
-    if (this.#disabled) {
-      throw Object.assign(new Error("当前实例禁用了快速隧道"), { status: 400 });
-    }
-    if (!this.#targetOrigin) {
-      throw Object.assign(new Error("本地控制服务地址尚未就绪"), { status: 500 });
-    }
-    if (this.#state === "running" && this.#child && this.#child.exitCode === null && this.#publicUrl) {
-      return this.status({ includeQr: true, includeSecrets: true });
-    }
-    if (this.#startPromise) {
-      await this.#startPromise;
-      return this.status({ includeQr: true, includeSecrets: true });
-    }
-    this.#clearReconnectTimer();
-    this.#closed = false;
-    this.#wantRunning = true;
-
-    const startTask = (async () => {
-      const binPath = resolveCloudflaredExecutable(this.#env, { platform: this.#platform });
-      let primaryErr = null;
-      if (binPath) {
-        // Clash / TUN Fake-IP (198.18.x.x) environments often pass UDP prechecks yet hang QUIC registration (Error 1033);
-        // default to HTTP/2 over TCP and skip UDP prechecks unless overridden via AGENT_CONTROL_CLOUDFLARED_PROTOCOL.
-        const protocol = String(this.#env?.AGENT_CONTROL_CLOUDFLARED_PROTOCOL || "http2").trim().toLowerCase();
-        const cfArgs = [
-          "tunnel",
-          "--no-autoupdate",
-          "--no-prechecks",
-          ...(protocol && protocol !== "auto" ? ["--protocol", protocol] : []),
-          "--url",
-          this.#targetOrigin,
-        ];
-        try {
-          await this.#runTunnelAttempt(binPath, cfArgs, {
-            waitReadyMs,
-            providerLabel: "cloudflared",
-          });
-          return;
-        } catch (err) {
-          primaryErr = err;
-          if (this.#stopping && err?.code === "tunnel_stopped") {
-            throw err;
-          }
-        }
-      }
-
-      for (const fb of this.#resolveSshFallbacks()) {
-        try {
-          await this.#runTunnelAttempt(fb.binPath, fb.args, {
-            waitReadyMs: Math.min(waitReadyMs, 15_000),
-            providerLabel: fb.providerLabel,
-            extraEnv: fb.extraEnv,
-          });
-          return;
-        } catch (err) {
-          primaryErr = err;
-          if (this.#stopping && err?.code === "tunnel_stopped") {
-            throw err;
-          }
-        }
-      }
-
-      if (primaryErr) throw primaryErr;
-      const hint = cloudflaredInstallHint(this.#platform);
-      this.#state = "missing_binary";
-      this.#publicUrl = "";
-      this.#startedAt = null;
-      this.#lastError = `未检测到 cloudflared，请先在终端执行：${hint}`;
-      this.#emitState();
-      throw Object.assign(new Error(this.#lastError), {
-        status: 400,
-        code: "cloudflared_missing",
-      });
-    })();
-
-    this.#startPromise = startTask;
+  async #selectFixed(bin, waitReadyMs, signal, local) {
+    let fixedUrl = "";
     try {
-      await startTask;
-      this.#reconnectAttempts = 0;
-      return this.status({ includeQr: true, includeSecrets: true });
-    } finally {
-      if (this.#startPromise === startTask) {
-        this.#startPromise = null;
+      fixedUrl = normalizeFixedPublicUrl(this.#env.AGENT_CONTROL_FIXED_PUBLIC_URL || this.#authGateway?.fixedPublicUrl);
+    } catch (err) {
+      this.#failure("fixed", err.message);
+    }
+    const tryUrl = async (publicUrl, provider) => {
+      if (!local) local = await this.#health(this.#targetOrigin, signal);
+      this.#log("探测 " + provider + " 是否指向当前 Looma 实例");
+      const reason = local.reason
+        ? "本机探活失败: " + local.reason
+        : await this.#publicHealth(publicUrl, local, signal);
+      if (!reason) return { provider, publicUrl, healthState: "healthy" };
+      this.#failure(provider, reason);
+      return null;
+    };
+
+    if (fixedUrl) {
+      const provider = new URL(fixedUrl).hostname.endsWith(".ts.net") ? "tailscale_funnel" : "fixed";
+      const existing = await tryUrl(fixedUrl, provider);
+      if (existing) return existing;
+      if (provider === "fixed" && this.#token && bin && !local.reason) {
+        const end = Date.now() + waitReadyMs;
+        let candidate;
+        try {
+          candidate = await this.#runAttempt({
+            bin,
+            provider: "fixed",
+            strategy: "Cloudflare Named Tunnel",
+            args: ["tunnel", "--no-autoupdate", "--protocol", "http2", "run"],
+            env: { ...this.#env, TUNNEL_TOKEN: this.#token },
+            publicUrl: fixedUrl,
+          }, waitReadyMs, signal);
+          do {
+            signal.throwIfAborted();
+            if (candidate.connection.ended) throw tunnelError("Named Tunnel 进程在探活期间退出");
+            const reason = await this.#publicHealth(fixedUrl, local, signal);
+            if (!reason) return { ...candidate, healthState: "healthy" };
+            if (Date.now() >= end) throw tunnelError(reason);
+            await sleep(Math.min(end - Date.now(), 1_000), undefined, { signal });
+          } while (true);
+        } catch (err) {
+          if (candidate) await this.#terminateChild(candidate.connection);
+          signal.throwIfAborted();
+          this.#failure("fixed", err?.message || err);
+        }
+      }
+    } else if (this.#token) {
+      this.#failure("fixed", "Named Tunnel 已提供令牌，缺少固定公网地址");
+    }
+
+    try {
+      const funnelUrl = normalizeFixedPublicUrl(await this.#discoverTailscale());
+      signal.throwIfAborted();
+      if (funnelUrl && funnelUrl !== fixedUrl) return await tryUrl(funnelUrl, "tailscale_funnel");
+    } catch (err) {
+      signal.throwIfAborted();
+      this.#failure("tailscale_funnel", err?.message || err);
+    }
+    return null;
+  }
+
+
+  async #selectCandidate(waitReadyMs, signal, { preferredOnly = false, local = null } = {}) {
+    const bin = resolveCloudflaredExecutable(this.#env, { platform: this.#platform });
+    const fixed = await this.#selectFixed(bin, waitReadyMs, signal, local);
+    if (fixed) return fixed;
+    this.#log("固定线路未就绪，尝试临时线路");
+    const quickAttempts = bin ? this.#cloudflaredAttempts(bin) : [];
+    const fallbacks = preferredOnly ? [] : this.#resolveSshFallbacks();
+    const attempts = [...quickAttempts, ...fallbacks];
+    let failure;
+    for (const [index, attempt] of attempts.entries()) {
+      let candidate;
+      try {
+        const budget = Math.min(waitReadyMs, index === 0 && quickAttempts.length ? 15_000 : 12_000);
+        candidate = await this.#runAttempt(attempt, budget, signal);
+        if (preferredOnly) {
+          const reason = await this.#publicHealth(candidate.publicUrl, local, signal);
+          if (reason) throw tunnelError("回切探活失败: " + reason);
+          candidate.healthState = "healthy";
+        }
+        if (candidate.connection.ended) throw tunnelError("候选进程已经退出");
+        return candidate;
+      } catch (err) {
+        if (candidate) await this.#terminateChild(candidate.connection);
+        signal.throwIfAborted();
+        this.#failure(attempt.provider, err?.message || err);
+        failure = err;
       }
     }
+    if (preferredOnly) return null;
+    if (failure) throw failure;
+    throw tunnelError("未检测到 cloudflared，请先安装：" + cloudflaredInstallHint(this.#platform), 400, "cloudflared_missing");
+  }
+
+  async start({ waitReadyMs = 25_000, includeSecrets = true } = {}) {
+    if (this.#stopPromise) await this.#stopPromise;
+    if (this.#disabled) throw tunnelError("当前实例禁用了快速隧道", 400);
+    if (!this.#targetOrigin) throw tunnelError("本地控制服务地址尚未就绪", 500);
+    if (!this.#active && !this.#startPromise) {
+      clearTimeout(this.#reconnectTimer);
+      this.#reconnectTimer = null;
+      this.#controller ??= new AbortController();
+      const { signal } = this.#controller;
+      this.#state = "starting";
+      this.#lastError = "";
+      this.#emitState();
+      this.#startPromise = (async () => {
+        try {
+          const candidate = await this.#selectCandidate(waitReadyMs, signal);
+          if (signal.aborted || candidate.connection?.ended) {
+            if (candidate.connection) await this.#terminateChild(candidate.connection);
+            signal.throwIfAborted();
+            throw tunnelError("候选进程在启用前退出");
+          }
+          await this.#activate(candidate);
+        } catch (err) {
+          if (!signal.aborted) {
+            this.#state = err?.code === "cloudflared_missing" ? "missing_binary" : "error";
+            this.#lastError = this.#redact(err?.message || err);
+            this.#emitState();
+            if (this.#state === "error") this.#scheduleReconnect();
+          }
+          throw err;
+        } finally {
+          this.#startPromise = null;
+        }
+      })();
+    }
+    await this.#startPromise;
+    return this.status({ includeQr: includeSecrets, includeSecrets });
+  }
+
+  async #end() {
+    this.#controller?.abort();
+    clearTimeout(this.#reconnectTimer);
+    clearTimeout(this.#monitorTimer);
+    this.#reconnectTimer = null;
+    this.#monitorTimer = null;
+    const active = this.#active;
+    this.#active = null;
+    await Promise.allSettled([
+      this.#startPromise,
+      this.#monitorPromise,
+      active?.connection && this.#terminateChild(active.connection),
+    ]);
+    this.#controller = null;
+    this.#state = this.#disabled ? "disabled" : "stopped";
+    this.#lastError = "";
+    this.#consecutiveRetries = 0;
   }
 
   async stop({ revokeSessions = true } = {}) {
-    this.#wantRunning = false;
-    this.#clearReconnectTimer();
-    this.#stopping = true;
-    await this.#terminateChild(this.#child);
-    this.#publicUrl = "";
-    this.#startedAt = null;
-    this.#lastError = "";
-    this.#state = this.#disabled ? "disabled" : "stopped";
-    if (revokeSessions && this.#authGateway) {
-      await this.#authGateway.rotateToken({ revokeSessions: true });
-    }
+    await this.close();
+    if (revokeSessions && this.#authGateway) await this.#authGateway.rotateToken({ revokeSessions: true });
     this.#emitState();
-    return this.status({ includeQr: false, includeSecrets: true });
+    return this.status({ includeSecrets: true });
   }
 
   async rotate() {
-    if (this.#authGateway) {
-      await this.#authGateway.rotateToken({ revokeSessions: true });
-    }
+    if (this.#authGateway) await this.#authGateway.rotateToken({ revokeSessions: true });
     this.#emitState();
-    return this.status({ includeQr: Boolean(this.#publicUrl), includeSecrets: true });
+    return this.status({ includeQr: Boolean(this.#active), includeSecrets: true });
   }
 
   async close() {
-    this.#closed = true;
-    this.#wantRunning = false;
-    this.#clearReconnectTimer();
-    this.#stopping = true;
-    await this.#terminateChild(this.#child);
-    this.#publicUrl = "";
-    this.#startedAt = null;
-    this.#state = this.#disabled ? "disabled" : "stopped";
+    this.#stopPromise ??= this.#end().finally(() => { this.#stopPromise = null; });
+    await this.#stopPromise;
   }
 }
 

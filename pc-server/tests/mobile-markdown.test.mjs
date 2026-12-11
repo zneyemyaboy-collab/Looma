@@ -12,8 +12,9 @@ function loadMobileMarkdownHelpers() {
   const end = src.indexOf("function summarizeCommand(");
   assert.ok(constEnd > 0 && start >= 0 && end > start, "should locate markdown & attachment helpers in mobile.js");
 
+  const headerSlice = src.slice(0, constEnd).replace(/^\s*import\s+[^;\n]+;?\s*$/gm, "");
   const snippet = [
-    src.slice(0, constEnd),
+    headerSlice,
     "const state = { fileProbeCache: new Map(), fileProbeInFlight: new Set(), filePreview: null };",
     src.slice(start, end),
     "globalThis.__exports = { renderMarkdown, renderInlineMarkdown, formatBreakableCodeHtml, hasLongUnbrokenToken, splitMdTableCells, parseMdTableAlignments, extractMediaFromText, buildPromotedMediaPathSet, renderMediaCardsHtml, renderUserMediaGridHtml, extractUserMessageParts, getFileTypeMeta, parseDelimitedTableRows };",

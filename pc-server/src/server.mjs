@@ -1,8 +1,9 @@
 import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { appendFileSync, createReadStream, mkdirSync, renameSync, statSync, writeSync } from "node:fs";
 import { mkdir, readdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import { basename, dirname, extname, resolve } from "node:path";
+import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import {
   getCompressedImagePreview,
@@ -50,6 +51,7 @@ import {
 } from "./quick-tunnel.mjs";
 import { RemoteBridge } from "./remote-bridge.mjs";
 import { logRequestError } from "./request-logging.mjs";
+import { redactLogText } from "./log-redaction.mjs";
 import { acquireRuntimeLease } from "./runtime-lease.mjs";
 import { AutomationScheduler } from "./automation-scheduler.mjs";
 import {
@@ -394,6 +396,7 @@ export async function createAgentControlServer({
   publicDir = PUBLIC_DIR,
   disableRelay = env.AGENT_CONTROL_DISABLE_RELAY === "1",
   disableTunnel = env.AGENT_CONTROL_DISABLE_TUNNEL === "1",
+  tunnelToken = env.CLOUDFLARED_TUNNEL_TOKEN,
   disableUpdateCheck = env.AGENT_CONTROL_DISABLE_AUTO_UPDATE === "1",
   disableTelemetry = disableUpdateCheck,
   requireAuth = env.AGENT_CONTROL_REQUIRE_AUTH === "1",
@@ -411,6 +414,8 @@ export async function createAgentControlServer({
   writeErrorLog,
 } = {}) {
   const identity = await ensureInstanceIdentity({ dataDir });
+  const bootId = randomUUID();
+  const lineId = createHmac("sha256", identity.instanceId).update("looma-line-v1").digest("hex").slice(0, 32);
   const sseClients = new Set();
   const broadcastSse = (eventName, payload) => {
     const chunk = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
@@ -573,26 +578,22 @@ export async function createAgentControlServer({
   });
   await tunnelAuth.load();
 
-  let lastLoggedPublicUrl = "";
-  const quickTunnel = new QuickTunnelManager({
-    env,
-    authGateway: tunnelAuth,
-    disabled: disableTunnel,
-    onStateChange: (snapshot) => {
-      if (snapshot?.state === "running" && snapshot.publicUrl && snapshot.publicUrl !== lastLoggedPublicUrl) {
-        lastLoggedPublicUrl = snapshot.publicUrl;
-        process.stdout.write(`[Looma] Public tunnel ready: ${snapshot.publicUrl}\n`);
-      } else if (snapshot?.state === "error" || snapshot?.state === "stopped") {
-        lastLoggedPublicUrl = "";
-      }
-      broadcastSse("tunnel_status", snapshot);
-    },
-  });
-
   const tailscaleFunnel = new TailscaleFunnelManager({
     env,
     authGateway: tunnelAuth,
     disabled: disableTunnel,
+  });
+  const quickTunnel = new QuickTunnelManager({
+    env,
+    authGateway: tunnelAuth,
+    disabled: disableTunnel,
+    tunnelToken,
+    discoverTailscale: async () => {
+      const status = await tailscaleFunnel.status();
+      return status.active ? status.publicUrl : "";
+    },
+    onDiagnostic: (message) => process.stderr.write(redactLogText(message) + "\n"),
+    onStateChange: (snapshot) => broadcastSse("tunnel_status", snapshot),
   });
 
   let closeServerResources = null;
@@ -639,14 +640,8 @@ export async function createAgentControlServer({
   spritePhoneArchive.startCleanupTimer();
 
   const heartbeat = setInterval(() => {
-    for (const res of [...sseClients]) {
-      if (res.writableEnded || res.destroyed) {
-        sseClients.delete(res);
-        continue;
-      }
-      res.write(": ping\n\n");
-    }
-  }, 20_000);
+    if (sseClients.size) broadcastSse("ping", { bootId });
+  }, 15_000);
   heartbeat.unref?.();
 
   let actualPort = port;
@@ -901,12 +896,12 @@ export async function createAgentControlServer({
     if (remoteSnap.connected && remoteSnap.relayUrl) {
       return `${String(remoteSnap.relayUrl).replace(/\/+$/, "")}/i/${encodeURIComponent(identity.instanceId)}/`;
     }
-    if (tunnelAuth.fixedPublicUrl) {
-      return `${String(tunnelAuth.fixedPublicUrl).replace(/\/+$/, "")}/`;
-    }
     const tunnelSnap = quickTunnel.statusSnapshot();
     if (tunnelSnap.publicUrl) {
       return `${String(tunnelSnap.publicUrl).replace(/\/+$/, "")}/`;
+    }
+    if (tunnelAuth.fixedPublicUrl) {
+      return `${String(tunnelAuth.fixedPublicUrl).replace(/\/+$/, "")}/`;
     }
     return "";
   };
@@ -1057,21 +1052,18 @@ export async function createAgentControlServer({
       }
 
       if (pathname === "/health" && request.method === "GET") {
-        if (!isAuthorized) {
+        const lite = url.searchParams.get("lite") === "1";
+        if (lite || !isAuthorized) {
+          response.setHeader("Cache-Control", "no-store");
           sendJson(response, 200, {
             ok: true,
             service: "agent-control",
-            authRequired: true,
-          }, { requestId });
-          return;
-        }
-        if (url.searchParams.get("lite") === "1") {
-          sendJson(response, 200, {
-            ok: true,
-            service: "agent-control",
-            instanceId: identity.instanceId,
-            label: identity.label,
-            url: `http://${host}:${actualPort}`,
+            ...(lite ? { bootId, lineId } : {}),
+            ...(!isAuthorized ? { authRequired: true } : {
+              instanceId: identity.instanceId,
+              label: identity.label,
+              url: `http://${host}:${actualPort}`,
+            }),
           }, { requestId });
           return;
         }
@@ -2567,7 +2559,7 @@ export async function createAgentControlServer({
           };
         } else {
           const tunnelSnap = quickTunnel.statusSnapshot?.({ includeSecrets: false }) || {};
-          const tunnelBase = tunnelAuth.fixedPublicUrl || tunnelSnap.publicUrl || "";
+          const tunnelBase = tunnelSnap.publicUrl || tunnelAuth.fixedPublicUrl || "";
           const lanPrimary = listLanUrls({ port: actualPort, host }).primaryUrl || "";
           const directBase = tunnelBase
             ? String(tunnelBase).replace(/\/+$/, "")
@@ -3584,6 +3576,7 @@ export async function createAgentControlServer({
         });
         const remoteSnap = bridge.statusSnapshot();
         const initial = {
+          bootId,
           instanceId: identity.instanceId,
           label: identity.label,
           pendingRequests: hub.allPendingRequests(),
@@ -4187,25 +4180,81 @@ if (isMain) {
     "ERR_STREAM_PREMATURE_CLOSE",
     "ERR_STREAM_DESTROYED",
   ]);
+  const lifecyclePath = process.env.AGENT_CONTROL_LIFECYCLE_LOG
+    || resolve(defaultDataDir(process.env), "logs", "server-lifecycle.log");
+  const logLifecycle = (event, level, error, detail) => {
+    const message = error == null ? "" : redactLogText(error instanceof Error ? (error.stack || error.message) : error);
+    const entry = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      level,
+      event,
+      pid: process.pid,
+      uptimeSeconds: Math.round(process.uptime()),
+      memoryBytes: process.memoryUsage(),
+      ...(detail ? { detail: redactLogText(detail) } : {}),
+      ...(message ? { message: message.slice(0, 24_000) } : {}),
+    }) + "\n";
+    try {
+      mkdirSync(dirname(lifecyclePath), { recursive: true });
+      const size = statSync(lifecyclePath, { throwIfNoEntry: false })?.size || 0;
+      if (size + Buffer.byteLength(entry) > 5 * 1024 * 1024) {
+        for (let history = 3; history >= 1; history -= 1) {
+          const previous = history === 1 ? lifecyclePath : lifecyclePath + "." + (history - 1);
+          if (statSync(previous, { throwIfNoEntry: false })) {
+            renameSync(previous, lifecyclePath + "." + history);
+          }
+        }
+      }
+      appendFileSync(lifecyclePath, entry, { encoding: "utf8", flush: true, mode: 0o600 });
+    } catch {
+      // Retain the synchronous stderr copy if the lifecycle path is unavailable.
+    }
+    try { writeSync(2, entry); } catch {}
+  };
   process.on("unhandledRejection", (reason) => {
-    const msg = reason instanceof Error ? (reason.stack || reason.message) : String(reason);
-    process.stderr.write(`[Looma][warn] Unhandled rejection: ${msg}\n`);
+    logLifecycle("unhandledRejection", "warn", reason);
   });
   process.on("uncaughtException", (err) => {
     const code = String(err?.code || "");
-    const msg = err instanceof Error ? (err.stack || err.message) : String(err);
-    if (TRANSIENT_ERROR_CODES.has(code)) {
-      process.stderr.write(`[Looma][warn] Ignored transient error (${code}): ${msg}\n`);
-      return;
-    }
-    process.stderr.write(`[Looma][fatal] Uncaught exception: ${msg}\n`);
-    process.exit(1);
+    const transient = TRANSIENT_ERROR_CODES.has(code);
+    logLifecycle("uncaughtException", transient ? "warn" : "fatal", err, code);
+    if (!transient) process.exit(1);
   });
 
   try {
-    const control = await createAgentControlServer();
+    const tunnelToken = process.env.CLOUDFLARED_TUNNEL_TOKEN;
+    delete process.env.CLOUDFLARED_TUNNEL_TOKEN;
+    const control = await createAgentControlServer({ tunnelToken });
     await control.start();
     process.stdout.write(`Agent Control listening at ${control.url} (instance=${control.identity.instanceId})\n`);
+
+    let shuttingDown = false;
+    const shutdown = async (reason) => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      logLifecycle("shutdown", "info", null, reason);
+      const timeout = setTimeout(() => {
+        logLifecycle("shutdownTimeout", "fatal", null, reason);
+        process.exit(1);
+      }, 3_500);
+      timeout.unref();
+      try {
+        await control.close();
+        process.exit(0);
+      } catch (err) {
+        logLifecycle("shutdownError", "fatal", err, reason);
+        process.exit(1);
+      }
+    };
+    process.on("SIGINT", () => void shutdown("SIGINT"));
+    process.on("SIGTERM", () => void shutdown("SIGTERM"));
+    if (process.env.AGENT_CONTROL_DAEMON_CONTROL === "1") {
+      const commands = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false });
+      commands.on("line", (line) => {
+        if (line.trim() === "shutdown") void shutdown("daemon-stop");
+      });
+      commands.on("close", () => void shutdown("daemon-stdin-closed"));
+    }
 
     const autoTunnelFlag = String(process.env.AGENT_CONTROL_AUTO_TUNNEL || "").trim().toLowerCase();
     if (autoTunnelFlag === "1" || autoTunnelFlag === "true" || autoTunnelFlag === "yes") {
@@ -4215,8 +4264,9 @@ if (isMain) {
           if (retryDelays[i] > 0) {
             await new Promise((r) => setTimeout(r, retryDelays[i]));
           }
+          if (shuttingDown) return;
           try {
-            const st = await control.quickTunnel.start();
+            const st = await control.quickTunnel.start({ includeSecrets: false });
             if (st?.publicUrl) {
               return;
             }
@@ -4228,33 +4278,16 @@ if (isMain) {
       void startAutoTunnelWithRetry();
     }
 
-    let shuttingDown = false;
-    const shutdown = async () => {
-      if (shuttingDown) return;
-      shuttingDown = true;
-      await control.close();
-      process.exit(0);
-    };
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
   } catch (err) {
     const port = process.env.PORT || "43310";
     const host = process.env.HOST || "127.0.0.1";
-    const dataDir = defaultDataDir(process.env);
     let hint = "请检查下方错误详情与最近日志。";
     if (err?.code === "EADDRINUSE") {
       hint = `端口 ${port} 已被占用，可设置 PORT=43315 后重启服务。`;
     } else if (err?.code === "EACCES") {
       hint = `无权监听 ${host}:${port}（Windows 常见于 Hyper-V/WSL2 保留端口段），可改用 PORT=43315 重试。`;
     }
-    process.stderr.write([
-      `[Agent Control 启动失败] ${err?.message || err}`,
-      `排查提示: ${hint}`,
-      `数据目录: ${dataDir}`,
-      `日志目录: ${resolve(dataDir, "logs")}`,
-      err?.stack ? `堆栈:\n${err.stack}` : "",
-      "",
-    ].filter(Boolean).join("\n"));
+    logLifecycle("startupFailed", "fatal", err, hint);
     process.exit(1);
   }
 }

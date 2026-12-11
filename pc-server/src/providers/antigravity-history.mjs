@@ -3,6 +3,7 @@ import { open, readdir, readFile, stat } from "node:fs/promises";
 import os from "node:os";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { isInternalAssistantThread } from "../assistant-signals.mjs";
 import { decodeFileUri, isUserHomePath } from "../platform.mjs";
 import { isInternalVoiceCallThread } from "../thread-access.mjs";
 import { cleanPreviewText, stripPromptNoise } from "../thread-display.mjs";
@@ -1428,6 +1429,36 @@ export async function readAntigravityLiveActivity(appDataDir, rawId, {
   };
 }
 
+// Walk past rows excluded by the mapped-data checks rather than applying a
+// second arbitrary row limit before the visible page is full.
+function readVisibleIndexedThreads(appDataDir, profileType, limit, options) {
+  const db = new DatabaseSync(antigravitySummaryDbPath(appDataDir), { readOnly: true });
+  try {
+    const query = db.prepare(`
+      SELECT conversation_id, title, preview, step_count, last_modified_time,
+        workspace_uris, status, source, parent_conversation_id, not_fully_idle,
+        killed, app_data_dir
+      FROM conversation_summaries
+      WHERE COALESCE(TRIM(parent_conversation_id), '') = ''
+        AND COALESCE(workspace_uris, '') NOT LIKE '%overview-worker%'
+        AND COALESCE(workspace_uris, '') NOT LIKE '%iq-bench-worker%'
+        AND COALESCE(LTRIM(title), '') NOT LIKE '[MISSION!_OVERVIEW!_WORKER]%' ESCAPE '!'
+        AND COALESCE(LTRIM(preview), '') NOT LIKE '[MISSION!_OVERVIEW!_WORKER]%' ESCAPE '!'
+      ORDER BY last_modified_time DESC
+    `);
+    const results = [];
+    for (const row of query.iterate()) {
+      const mapped = mapIndexedRowToThread(row, appDataDir, profileType, options);
+      if (!mapped || mapped.threadSource === "subagent" || isInternalAssistantThread(mapped)) continue;
+      results.push(mapped);
+      if (results.length >= limit) break;
+    }
+    return results;
+  } finally {
+    db.close();
+  }
+}
+
 export async function readAntigravityIndexedThreadsAsync(appDataDir, {
   profileType = "desktop",
   limit = 300,
@@ -1438,51 +1469,18 @@ export async function readAntigravityIndexedThreadsAsync(appDataDir, {
   const dbSt = await stat(dbPath).catch(() => null);
   if (!dbSt?.isFile()) return null;
 
-  let rows;
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const sql = `
-      SELECT
-        conversation_id,
-        title,
-        preview,
-        step_count,
-        last_modified_time,
-        workspace_uris,
-        status,
-        source,
-        parent_conversation_id,
-        not_fully_idle,
-        killed,
-        app_data_dir
-      FROM conversation_summaries
-      ORDER BY last_modified_time DESC
-      LIMIT ?
-    `;
-    rows = db.prepare(sql).all(Math.max(1, Number(limit) || 300) * 2);
-  } finally {
-    db.close();
-  }
-
-  const results = [];
+  const results = readVisibleIndexedThreads(appDataDir, profileType, limit, {
+    nowMs, staleLiveAgeMs, skipNativeQueueCount: true,
+  });
   const enrichTargets = [];
   let hintProbed = 0;
-  for (const row of rows) {
-    const mapped = mapIndexedRowToThread(row, appDataDir, profileType, {
-      nowMs,
-      staleLiveAgeMs,
-      skipNativeQueueCount: true,
-    });
-    if (!mapped) continue;
-    const shouldEnrichHints = mapped.threadSource !== "subagent"
-      && (mapped.stepCount >= 1 || mapped.live)
+  for (const mapped of results) {
+    const shouldEnrichHints = (mapped.stepCount >= 1 || mapped.live)
       && (mapped.live || hintProbed < 80);
     if (shouldEnrichHints && !mapped.live) {
       hintProbed += 1;
     }
     enrichTargets.push({ mapped, shouldEnrichHints });
-    results.push(mapped);
-    if (results.length >= limit) break;
   }
 
   let idx = 0;
@@ -1525,62 +1523,34 @@ export function readAntigravityIndexedThreads(appDataDir, {
 } = {}) {
   const dbPath = antigravitySummaryDbPath(appDataDir);
   if (!existsSync(dbPath)) return null;
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const sql = `
-      SELECT
-        conversation_id,
-        title,
-        preview,
-        step_count,
-        last_modified_time,
-        workspace_uris,
-        status,
-        source,
-        parent_conversation_id,
-        not_fully_idle,
-        killed,
-        app_data_dir
-      FROM conversation_summaries
-      ORDER BY last_modified_time DESC
-      LIMIT ?
-    `;
-    const rows = db.prepare(sql).all(Math.max(1, Number(limit) || 300) * 2);
-    const results = [];
-    let hintProbed = 0;
-    for (const row of rows) {
-      const mapped = mapIndexedRowToThread(row, appDataDir, profileType, { nowMs, staleLiveAgeMs });
-      if (!mapped) continue;
-      if (mapped.threadSource !== "subagent" && (mapped.stepCount >= 1 || mapped.live) && (mapped.live || hintProbed < 80)) {
-        if (!mapped.live) hintProbed += 1;
-        if (mapped.stepCount >= 2 || mapped.live) {
-          const hints = readAntigravityPromptHintsSync(appDataDir, mapped.id, {
-            updatedAt: mapped.updatedAt,
-            stepCount: mapped.stepCount,
-          });
-          if (hints) {
-            if (hints.firstUserText) mapped.firstUserText = hints.firstUserText;
-            if (hints.lastUserText) mapped.lastUserText = hints.lastUserText;
-            if (hints.hasFollowUpTurns) mapped.hasFollowUpTurns = true;
-            if (hints.hasPendingAskQuestion) mapped.live = false;
-          }
-        }
-        if (!mapped.live) {
-          const tailErr = readAntigravityTailErrorSync(appDataDir, mapped.id);
-          if (tailErr?.message) {
-            mapped.lastTurnStatus = "failed";
-            mapped.lastError = tailErr.shortError || tailErr.message;
-            mapped.lastErrorAt = tailErr.createdAtSec || mapped.updatedAt;
-          }
+  const results = readVisibleIndexedThreads(appDataDir, profileType, limit, { nowMs, staleLiveAgeMs });
+  let hintProbed = 0;
+  for (const mapped of results) {
+    if ((mapped.stepCount >= 1 || mapped.live) && (mapped.live || hintProbed < 80)) {
+      if (!mapped.live) hintProbed += 1;
+      if (mapped.stepCount >= 2 || mapped.live) {
+        const hints = readAntigravityPromptHintsSync(appDataDir, mapped.id, {
+          updatedAt: mapped.updatedAt,
+          stepCount: mapped.stepCount,
+        });
+        if (hints) {
+          if (hints.firstUserText) mapped.firstUserText = hints.firstUserText;
+          if (hints.lastUserText) mapped.lastUserText = hints.lastUserText;
+          if (hints.hasFollowUpTurns) mapped.hasFollowUpTurns = true;
+          if (hints.hasPendingAskQuestion) mapped.live = false;
         }
       }
-      results.push(mapped);
-      if (results.length >= limit) break;
+      if (!mapped.live) {
+        const tailErr = readAntigravityTailErrorSync(appDataDir, mapped.id);
+        if (tailErr?.message) {
+          mapped.lastTurnStatus = "failed";
+          mapped.lastError = tailErr.shortError || tailErr.message;
+          mapped.lastErrorAt = tailErr.createdAtSec || mapped.updatedAt;
+        }
+      }
     }
-    return results;
-  } finally {
-    db.close();
   }
+  return results;
 }
 
 function unwrapToolValue(value) {

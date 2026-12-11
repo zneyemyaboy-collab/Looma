@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { mkdtemp, mkdir, rm, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { ClaudeProvider } from "../src/providers/claude-provider.mjs";
-import { discoverClaudeProfiles, discoverCodexProfiles } from "../src/providers/profile-discovery.mjs";
+import { defaultClaudeDesktopUserDataDir, discoverClaudeProfiles, discoverCodexProfiles } from "../src/providers/profile-discovery.mjs";
 import { extractClaudeRateLimitWindows, parseClaudeErrorResetSec, QuotaService, statusToneFromPercent } from "../src/quota-service.mjs";
 
 function seedCockpitSqlite(sqlitePath, rows = []) {
@@ -302,7 +303,7 @@ test("discovers dual Cockpit Claude instances and Codex Cockpit labels with isol
   try {
     const cockpitDir = join(root, ".antigravity_cockpit");
     const cockpitInstDir = join(root, ".cockpit_tools", "instances", "claude", "06c986e6488fe0fa");
-    const defaultDesktopDir = join(root, "Library", "Application Support", "Claude");
+    const defaultDesktopDir = defaultClaudeDesktopUserDataDir({ env: {}, home: root });
     const codexHome = join(root, ".codex");
     const claudeHome = join(root, ".claude");
     const claudeProjDir = join(claudeHome, "projects", "-tmp-workspace");
@@ -622,6 +623,7 @@ test("QuotaService merges live Antigravity daemon status over stale Cockpit cach
     homeDir,
     cockpitDir,
     nowFn: () => nowSec * 1000,
+    env: { AGENT_CONTROL_STRICT_OFFICIAL_ACP: "0" },
     antigravityDaemonReader: async () => ({
       observedAtSec: nowSec,
       userStatus: {
@@ -666,6 +668,7 @@ test("QuotaService uses RetrieveUserQuotaSummary from Antigravity daemon without
     homeDir: root,
     cockpitDir: join(root, "no-cockpit"),
     nowFn: () => nowSec * 1000,
+    env: { AGENT_CONTROL_STRICT_OFFICIAL_ACP: "0" },
     antigravityDaemonReader: async () => ({
       observedAtSec: nowSec,
       quotaSummary: {
@@ -737,6 +740,7 @@ test("QuotaService ignores stale Cockpit cache when Antigravity daemon is unavai
     homeDir: root,
     cockpitDir,
     nowFn: () => nowSec * 1000,
+    env: { AGENT_CONTROL_STRICT_OFFICIAL_ACP: "0" },
     antigravityDaemonReader: async () => null,
   });
 
@@ -748,4 +752,36 @@ test("QuotaService ignores stale Cockpit cache when Antigravity daemon is unavai
   assert.equal(q.source, "none");
   assert.equal(q.summaryText, "待连接");
   assert.equal(q.buckets.length, 0);
+});
+
+test("strict official ACP mode skips private Antigravity RPC even with a live advertised daemon", async (t) => {
+  const root = await mkdtemp(join(os.tmpdir(), "ac-quota-agy-strict-"));
+  const daemonDir = join(root, ".gemini", "antigravity", "daemon");
+  let requests = 0;
+  const daemon = createServer((req, res) => {
+    requests++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ response: { groups: [] } }));
+  });
+  await new Promise((resolve) => daemon.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    await new Promise((resolve) => daemon.close(resolve));
+    await rm(root, { recursive: true, force: true });
+  });
+  await mkdir(daemonDir, { recursive: true });
+  await writeFile(join(daemonDir, "hub_fixture.json"), JSON.stringify({
+    httpPort: daemon.address().port, csrfToken: "fixture-csrf",
+  }));
+
+  const profile = { id: "desktop", provider: "antigravity", profileType: "desktop", installed: true, home: root };
+  for (const env of [{ AGENT_CONTROL_STRICT_OFFICIAL_ACP: "1" }, {}]) {
+    const strict = new QuotaService({ homeDir: root, env });
+    const result = await strict.collectAll([profile], { refresh: true });
+    assert.notEqual(result.quotas[0].source, "daemon");
+    assert.equal(requests, 0);
+  }
+
+  const legacy = new QuotaService({ homeDir: root, env: { AGENT_CONTROL_STRICT_OFFICIAL_ACP: "0" } });
+  assert.equal((await legacy.collectAll([profile], { refresh: true })).quotas[0].source, "daemon");
+  assert.equal(requests, 2);
 });

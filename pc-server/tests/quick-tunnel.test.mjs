@@ -142,6 +142,7 @@ test("Quick Tunnel end-to-end: gateway auth, DNS-rebinding block, /health redact
       CLAUDE_BIN: MOCK_CLAUDE_BIN,
       AGY_BIN: MOCK_AGY_BIN,
       CLOUDFLARED_BIN: MOCK_CLOUDFLARED_BIN,
+      TAILSCALE_BIN: "/nonexistent/tailscale",
       AGENT_CONTROL_CODEX_HOMES: JSON.stringify([{ id: "default", label: "Codex 默认", home: resolve(root, "codex") }]),
       AGENT_CONTROL_CLAUDE_CONFIG_DIRS: JSON.stringify([{ id: "default", label: "Claude 默认", home: resolve(root, "claude") }]),
       AGENT_CONTROL_AGY_APP_DATA_DIRS: JSON.stringify([{ id: "cli", label: "Antigravity CLI", home: resolve(root, "agy"), profileType: "cli" }]),
@@ -316,6 +317,8 @@ test("Quick Tunnel missing binary returns clean diagnostic without falling back"
       CLAUDE_BIN: MOCK_CLAUDE_BIN,
       AGY_BIN: MOCK_AGY_BIN,
       CLOUDFLARED_BIN: "/nonexistent/cloudflared-binary",
+      TAILSCALE_BIN: "/nonexistent/tailscale",
+      AGENT_CONTROL_TUNNEL_SSH_FALLBACK: "0",
       AGENT_CONTROL_CODEX_HOMES: JSON.stringify([{ id: "default", label: "Codex 默认", home: resolve(root, "codex") }]),
       AGENT_CONTROL_CLAUDE_CONFIG_DIRS: JSON.stringify([{ id: "default", label: "Claude 默认", home: resolve(root, "claude") }]),
       AGENT_CONTROL_AGY_APP_DATA_DIRS: JSON.stringify([{ id: "cli", label: "Antigravity CLI", home: resolve(root, "agy"), profileType: "cli" }]),
@@ -339,7 +342,7 @@ test("Quick Tunnel missing binary returns clean diagnostic without falling back"
   assert.equal(startRes.status, 400);
   const startErr = await startRes.json();
   assert.equal(startErr.error.code, "cloudflared_missing");
-  assert.match(startErr.error.message, /brew install cloudflared/);
+  assert.match(startErr.error.message, /cloudflared/i);
 });
 
 test("RemoteBridge remains authorized via internal bridge token even when X-Forwarded-For / Cf-Connecting-Ip headers exist", async (t) => {
@@ -649,6 +652,7 @@ process.on("SIGTERM", () => { clearInterval(timer); process.exit(0); });
     env: {
       ...process.env,
       CLOUDFLARED_BIN: spyCloudflared,
+      TAILSCALE_BIN: "/nonexistent/tailscale",
     },
   });
   await srv.start();

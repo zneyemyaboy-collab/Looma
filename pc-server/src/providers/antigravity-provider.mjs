@@ -7,6 +7,7 @@ import { isBypassPermissionMode, normalizePermissionMode } from "../permissions.
 import { resolveUserHome } from "../platform.mjs";
 import { resolveRealCliExecutable } from "./cli-maintenance.mjs";
 import { cleanPreviewText, displayThreadTitle, mergeActiveTurnIntoHistory } from "../thread-display.mjs";
+import { isInternalAssistantThread } from "../assistant-signals.mjs";
 import { visibleControlThreads } from "../thread-access.mjs";
 import {
   agyExecutable,
@@ -848,8 +849,9 @@ export class AntigravityProvider {
       if (!key.startsWith(`${profile.id}:`)) continue;
       if (!byId.has(known.id)) byId.set(known.id, known);
     }
-    const merged = [...byId.values()].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
-    return visibleControlThreads(merged.map((item) => this.#normalizeThread(profile, item)));
+    const merged = visibleControlThreads([...byId.values()].filter((thread) => !isInternalAssistantThread(thread)));
+    return merged.sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit).map((item) => this.#normalizeThread(profile, item));
   }
 
   #buildActivityPayload(active, diskLive, { preparing = false } = {}) {

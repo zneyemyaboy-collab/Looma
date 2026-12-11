@@ -10,7 +10,7 @@ export function assistantThread(id, topic, ageDays, text, extra = {}) {
     updatedAt: (ASSISTANT_NOW - ageDays * 86400000) / 1000, live: false, pendingCount: 0, preview: "用户请求不能当作助手结论",
     turns: [{ id: `turn-${id}`, status: "completed", items: [{ type: "agentMessage", text }] }], ...extra };
 }
-export async function assistantFixture() {
+export async function assistantFixture({ env = {} } = {}) {
   const dataDir = await mkdtemp(resolve(tmpdir(), "ac-assistant-"));
   let clock = ASSISTANT_NOW;
   const topics = ["示例商城", "绘本工坊", "插件市场", "记账小程序"].map((name, i) => ({
@@ -33,7 +33,7 @@ export async function assistantFixture() {
     async startThread(payload) { started.push(payload); throw new Error("问答不得创建工位"); },
   };
   const vault = new MemoryVault(resolve(dataDir, "vault"), { now: () => new Date(clock) });
-  const overview = new MissionOverviewService({ hub, dataDir, env: {}, collectGitImpl: async (cwd) => ({ cwd, dirtyCount: 0, commits: ["a1b2c3d 添加导出验证 (1 day ago)"] }),
+  const overview = new MissionOverviewService({ hub, dataDir, env, collectGitImpl: async (cwd) => ({ cwd, dirtyCount: 0, commits: ["a1b2c3d 添加导出验证 (1 day ago)"] }),
     assistantOptions: { now: () => clock, vault } });
   return { dataDir, topics, threads, hub, overview, assistant: overview.assistant, vault, sent, started, reads, setNow(value) { clock = value; } };
 }

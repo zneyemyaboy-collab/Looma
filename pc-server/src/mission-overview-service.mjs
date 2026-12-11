@@ -17,6 +17,7 @@ import {
 import { claudeEnvironment, claudeExecutable, readClaudeCliAuthStatus } from "./providers/claude-runner.mjs";
 import { resolveProviderExecutables } from "./providers/profile-discovery.mjs";
 import { AssistantService } from "./assistant-service.mjs";
+import { isHarvestRateLimit } from "./assistant-llm.mjs";
 import { harvestEvidenceForThread, isInternalAssistantThread, threadTail } from "./assistant-signals.mjs";
 
 export const DOMAINS_SCHEMA_VERSION = 3;
@@ -1745,6 +1746,7 @@ export class MissionOverviewService {
   };
   #loaded = false;
   #inFlightPromise = null;
+  #antigravityWorkerBusy = false;
   #overviewInFlight = new Map();
   #overviewCache = null;
   // threadId → { topicId, cwd } from the latest overview; survives cache
@@ -3329,7 +3331,10 @@ export class MissionOverviewService {
       const listRes = typeof this.#hub?.listThreads === "function"
         ? await this.#hub.listThreads({ includeArchived: false, limit: 500 })
         : { threads: [] };
-      const rawThreads = await this.assistant.readThreadEvidence((listRes?.threads || []).filter((t) => !isInternalOverviewThread(t)));
+      const rawThreads = await this.assistant.readThreadEvidence(
+        (listRes?.threads || []).filter((t) => !isInternalOverviewThread(t)),
+        { allowHarvestAi: trigger === "open" },
+      );
       await this.#syncDiscoveredTopics(rawThreads, { locale });
 
       const [gitSnapshots, ledger, metricsMap] = await Promise.all([
@@ -3346,7 +3351,7 @@ export class MissionOverviewService {
       const shouldRefresh = force || (trigger === "open" && expired && changed);
 
       if (shouldRefresh && !this.#inFlightPromise) {
-        void this.triggerRefresh({ force, rawThreads, gitSnapshots }).catch(() => {});
+        void this.triggerRefresh({ force, rawThreads, gitSnapshots, background: true }).catch(() => {});
         snapshot.meta.summarizing = true;
       }
 
@@ -3374,6 +3379,7 @@ export class MissionOverviewService {
     cooldownMinutes = 0,
     rawThreads = null,
     gitSnapshots = null,
+    background = false,
   } = {}) {
     await this.#ensureLoaded();
     if (preferredModel) {
@@ -3402,7 +3408,7 @@ export class MissionOverviewService {
         ];
 
         const prompt = this.#buildOverviewPrompt(preSnapshot, activeThreads, snaps, threads);
-        const aiResult = await this.#invokeLightweightModel(prompt, this.#cache.preferredModel || "auto");
+        const aiResult = await this.#invokeLightweightModel(prompt, this.#cache.preferredModel || "auto", { background });
         if (aiResult?.parsed) {
           await this.#applyAiResult(aiResult.parsed, activeThreads);
           this.#cache.lastSummarizedAt = Date.now();
@@ -4531,6 +4537,7 @@ export class MissionOverviewService {
       maxAttempts = 0,
       availableProviders = null,
       dedupeByProvider = false,
+      background = false,
     } = {},
   ) {
     if (this.#runAiImpl) {
@@ -4553,13 +4560,14 @@ export class MissionOverviewService {
     const chainOpts = {
       ...(deadlineMs > 0 ? { deadlineMs } : {}),
     };
-    const result = await this.#runModelChain(prompt, candidates, parseJsonFromAiText, chainOpts);
+    const eligible = background ? candidates.filter((candidate) => candidate.provider !== "antigravity") : candidates;
+    const result = await this.#runModelChain(prompt, eligible, parseJsonFromAiText, chainOpts);
     return result.value ? { parsed: result.value, modelLabel: result.modelLabel } : { parsed: null, error: result.error };
   }
 
   // Tries each channel in order through the user's own CLI logins and returns
   // the first output that `accept` turns into a value.
-  async #runModelChain(prompt, candidates, accept, { deadlineMs = 0, maxAttempts = candidates.length, signal = null } = {}) {
+  async #runModelChain(prompt, candidates, accept, { deadlineMs = 0, maxAttempts = candidates.length, signal = null, stopOnRateLimit = false } = {}) {
     let lastErr = "无可用均衡模型通道";
     const list = candidates.slice(0, Math.max(1, maxAttempts));
     for (const cand of list) {
@@ -4574,9 +4582,9 @@ export class MissionOverviewService {
       try {
         let text = "";
         if (cand.provider === "claude") {
-          text = await this.#runClaudeOnce(prompt, cand.model, claudeCodexTimeout, cand.profileId || "", signal);
+          text = await this.#runClaudeOnce(prompt, cand.model, claudeCodexTimeout, cand.profileId || "", signal, stopOnRateLimit);
         } else if (cand.provider === "codex") {
-          text = await this.#runCodexOnce(prompt, cand.model, claudeCodexTimeout, cand.profileId || "", signal);
+          text = await this.#runCodexOnce(prompt, cand.model, claudeCodexTimeout, cand.profileId || "", signal, stopOnRateLimit);
         } else if (cand.provider === "antigravity") {
           text = await this.#runAntigravityOnce(prompt, cand.model, agyTimeout, cand.profileId || "", signal);
         }
@@ -4585,15 +4593,17 @@ export class MissionOverviewService {
         lastErr = `${cand.label} 返回格式不符`;
       } catch (err) {
         if (signal?.aborted) return { value: null, error: "请求已取消" };
+        if (stopOnRateLimit && isHarvestRateLimit(err)) return { value: null, rateLimited: true };
         lastErr = err?.message || `${cand.label} 调用失败`;
       }
     }
     return { value: null, error: lastErr };
   }
 
-  #assistantCandidates(modelKey = "auto") {
+  #assistantCandidates(modelKey = "auto", { background = false } = {}) {
     const raw = String(modelKey || "auto").trim();
-    const base = this.#lightweightCandidates("auto");
+    const candidates = this.#lightweightCandidates("auto");
+    const base = background ? candidates.filter((candidate) => candidate.provider !== "antigravity") : candidates;
     if (!raw || raw === "auto") return base;
     const firstColon = raw.indexOf(":");
     if (firstColon < 0) return base;
@@ -4602,7 +4612,7 @@ export class MissionOverviewService {
     const secondColon = rest.indexOf(":");
     const profileId = secondColon >= 0 ? rest.slice(0, secondColon).trim() : "";
     const model = (secondColon >= 0 ? rest.slice(secondColon + 1) : rest).trim();
-    if (!["antigravity", "codex", "claude"].includes(provider) || !model) return base;
+    if (!["antigravity", "codex", "claude"].includes(provider) || !model || (background && provider === "antigravity")) return base;
     const explicit = { key: raw, label: `${provider}:${model}`, provider, profileId, model };
     return [explicit, ...base.filter((c) => !(c.provider === provider && c.model === model))];
   }
@@ -4637,18 +4647,19 @@ export class MissionOverviewService {
       }
     }
     const chainOpts = background
-      ? { signal }
+      ? { maxAttempts: 1, signal, stopOnRateLimit: true }
       : { deadlineMs, maxAttempts: 2, signal };
     const result = await this.#runModelChain(
       fullPrompt,
-      this.#assistantCandidates(effectiveModel),
+      this.#assistantCandidates(effectiveModel, { background }),
       (text) => String(text || "").trim() || null,
       chainOpts,
     );
+    if (result.rateLimited) throw new Error("后台验收模型已限流");
     return result.value;
   }
 
-  async #runClaudeOnce(prompt, model = "claude-sonnet-5-5", timeoutMs = 35_000, preferredProfileId = "", signal = null) {
+  async #runClaudeOnce(prompt, model = "claude-sonnet-5-5", timeoutMs = 35_000, preferredProfileId = "", signal = null, stopOnRateLimit = false) {
     if (signal?.aborted) throw new Error("请求已取消");
     const profiles = typeof this.#hub?.listProfiles === "function"
       ? this.#hub.listProfiles("claude").filter((p) => p?.installed !== false && !p.health?.disabled && p.health?.status !== "unavailable")
@@ -4676,9 +4687,17 @@ export class MissionOverviewService {
       let settled = false;
       let out = "";
       let onAbort = null;
+      let errTail = "";
       const cleanup = () => {
         clearTimeout(timer);
         if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      };
+      const failOnRateLimit = () => {
+        if (settled || !stopOnRateLimit) return;
+        settled = true;
+        cleanup();
+        killProcessTreeCrossPlatform(proc, { signal: "SIGTERM", platform: process.platform });
+        rejectRun(new Error("rate_limit"));
       };
       const timer = setTimeout(() => {
         if (settled) return;
@@ -4702,6 +4721,10 @@ export class MissionOverviewService {
       proc.stdout?.on("data", (c) => {
         if (out.length < 65_536) out += String(c);
       });
+      proc.stderr?.on("data", (chunk) => {
+        errTail = (errTail + String(chunk)).slice(-8192);
+        if (isHarvestRateLimit(errTail)) failOnRateLimit();
+      });
       proc.once("error", (err) => {
         if (settled) return;
         settled = true;
@@ -4713,12 +4736,12 @@ export class MissionOverviewService {
         settled = true;
         cleanup();
         if (code === 0 && out.trim()) resolveRun(out.trim());
-        else rejectRun(new Error(`Claude 退出码 ${code}`));
+        else rejectRun(new Error(isHarvestRateLimit(errTail) || isHarvestRateLimit(out) ? "rate_limit" : `Claude 退出码 ${code}`));
       });
     });
   }
 
-  async #runCodexOnce(prompt, model = "gpt-6.1-terra", timeoutMs = 35_000, preferredProfileId = "", signal = null) {
+  async #runCodexOnce(prompt, model = "gpt-6.1-terra", timeoutMs = 35_000, preferredProfileId = "", signal = null, stopOnRateLimit = false) {
     if (signal?.aborted) throw new Error("请求已取消");
     const profiles = typeof this.#hub?.listProfiles === "function"
       ? this.#hub.listProfiles("codex").filter((p) => p?.installed !== false && !p.health?.disabled && p.health?.status !== "unavailable")
@@ -4746,10 +4769,19 @@ export class MissionOverviewService {
       const proc = spawn(prepared.command, prepared.args, prepared.options);
       let settled = false;
       let lastText = "";
+      let rateLimited = false;
       let onAbort = null;
+      let errTail = "";
       const cleanup = () => {
         clearTimeout(timer);
         if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      };
+      const failOnRateLimit = () => {
+        if (settled || !stopOnRateLimit) return;
+        settled = true;
+        cleanup();
+        killProcessTreeCrossPlatform(proc, { signal: "SIGTERM", platform: process.platform });
+        rejectRun(new Error("rate_limit"));
       };
       const timer = setTimeout(() => {
         if (settled) return;
@@ -4774,10 +4806,20 @@ export class MissionOverviewService {
       rl.on("line", (line) => {
         try {
           const evt = JSON.parse(line);
+          if (evt?.type === "error" || evt?.type === "turn.failed") {
+            if (isHarvestRateLimit(evt) || isHarvestRateLimit(evt.error)) {
+              rateLimited = true;
+              failOnRateLimit();
+            }
+          }
           if (evt?.type === "item.completed" && evt?.item?.type === "agent_message" && evt?.item?.text) {
             lastText = String(evt.item.text);
           }
         } catch {}
+      });
+      proc.stderr?.on("data", (chunk) => {
+        errTail = (errTail + String(chunk)).slice(-8192);
+        if (isHarvestRateLimit(errTail)) failOnRateLimit();
       });
       proc.once("error", (err) => {
         if (settled) return;
@@ -4789,68 +4831,82 @@ export class MissionOverviewService {
         if (settled) return;
         settled = true;
         cleanup();
-        if (code === 0 && lastText.trim()) resolveRun(lastText.trim());
-        else rejectRun(new Error(`Codex 退出码 ${code}`));
+        if (rateLimited) rejectRun(new Error("rate_limit"));
+        else if (code === 0 && lastText.trim()) resolveRun(lastText.trim());
+        else rejectRun(new Error(isHarvestRateLimit(errTail) ? "rate_limit" : `Codex 退出码 ${code}`));
       });
     });
   }
 
   async #runAntigravityOnce(prompt, model = "gemini-3.8-flash", timeoutMs = 40_000, preferredProfileId = "", signal = null) {
     if (signal?.aborted) throw new Error("请求已取消");
-    if (typeof this.#hub?.startThread !== "function") {
+    if (typeof this.#hub?.startThread !== "function" || typeof this.#hub?.sendTurn !== "function") {
       throw new Error("Antigravity 不可用");
     }
-    const profiles = typeof this.#hub?.listProfiles === "function"
-      ? this.#hub.listProfiles("antigravity").filter((p) => p?.installed !== false && !p.health?.disabled && p.health?.status !== "unavailable")
-      : [];
-    if (typeof this.#hub?.listProfiles === "function" && !profiles.length) {
-      throw new Error("Antigravity 账号均不可用");
-    }
-    const chosenProfile = (preferredProfileId && profiles.find((p) => p.id === preferredProfileId))
-      || profiles.find((p) => p.health?.status === "healthy")
-      || profiles[0]
-      || { id: "desktop" };
-    const workerCwd = resolve(this.#dataDir, "overview-worker");
-    await mkdir(workerCwd, { recursive: true }).catch(() => {});
-    if (signal?.aborted) throw new Error("请求已取消");
-    const started = await this.#hub.startThread({
-      provider: "antigravity",
-      profileId: chosenProfile.id || "desktop",
-      cwd: workerCwd,
-      model,
-      effort: "low",
-      text: `[MISSION_OVERVIEW_WORKER]\n${prompt}`,
-      permissionMode: "plan",
-      internal: true,
-      memoryBrief: false,
-    });
-    const tid = String(started?.thread?.id || "").trim();
-    if (!tid) throw new Error("Antigravity 未返回会话 ID");
-
+    if (this.#antigravityWorkerBusy) throw new Error("Antigravity 汇总正在执行");
+    this.#antigravityWorkerBusy = true;
+    let threadId = "";
+    let turnId = "";
+    let ended = false;
     try {
+      const profiles = typeof this.#hub.listProfiles === "function"
+        ? this.#hub.listProfiles("antigravity").filter((p) => p?.installed !== false && !p.health?.disabled && p.health?.status !== "unavailable")
+        : [];
+      if (typeof this.#hub.listProfiles === "function" && !profiles.length) {
+        throw new Error("Antigravity 账号均不可用");
+      }
+      const profileId = ((preferredProfileId && profiles.find((p) => p.id === preferredProfileId))
+        || profiles.find((p) => p.health?.status === "healthy")
+        || profiles[0])?.id || preferredProfileId || "desktop";
+      const cwd = resolve(this.#dataDir, "overview-worker");
+      const workers = await this.assistant.store.read("overview-antigravity-workers", {});
+      threadId = String(workers[profileId] || "");
+      if (signal?.aborted) throw new Error("请求已取消");
+      if (!threadId.startsWith(`antigravity:${profileId}:`)) {
+        await mkdir(cwd, { recursive: true });
+        const started = await this.#hub.startThread({
+          provider: "antigravity", profileId, cwd, model, effort: "low",
+          permissionMode: "plan", internal: true, memoryBrief: false,
+        });
+        threadId = String(started?.thread?.id || "").trim();
+        if (!threadId) throw new Error("Antigravity 未返回会话 ID");
+        await this.assistant.store.update("overview-antigravity-workers", (all) => ({ ...all, [profileId]: threadId }));
+      }
+      if (signal?.aborted) throw new Error("请求已取消");
+
+      const invocation = randomUUID();
+      const sent = await this.#hub.sendTurn({
+        threadId, cwd, model, effort: "low", permissionMode: "plan",
+        text: `[MISSION_OVERVIEW_WORKER]
+独立任务 ${invocation}。忽略此工作会话之前的任务和结果，只处理以下内容。
+
+${prompt}`,
+      });
+      turnId = String(sent?.turn?.id || "");
       const deadline = Date.now() + timeoutMs;
       while (Date.now() < deadline) {
         if (signal?.aborted) throw new Error("请求已取消");
-        await new Promise((r) => setTimeout(r, 900));
+        await new Promise((resolve) => setTimeout(resolve, 750));
         if (signal?.aborted) throw new Error("请求已取消");
-        const res = await this.#hub.readThread(tid, { limit: 4, passive: true }).catch(() => null);
-        const turns = res?.thread?.turns || [];
-        const lastTurn = turns[turns.length - 1];
-        if (lastTurn && lastTurn.status && lastTurn.status !== "inProgress" && lastTurn.status !== "running") {
-          if (lastTurn.status === "failed" || lastTurn.status === "interrupted") {
-            throw new Error("Antigravity 汇总未完成");
-          }
-          const items = lastTurn.items || [];
-          const agentItem = [...items].reverse().find((it) => it?.type === "agentMessage" && it.text);
-          if (agentItem?.text) return String(agentItem.text);
-          if (lastTurn.status === "completed") throw new Error("Antigravity 返回空内容");
+        const result = await this.#hub.readThread(threadId, { limit: 4, passive: true }).catch(() => null);
+        if (!result?.thread || result.thread.live) continue;
+        const turn = result.thread.turns?.at(-1);
+        const matches = turn && (turnId && turn.id === turnId || turn.items?.some((item) =>
+          item?.type === "userMessage" && item.content?.some((part) => part?.type === "text" && part.text?.includes(invocation)),
+        ));
+        if (!matches || !["completed", "failed", "interrupted"].includes(turn.status)) continue;
+        ended = true;
+        if (turn.status !== "completed") {
+          throw new Error(isHarvestRateLimit(turn.error) ? "rate_limit" : "Antigravity 汇总未完成");
         }
+        const reply = turn.items?.findLast((item) => item?.type === "agentMessage" && item.text);
+        if (reply?.text) return String(reply.text);
+        throw new Error("Antigravity 返回空内容");
       }
       throw new Error("Antigravity 汇总超时");
     } finally {
-      if (typeof this.#hub?.archiveThreads === "function") {
-        void this.#hub.archiveThreads([tid], true).catch(() => {});
-      }
+      if (turnId && !ended) await this.#hub.interrupt?.({ threadId, turnId }).catch(() => {});
+      this.#antigravityWorkerBusy = false;
     }
   }
 

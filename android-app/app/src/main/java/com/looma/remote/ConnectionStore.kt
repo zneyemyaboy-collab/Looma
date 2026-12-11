@@ -59,6 +59,14 @@ class ConnectionStore(context: Context) {
         prefs.edit().putString(KEY_PROFILES, arr.toString()).apply()
     }
 
+    fun getLineId(profileId: String): String = prefs.getString("line_id_" + profileId, "").orEmpty()
+
+    fun rememberLineId(profileId: String, lineId: String) {
+        if (getLineId(profileId) != lineId) {
+            prefs.edit().putString("line_id_" + profileId, lineId).apply()
+        }
+    }
+
     fun getActiveProfileId(): String = prefs.getString(KEY_ACTIVE_ID, "") ?: ""
 
     fun setActiveProfileId(id: String) {

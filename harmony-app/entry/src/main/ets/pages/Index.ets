@@ -8,6 +8,7 @@ import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ConnectionProfile, ConnectionStore } from '../model/ConnectionStore';
+import { findHealthyAlternate, lineKind, probeLine } from '../model/LineHealth';
 
 const WEB_LOG_DOMAIN = 0x0000;
 const WEB_LOG_TAG = 'AgentRemoteWeb';
@@ -218,6 +219,12 @@ struct Index {
   private pendingDownloadName: string = '';
   private nextNotificationId: number = 1000;
   private webAttached: boolean = false;
+  private linePageVisible: boolean = false;
+  private lineCheckTimer: number = -1;
+  private lineCheckEpoch: number = 0;
+  private lineFailures: number = 0;
+  private lineNavigationFailed: boolean = false;
+  private lineRecoveryAttempted: boolean = false;
   private pendingLoadUrl: string = '';
   private triedAutoReauthProfileId: string = '';
   private lastBackPressAt: number = 0;
@@ -232,6 +239,7 @@ struct Index {
 
   @State profiles: ConnectionProfile[] = [];
   @State activeProfile: ConnectionProfile | null = null;
+  @State lineLatencyMs: number = -1;
   @State initialWebUrl: string = '';
   @State currentPageUrl: string = '';
   @State loadProgress: number = 0;
@@ -264,7 +272,14 @@ struct Index {
     () => { this.startQrScan(); },
     () => { this.showManagerSheet = true; },
     () => { this.reloadCurrent(); },
-    () => { return this.activeProfile ? this.activeProfile.label : ''; },
+    () => {
+      const profile = this.activeProfile;
+      if (profile === null) {
+        return '';
+      }
+      const latency = this.lineLatencyMs >= 0 ? ' · ' + this.lineLatencyMs.toString() + ' ms' : '';
+      return lineKind(profile) + latency;
+    },
     (isDark: boolean) => { this.applySystemTheme(isDark); },
     (url: string, fileName: string) => { this.startMediaDownload(url, fileName); },
     () => { this.requestNotificationEnable(); },
@@ -1014,7 +1029,72 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    this.onPageHide();
     this.stopSplashCanvasLoop();
+  }
+
+  onPageShow(): void {
+    this.linePageVisible = true;
+    this.scheduleLineCheck(0);
+  }
+
+  onPageHide(): void {
+    this.linePageVisible = false;
+    this.lineCheckEpoch++;
+    clearTimeout(this.lineCheckTimer);
+  }
+
+  private scheduleLineCheck(delay: number): void {
+    clearTimeout(this.lineCheckTimer);
+    const epoch = ++this.lineCheckEpoch;
+    if (this.linePageVisible && this.activeProfile !== null) {
+      this.lineCheckTimer = setTimeout(() => {
+        this.checkActiveLine(epoch);
+      }, delay);
+    }
+  }
+
+  private async checkActiveLine(epoch: number): Promise<void> {
+    const profile = this.activeProfile;
+    if (profile === null || epoch !== this.lineCheckEpoch) {
+      return;
+    }
+    const knownLineId = this.store.getLineId(profile.id);
+    const current = await probeLine(profile);
+    if (epoch !== this.lineCheckEpoch) {
+      return;
+    }
+    if (current !== null && (!knownLineId || current.lineId === knownLineId || !current.lineId)) {
+      this.lineLatencyMs = current.latencyMs;
+      this.lineFailures = 0;
+      if (current.lineId) {
+        this.store.rememberLineId(profile.id, current.lineId);
+      }
+      if (this.lineNavigationFailed && !this.lineRecoveryAttempted && !this.isLoading) {
+        this.reloadCurrent();
+        this.lineRecoveryAttempted = true;
+        return;
+      }
+    } else {
+      this.lineLatencyMs = -1;
+      this.lineFailures++;
+      this.lineRecoveryAttempted = false;
+      if (this.lineFailures >= 2 && knownLineId) {
+        const alternate = await findHealthyAlternate(this.profiles, profile, knownLineId);
+        if (epoch !== this.lineCheckEpoch) {
+          return;
+        }
+        if (alternate !== null) {
+          this.store.rememberLineId(alternate.profile.id, knownLineId);
+          this.store.setActiveProfile(alternate.profile.id);
+          this.connectToProfile(alternate.profile, false);
+          this.lineLatencyMs = alternate.latencyMs;
+          this.showTip('已切换至' + lineKind(alternate.profile) + ' · ' + alternate.latencyMs.toString() + ' ms');
+          return;
+        }
+      }
+    }
+    this.scheduleLineCheck(this.lineFailures === 1 ? 4000 : 15000);
   }
 
   aboutToAppear(): void {
@@ -1070,16 +1150,6 @@ struct Index {
     return true;
   }
 
-  private kindBadgeText(kind: string): string {
-    if (kind === 'lan') {
-      return '局域网';
-    }
-    if (kind === 'tunnel') {
-      return '公网隧道';
-    }
-    return '自定义';
-  }
-
   private kindBadgeColor(kind: string): string {
     if (kind === 'lan') {
       return '#52B788';
@@ -1095,13 +1165,12 @@ struct Index {
       { headerKey: 'X-Pinggy-No-Screen', headerValue: '1' },
       { headerKey: 'X-Pinggy-No-Screen-Cookie', headerValue: 'true' }
     ];
-    hilog.info(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'loadIntoWeb target=%{public}s', targetUrl);
     try {
       this.webController.loadUrl(targetUrl, headers);
     } catch (error) {
       const err = error as BusinessError;
-      hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'loadUrl failed: %{public}s', err.message);
-      this.loadErrorMessage = '页面跳转失败：' + err.message;
+      hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'loadUrl failed: %{public}d', err.code);
+      this.loadErrorMessage = '页面跳转失败 (' + err.code.toString() + ')';
     }
   }
 
@@ -1109,6 +1178,11 @@ struct Index {
     const hasConnectToken = profile.pairUrl.indexOf('/connect/') >= 0;
     const targetUrl = (usePairUrl || hasConnectToken) ? profile.pairUrl : (profile.origin + '/m');
     this.activeProfile = profile;
+    this.lineFailures = 0;
+    this.lineLatencyMs = -1;
+    this.lineNavigationFailed = false;
+    this.lineRecoveryAttempted = false;
+    this.scheduleLineCheck(0);
     this.triedAutoReauthProfileId = '';
     this.loadErrorMessage = '';
     this.showManagerSheet = false;
@@ -1133,6 +1207,7 @@ struct Index {
     this.profiles = this.store.loadProfiles();
     this.manualUrlInput = '';
     this.showTip('已连接：' + saved.label);
+    this.store.rememberLineId(saved.id, '');
     this.connectToProfile(saved, true);
   }
 
@@ -1402,14 +1477,12 @@ struct Index {
                 this.loadErrorMessage = '';
                 if (event && event.url) {
                   this.currentPageUrl = event.url;
-                  hilog.info(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onPageBegin url=%{public}s', event.url);
                 }
               })
               .onPageEnd((event) => {
                 this.isLoading = false;
                 if (event && event.url) {
                   this.currentPageUrl = event.url;
-                  hilog.info(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onPageEnd url=%{public}s', event.url);
                   if (event.url === 'about:blank' && this.pendingLoadUrl.length > 0) {
                     const nextUrl = this.pendingLoadUrl;
                     this.pendingLoadUrl = '';
@@ -1432,7 +1505,8 @@ struct Index {
               .onTitleReceive((event) => {
                 if (event && event.title && this.isDeadTunnelTitle(event.title)) {
                   this.isLoading = false;
-                  this.loadErrorMessage = `公网隧道或服务端已断开 (${event.title.trim()})，请切换备用线路或重新扫码`;
+                  this.lineNavigationFailed = true;
+                  this.loadErrorMessage = '公网隧道或服务端已断开，请稍后重试或切换线路';
                   this.splashPageReady = true;
                   this.tryDismissSplash();
                 }
@@ -1440,15 +1514,13 @@ struct Index {
               .onErrorReceive((event) => {
                 if (event && event.request.isMainFrame()) {
                   const errCode = event.error.getErrorCode();
-                  const errInfo = event.error.getErrorInfo();
-                  const reqUrl = event.request.getRequestUrl();
                   if (errCode === -3) {
-                    hilog.info(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'Ignored benign ERR_ABORTED on %{public}s', reqUrl);
                     return;
                   }
                   this.isLoading = false;
-                  hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onErrorReceive code=%{public}d info=%{public}s url=%{public}s', errCode, errInfo, reqUrl);
-                  this.loadErrorMessage = `暂时无法连接电脑 (${errCode}: ${errInfo})`;
+                  this.lineNavigationFailed = true;
+                  hilog.error(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onErrorReceive code=%{public}d', errCode);
+                  this.loadErrorMessage = '暂时无法连接电脑 (' + errCode.toString() + ')';
                   this.splashPageReady = true;
                   this.tryDismissSplash();
                 }
@@ -1457,7 +1529,7 @@ struct Index {
                 if (event && event.request.isMainFrame()) {
                   const statusCode = event.response.getResponseCode();
                   const reqUrl = event.request.getRequestUrl();
-                  hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onHttpErrorReceive status=%{public}d url=%{public}s', statusCode, reqUrl);
+                  hilog.warn(WEB_LOG_DOMAIN, WEB_LOG_TAG, 'onHttpErrorReceive status=%{public}d', statusCode);
                   if (statusCode === 401 || statusCode === 403) {
                     if (
                       this.activeProfile !== null
@@ -1476,6 +1548,7 @@ struct Index {
                     return;
                   }
                   if (statusCode >= 500) {
+                    this.lineNavigationFailed = true;
                     this.isLoading = false;
                     this.loadErrorMessage = this.formatHttpErrorMessage(statusCode);
                     this.splashPageReady = true;
@@ -1854,7 +1927,7 @@ struct Index {
                 Row({ space: 8 }) {
                   Column({ space: 4 }) {
                     Row({ space: 6 }) {
-                      Text(this.kindBadgeText(item.kind))
+                      Text(lineKind(item))
                         .fontSize(10)
                         .fontColor('#141413')
                         .backgroundColor(this.kindBadgeColor(item.kind))
@@ -1867,7 +1940,8 @@ struct Index {
                         .maxLines(1)
                         .textOverflow({ overflow: TextOverflow.Ellipsis })
                     }
-                    Text(item.origin)
+                    Text(item.origin + (this.activeProfile?.id === item.id && this.lineLatencyMs >= 0
+                      ? ' · ' + this.lineLatencyMs.toString() + ' ms' : ''))
                       .fontSize(11)
                       .fontColor('#76726A')
                       .maxLines(1)

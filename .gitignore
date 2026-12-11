@@ -48,6 +48,8 @@ android-app/captures/
 # Large binaries & compiled packages (distributed via GitHub Releases)
 tools/cloudflared
 tools/cloudflared.exe
+tools/LoomaHiddenHost*.exe
+tools/LoomaHiddenHost.exe.previous
 dist/*.hap
 dist/*.apk
 dist/*.aab

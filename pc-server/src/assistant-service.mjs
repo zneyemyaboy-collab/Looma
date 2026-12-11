@@ -1,6 +1,6 @@
 import { stat } from "node:fs/promises";
 import { MemoryVault, resolveEffectiveVaultPath, resolveVaultPath } from "./memory-vault.mjs";
-import { AssistantLLM, cleanForSpeech } from "./assistant-llm.mjs";
+import { AssistantLLM, cleanForSpeech, isHarvestRateLimit } from "./assistant-llm.mjs";
 import { AssistantStore } from "./assistant-store.mjs";
 import { TaskStore, buildTaskTree, cleanTaskCriteria } from "./task-store.mjs";
 import { createHash } from "node:crypto";
@@ -23,9 +23,10 @@ const tourBubble = (name, verdict) => {
   return `${chars.length > room ? `${chars.slice(0, room - 1).join("")}…` : chars.join("")}：${verdict}`;
 };
 const normal = (s) => String(s || "").toLowerCase().replace(/[\p{P}\s]/gu, "");
-const JUDGE_WINDOW_MS = 14 * 86_400_000;
+const JUDGE_HOUR_MS = 60 * 60_000;
+const JUDGE_PER_HOUR = 6;
+const JUDGE_INTERVAL_MS = 30_000;
 const JUDGE_RETRY_MS = 30 * 60_000;
-const JUDGE_CONCURRENCY = 2;
 const threadsOfTopic = (topic) => [...(topic.activeThreads || []), ...(topic.archivedThreads || [])];
 const criteriaKey = (criteria = []) => criteria.length ? `#${createHash("sha256").update(criteria.join("\n")).digest("hex").slice(0, 12)}` : "";
 function cleanCriteria(value) {
@@ -117,12 +118,14 @@ export class AssistantService {
   #tails = new Map();
   #reading = new Set();
   #judgments = null;
-  #judgeQueue = [];
   #judgeFailures = new Map();
-  #judging = 0;
+  #judgeInFlight = false;
+  #judgeStarts = [];
+  #judgeCooldownUntil = 0;
+  #judgeEnabled;
+  #serviceStartedAt;
   #judgedTimer = null;
   #wipCache = new Map();
-  #judgeInFlight = new Set();
   #notices;
   #proposals;
   // `automations` ({ list, run }) is attached by the host once the scheduler exists.
@@ -132,6 +135,8 @@ export class AssistantService {
     this.dataDir = dataDir;
     this.env = env;
     this.now = now;
+    this.#serviceStartedAt = now();
+    this.#judgeEnabled = String(env.AGENT_CONTROL_BG_HARVEST_AI || "").trim() === "1";
     this.vault = vault;
     this.taskStore = taskStore || hub?.taskStore || (dataDir ? new TaskStore({ dataDir, now }) : null);
     this.evidenceBudgetMs = evidenceBudgetMs;
@@ -214,7 +219,7 @@ export class AssistantService {
   // start can mean hundreds of transcript reads, so the overview waits at most
   // `evidenceBudgetMs`; unfinished reads keep going in the background and show
   // up on the next overview refresh.
-  async readThreadEvidence(threads = []) {
+  async readThreadEvidence(threads = [], { allowHarvestAi = false } = {}) {
     const meta = this.hub?.listThreadsMeta?.() || {};
     const visible = threads.filter((t) => !t.internal && !meta[t.id]?.internal);
     const canRead = typeof this.hub?.readThread === "function";
@@ -246,6 +251,7 @@ export class AssistantService {
     const criteriaOf = new Map();
     for (const ticket of await this.openTickets()) for (const id of ticket.threadIds) if (ticket.criteria.length) criteriaOf.set(id, ticket.criteria);
     const toJudge = [];
+    const judgeEnabled = allowHarvestAi && this.#judgeEnabled;
     const out = visible.map((t) => {
       if (!needsRead(t)) { this.#tails.delete(t.id); return t; }
       const cached = this.#tails.get(t.id);
@@ -255,7 +261,7 @@ export class AssistantService {
       const criteria = criteriaOf.get(t.id) || [];
       const key = `${cached.fingerprint}${criteriaKey(criteria)}`;
       const judged = judgments[t.id]?.fingerprint === key ? judgments[t.id] : null;
-      if (!judged && this.#judgeable(t, cached, key)) toJudge.push({ id: t.id, updatedAt: t.updatedAt, base: cached.fingerprint, key, criteria });
+      if (judgeEnabled && !judged && this.#judgeable(t, cached, key)) toJudge.push({ id: t.id, updatedAt: t.updatedAt, base: cached.fingerprint, key, criteria });
       // The model's verdict replaces the wording heuristic; until it arrives
       // (or when no model answers) the heuristic stays as the fallback — except
       // for criteria, which only a model can check.
@@ -263,7 +269,10 @@ export class AssistantService {
         : criteria.length && cached.tail ? { ...cached.tail, evidence: null } : cached.tail;
       return { ...t, assistantTail: tail, lastError: t.lastError || cached.lastError };
     });
-    if (toJudge.length) void this.#enqueueJudgments(toJudge);
+    if (toJudge.length) {
+      toJudge.sort((a, b) => timestamp(b.updatedAt) - timestamp(a.updatedAt));
+      void this.#tryJudge(toJudge[0]);
+    }
     return out;
   }
 
@@ -276,31 +285,29 @@ export class AssistantService {
     const tail = cached.tail;
     if (!cached.judgeInput || !tail || tail.role !== "assistant" || tail.status !== "completed" || tail.error || tail.asking) return false;
     if (t.live || t.pendingCount > 0 || t.queuedCount > 0 || t.lastError || cached.lastError || t.lastTurnStatus === "failed") return false;
-    if (this.now() - timestamp(t.updatedAt) > JUDGE_WINDOW_MS) return false;
+    if (timestamp(t.updatedAt) <= this.#serviceStartedAt) return false;
     const failed = this.#judgeFailures.get(t.id);
     return !(failed && failed.fingerprint === key && this.now() - failed.at < JUDGE_RETRY_MS);
   }
 
-  async #enqueueJudgments(jobs) {
-    if (!await this.llm.available?.()) return;
-    // In-flight jobs have left the queue but must not be judged twice.
-    const queued = new Set([...this.#judgeQueue.map((job) => `${job.id}:${job.key}`), ...this.#judgeInFlight]);
-    const fresh = jobs.filter((job) => !queued.has(`${job.id}:${job.key}`)).sort((a, b) => timestamp(b.updatedAt) - timestamp(a.updatedAt));
-    // Newest work first: it is what the park is showing right now.
-    this.#judgeQueue.unshift(...fresh);
-    while (this.#judging < JUDGE_CONCURRENCY && this.#judgeQueue.length) void this.#judgeNext();
-  }
+  async #tryJudge(job) {
+    const now = this.now();
+    if (this.#judgeInFlight || now < this.#judgeCooldownUntil) return;
+    this.#judgeStarts = this.#judgeStarts.filter((at) => now - at < JUDGE_HOUR_MS);
+    if (this.#judgeStarts.length >= JUDGE_PER_HOUR
+      || (this.#judgeStarts.length && now - this.#judgeStarts.at(-1) < JUDGE_INTERVAL_MS)) return;
 
-  async #judgeNext() {
-    const job = this.#judgeQueue.shift();
-    if (!job) return;
-    this.#judging++;
-    this.#judgeInFlight.add(`${job.id}:${job.key}`);
+    this.#judgeInFlight = true;
     try {
+      if (!await this.llm.available?.()) return;
       const cached = this.#tails.get(job.id);
-      if (cached?.fingerprint !== job.base || !cached.judgeInput) return;
+      if (cached?.fingerprint !== job.base || !cached.judgeInput || this.#judgments[job.id]?.fingerprint === job.key) return;
+      this.#judgeStarts.push(this.now());
       const verdict = await this.llm.judgeHarvest({ ...cached.judgeInput, criteria: job.criteria });
-      if (!verdict) { this.#judgeFailures.set(job.id, { fingerprint: job.key, at: this.now() }); return; }
+      if (!verdict) {
+        this.#judgeFailures.set(job.id, { fingerprint: job.key, at: this.now() });
+        return;
+      }
       this.#judgeFailures.delete(job.id);
       const record = { fingerprint: job.key, ...verdict, at: new Date(this.now()).toISOString() };
       this.#judgments[job.id] = record;
@@ -312,10 +319,12 @@ export class AssistantService {
         return next;
       }).catch(() => {});
       this.#notifyJudged();
+    } catch (error) {
+      const at = this.now();
+      this.#judgeFailures.set(job.id, { fingerprint: job.key, at });
+      if (isHarvestRateLimit(error)) this.#judgeCooldownUntil = at + JUDGE_RETRY_MS;
     } finally {
-      this.#judgeInFlight.delete(`${job.id}:${job.key}`);
-      this.#judging--;
-      if (this.#judgeQueue.length) void this.#judgeNext();
+      this.#judgeInFlight = false;
     }
   }
 

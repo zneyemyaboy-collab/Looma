@@ -58,6 +58,8 @@ import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 class LoomaJsBridge(
@@ -116,6 +118,14 @@ class MainActivity : AppCompatActivity() {
     private var profiles: MutableList<ConnectionProfile> = mutableListOf()
     private var activeProfile: ConnectionProfile? = null
     private var triedAutoReauthProfileId: String = ""
+    private val lineProbeExecutor = Executors.newFixedThreadPool(4)
+    private var lineCheckEpoch = 0
+    private var lineCheckTask: Runnable? = null
+    private var lineMonitoring = false
+    private var lineFailures = 0
+    private var lineLatencyMs = -1L
+    private var lineNavigationFailed = false
+    private var lineRecoveryAttempted = false
     private var isDarkTheme: Boolean = false
     private var lastBackAt: Long = 0L
     private var lastTopSafeTapAt: Long = 0L
@@ -206,12 +216,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        lineMonitoring = true
+        scheduleLineCheck(0)
+    }
+
+    override fun onStop() {
+        lineMonitoring = false
+        scheduleLineCheck(0)
+        super.onStop()
+    }
+
     override fun onPause() {
         super.onPause()
         runCatching { CookieManager.getInstance().flush() }
     }
 
     override fun onDestroy() {
+        lineProbeExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
         splashCube.stopAnimationLoop()
         webView.destroy()
@@ -324,7 +347,9 @@ class MainActivity : AppCompatActivity() {
             onScan = { mainHandler.post { launchQrScanner() } },
             onLines = { mainHandler.post { openLineManagerSheet() } },
             onReload = { mainHandler.post { reloadCurrentPage() } },
-            onLabel = { activeProfile?.label ?: "" },
+            onLabel = {
+                activeProfile?.let { lineKind(it) + if (lineLatencyMs >= 0) " · $lineLatencyMs ms" else "" }.orEmpty()
+            },
             onTheme = { dark -> mainHandler.post { applySystemBars(dark, splashMode = false) } },
             onDownload = { url, fileName -> mainHandler.post { startNativeDownload(url, fileName) } },
             onRequestNotificationPermission = { mainHandler.post { requestNativeNotificationPermission() } },
@@ -369,8 +394,8 @@ class MainActivity : AppCompatActivity() {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
                     val code = error?.errorCode ?: -1
-                    val desc = error?.description?.toString().orEmpty()
-                    offlineMsgView.text = "暂时无法连接电脑 ($code)\n$desc"
+                    lineNavigationFailed = true
+                    offlineMsgView.text = "暂时无法连接电脑 ($code)"
                     offlineOverlay.visibility = View.VISIBLE
                     splashPageReady = true
                     tryDismissSplash()
@@ -405,6 +430,7 @@ class MainActivity : AppCompatActivity() {
                         return
                     }
                     if (status >= 500) {
+                        lineNavigationFailed = true
                         offlineMsgView.text = formatHttpErrorMessage(status)
                         offlineOverlay.visibility = View.VISIBLE
                         splashPageReady = true
@@ -419,6 +445,7 @@ class MainActivity : AppCompatActivity() {
                 super.onReceivedTitle(view, title)
                 val clean = title?.trim().orEmpty()
                 if (isDeadTunnelTitle(clean)) {
+                    lineNavigationFailed = true
                     offlineMsgView.text = "公网隧道或服务端已断开 ($clean)\n请切换备用线路或重新扫码"
                     offlineOverlay.visibility = View.VISIBLE
                     splashPageReady = true
@@ -767,6 +794,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showWelcomeState() {
         activeProfile = null
+        scheduleLineCheck(0)
         offlineOverlay.visibility = View.GONE
         welcomeOverlay.visibility = View.VISIBLE
         splashPageReady = true
@@ -780,12 +808,18 @@ class MainActivity : AppCompatActivity() {
             return
         }
         profiles = store.loadProfiles()
+        store.rememberLineId(profile.id, "")
         connectToProfile(profile, forcePairUrl = true)
         Toast.makeText(this, "已连接：${profile.label}", Toast.LENGTH_SHORT).show()
     }
 
     private fun connectToProfile(profile: ConnectionProfile, forcePairUrl: Boolean) {
         activeProfile = profile
+        lineLatencyMs = -1
+        lineNavigationFailed = false
+        lineRecoveryAttempted = false
+        lineFailures = 0
+        scheduleLineCheck(0)
         triedAutoReauthProfileId = ""
         store.setActiveProfileId(profile.id)
         welcomeOverlay.visibility = View.GONE
@@ -796,6 +830,72 @@ class MainActivity : AppCompatActivity() {
             "${profile.origin}/m"
         }
         loadIntoWeb(target)
+    }
+
+    private fun scheduleLineCheck(delay: Long) {
+        lineCheckTask?.let { mainHandler.removeCallbacks(it) }
+        val epoch = ++lineCheckEpoch
+        val profile = activeProfile ?: return
+        if (!lineMonitoring) return
+        lineCheckTask = Runnable { checkActiveLine(profile, epoch) }.also {
+            mainHandler.postDelayed(it, delay)
+        }
+    }
+
+    private fun checkActiveLine(profile: ConnectionProfile, epoch: Int) {
+        val knownLineId = store.getLineId(profile.id)
+        lineProbeExecutor.execute {
+            val current = probeLine(profile)
+            mainHandler.post {
+                if (epoch == lineCheckEpoch) applyLineCheck(profile, knownLineId, current, epoch)
+            }
+        }
+    }
+
+    private fun applyLineCheck(profile: ConnectionProfile, knownLineId: String, current: LineHealth?, epoch: Int) {
+        if (current != null && (knownLineId.isEmpty() || current.lineId == knownLineId || current.lineId.isEmpty())) {
+            lineFailures = 0
+            lineLatencyMs = current.latencyMs
+            if (current.lineId.isNotEmpty()) store.rememberLineId(profile.id, current.lineId)
+            if (lineNavigationFailed && !lineRecoveryAttempted) {
+                reloadCurrentPage()
+                lineRecoveryAttempted = true
+            } else {
+                scheduleLineCheck(15_000)
+            }
+            return
+        }
+        lineLatencyMs = -1
+        lineFailures++
+        lineRecoveryAttempted = false
+        if (lineFailures < 2 || knownLineId.isEmpty()) {
+            scheduleLineCheck(if (lineFailures == 1) 4_000 else 15_000)
+            return
+        }
+
+        val candidates = profiles.filter { it.id != profile.id }
+        val checks = candidates.map { candidate ->
+            CompletableFuture.supplyAsync({ candidate to probeLine(candidate) }, lineProbeExecutor)
+        }
+        CompletableFuture.allOf(*checks.toTypedArray()).thenRun {
+            val best = checks.mapNotNull { check ->
+                val (candidate, health) = check.join()
+                health?.takeIf { it.lineId == knownLineId && (!it.authRequired || candidate.connectUrl.contains("/connect/")) }
+                    ?.let { candidate to it }
+            }.minWithOrNull(compareBy({ linePriority(it.first) }, { it.second.latencyMs }))
+            mainHandler.post {
+                if (epoch != lineCheckEpoch) return@post
+                if (best == null) {
+                    scheduleLineCheck(15_000)
+                } else {
+                    val (alternate, health) = best
+                    store.rememberLineId(alternate.id, knownLineId)
+                    connectToProfile(alternate, forcePairUrl = false)
+                    lineLatencyMs = health.latencyMs
+                    Toast.makeText(this, "已切换至" + lineKind(alternate) + " · " + lineLatencyMs + " ms", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     private fun loadIntoWeb(url: String) {
@@ -942,11 +1042,7 @@ class MainActivity : AppCompatActivity() {
                     orientation = LinearLayout.VERTICAL
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
-                val kindTag = when (p.kind) {
-                    "lan" -> "局域网 · 低延迟"
-                    "tunnel" -> "公网隧道"
-                    else -> "自定义"
-                }
+                val kindTag = lineKind(p)
                 info.addView(TextView(this).apply {
                     text = if (isCurrent) "● ${p.label}" else p.label
                     setTextColor(if (isCurrent) Color.parseColor("#D97757") else textMain)
@@ -955,7 +1051,7 @@ class MainActivity : AppCompatActivity() {
                     isSingleLine = true
                 })
                 info.addView(TextView(this).apply {
-                    text = "$kindTag · ${p.origin}"
+                    text = "$kindTag · " + (if (isCurrent && lineLatencyMs >= 0) "$lineLatencyMs ms · " else "") + p.origin
                     setTextColor(textMuted)
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                     isSingleLine = true
