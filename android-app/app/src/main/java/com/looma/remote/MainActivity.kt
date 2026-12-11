@@ -632,6 +632,7 @@ class MainActivity : AppCompatActivity() {
     private val letterViews = mutableListOf<TextView>()
     private lateinit var brandRuleView: View
     private lateinit var subBrandView: TextView
+    private lateinit var quoteAuthorView: TextView
 
     private fun createSplashOverlay(): LinearLayout {
         val bg = GradientDrawable(
@@ -649,13 +650,14 @@ class MainActivity : AppCompatActivity() {
             isClickable = true
             isFocusable = true
 
+            val stageWidth = (resources.displayMetrics.widthPixels - dp(20)).coerceAtMost(dp(368))
             splashCube = SplashCubeView(context).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(236), dp(236)).apply {
-                    bottomMargin = dp(16)
+                layoutParams = LinearLayout.LayoutParams(stageWidth, dp(254)).apply {
+                    bottomMargin = dp(12)
                 }
                 alpha = 0f
-                scaleX = 0.94f
-                scaleY = 0.94f
+                scaleX = 0.96f
+                scaleY = 0.96f
             }
             addView(splashCube)
 
@@ -665,15 +667,15 @@ class MainActivity : AppCompatActivity() {
             }
             letterViews.clear()
             val word = listOf("C", "a", "n", "t", "o", "r")
-            word.forEachIndexed { idx, ch ->
+            word.forEach { ch ->
                 val tv = TextView(context).apply {
                     text = ch
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 31f)
-                    typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setTextColor(Color.parseColor(if (idx == word.lastIndex) "#D96843" else "#1F1E1C"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 38f)
+                    typeface = Typeface.SERIF
+                    setTextColor(Color.parseColor("#1F1E1C"))
                     alpha = 0f
                     translationY = dp(18).toFloat()
-                    setPadding(dp(3), 0, dp(3), 0)
+                    setPadding(dp(4), 0, dp(4), 0)
                 }
                 letterViews.add(tv)
                 lettersRow.addView(tv)
@@ -681,32 +683,47 @@ class MainActivity : AppCompatActivity() {
             addView(lettersRow)
 
             brandRuleView = View(context).apply {
-                background = GradientDrawable(
-                    GradientDrawable.Orientation.LEFT_RIGHT,
-                    intArrayOf(
-                        Color.parseColor("#00D97757"),
-                        Color.parseColor("#D97757"),
-                        Color.parseColor("#00F17A3E")
-                    )
-                ).apply { cornerRadius = dp(1).toFloat() }
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#D96843"))
+                    cornerRadius = dp(1).toFloat()
+                }
                 alpha = 0f
-                scaleX = 0.05f
-                layoutParams = LinearLayout.LayoutParams(dp(44), dp(2)).apply {
-                    topMargin = dp(12)
-                    bottomMargin = dp(12)
+                scaleX = 0.04f
+                layoutParams = LinearLayout.LayoutParams(dp(56), maxOf(2, (1.5f * resources.displayMetrics.density).toInt())).apply {
+                    topMargin = dp(13)
+                    bottomMargin = dp(14)
                 }
             }
             addView(brandRuleView)
 
             subBrandView = TextView(context).apply {
-                text = "CODEX · ANTIGRAVITY · DEEPSEEK"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-                setTextColor(Color.parseColor("#8C857B"))
-                letterSpacing = 0.22f
+                text = "“A symphony must be like the world.”"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC)
+                setTextColor(Color.parseColor("#60584E"))
+                gravity = Gravity.CENTER
+                setPadding(dp(20), 0, dp(20), 0)
                 alpha = 0f
                 translationY = dp(10).toFloat()
             }
             addView(subBrandView)
+
+            quoteAuthorView = TextView(context).apply {
+                text = "—  GUSTAV MAHLER"
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                setTextColor(Color.parseColor("#9A9084"))
+                letterSpacing = 0.24f
+                gravity = Gravity.CENTER
+                alpha = 0f
+                translationY = dp(8).toFloat()
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    topMargin = dp(8)
+                }
+            }
+            addView(quoteAuthorView)
         }
     }
 
@@ -714,7 +731,7 @@ class MainActivity : AppCompatActivity() {
         splashCube.startAnimationLoop()
         splashCube.animate()
             .alpha(1f).scaleX(1f).scaleY(1f)
-            .setDuration(540L)
+            .setDuration(460L)
             .setInterpolator(DecelerateInterpolator())
             .start()
 
@@ -722,22 +739,29 @@ class MainActivity : AppCompatActivity() {
         letterViews.forEachIndexed { idx, tv ->
             tv.animate()
                 .alpha(1f).translationY(0f)
-                .setStartDelay(300L + idx * 54L)
-                .setDuration(460L)
+                .setStartDelay(480L + idx * 50L)
+                .setDuration(440L)
                 .setInterpolator(friction)
                 .start()
         }
 
         brandRuleView.animate()
-            .alpha(0.9f).scaleX(1f)
-            .setStartDelay(520L)
-            .setDuration(440L)
+            .alpha(0.78f).scaleX(1f)
+            .setStartDelay(760L)
+            .setDuration(420L)
             .setInterpolator(friction)
             .start()
 
         subBrandView.animate()
             .alpha(1f).translationY(0f)
-            .setStartDelay(620L)
+            .setStartDelay(880L)
+            .setDuration(440L)
+            .setInterpolator(DecelerateInterpolator())
+            .start()
+
+        quoteAuthorView.animate()
+            .alpha(1f).translationY(0f)
+            .setStartDelay(1020L)
             .setDuration(420L)
             .setInterpolator(DecelerateInterpolator())
             .start()
@@ -746,20 +770,20 @@ class MainActivity : AppCompatActivity() {
             splashMinDone = true
             if (activeProfile == null) splashPageReady = true
             tryDismissSplash()
-        }, 1260L)
+        }, 1780L)
 
         mainHandler.postDelayed({
             splashMinDone = true
             splashPageReady = true
             tryDismissSplash()
-        }, 2600L)
+        }, 3000L)
     }
 
     private fun tryDismissSplash() {
         if (splashDismissed || !splashMinDone || !splashPageReady) return
         splashDismissed = true
         splashOverlay.animate()
-            .alpha(0f).scaleX(1.055f).scaleY(1.055f)
+            .alpha(0f).scaleX(1.045f).scaleY(1.045f)
             .setDuration(400L)
             .setInterpolator(PathInterpolator(0.4f, 0f, 0.2f, 1f))
             .withEndAction {

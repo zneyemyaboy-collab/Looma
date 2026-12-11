@@ -9,96 +9,10 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ConnectionProfile, ConnectionStore } from '../model/ConnectionStore';
 import { findHealthyAlternate, lineKind, probeLine } from '../model/LineHealth';
+import { CantorSplashRenderer } from '../model/CantorSplashRenderer';
 
 const WEB_LOG_DOMAIN = 0x0000;
 const WEB_LOG_TAG = 'AgentRemoteWeb';
-
-class SplashDotSeed {
-  ix: number;
-  iy: number;
-  iz: number;
-  sx: number;
-  sy: number;
-  sz: number;
-  delay: number;
-
-  constructor(ix: number, iy: number, iz: number, sx: number, sy: number, sz: number, delay: number) {
-    this.ix = ix;
-    this.iy = iy;
-    this.iz = iz;
-    this.sx = sx;
-    this.sy = sy;
-    this.sz = sz;
-    this.delay = delay;
-  }
-}
-
-class ProjectedSplashDot {
-  key: string;
-  ix: number;
-  iy: number;
-  iz: number;
-  x: number;
-  y: number;
-  zCam: number;
-  depth: number;
-  isTop: boolean;
-  alphaMul: number;
-  sheenBoost: number;
-
-  constructor(
-    key: string,
-    ix: number,
-    iy: number,
-    iz: number,
-    x: number,
-    y: number,
-    zCam: number,
-    depth: number,
-    isTop: boolean,
-    alphaMul: number,
-    sheenBoost: number
-  ) {
-    this.key = key;
-    this.ix = ix;
-    this.iy = iy;
-    this.iz = iz;
-    this.x = x;
-    this.y = y;
-    this.zCam = zCam;
-    this.depth = depth;
-    this.isTop = isTop;
-    this.alphaMul = alphaMul;
-    this.sheenBoost = sheenBoost;
-  }
-}
-
-function buildSplashDotSeeds(): Array<SplashDotSeed> {
-  const seeds: Array<SplashDotSeed> = [];
-  const goldenAngle: number = 2.3999632297;
-  let k: number = 0;
-  for (let iy = -1; iy <= 1; iy++) {
-    for (let ix = -1; ix <= 1; ix++) {
-      for (let iz = -1; iz <= 1; iz++) {
-        const theta: number = k * goldenAngle + 0.45;
-        const yNorm: number = 1 - ((k + 0.5) / 27) * 2;
-        const ring: number = Math.sqrt(Math.max(0.05, 1 - yNorm * yNorm));
-        const distNorm: number = Math.sqrt(ix * ix + iy * iy + iz * iz) / 1.732;
-        const shellR: number = 2.15 + (k % 3) * 0.48 + distNorm * 0.55;
-        const sx: number = Math.cos(theta) * ring * shellR;
-        const sy: number = yNorm * shellR * 0.88;
-        const sz: number = Math.sin(theta) * ring * shellR;
-        // Outer orbital nodes swirl in slightly after inner lattice anchors
-        const delay: number = Math.round(distNorm * 115 + (iy + 1) * 18);
-        seeds.push(new SplashDotSeed(ix, iy, iz, sx, sy, sz, delay));
-        k++;
-      }
-    }
-  }
-  return seeds;
-}
-
-const SPLASH_DOT_SEEDS: Array<SplashDotSeed> = buildSplashDotSeeds();
 
 interface NativeNoticePayload {
   id?: string;
@@ -236,6 +150,7 @@ struct Index {
   private splashFrameTimer: number = -1;
   private splashCanvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
   private splashCanvasCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.splashCanvasSettings);
+  private splashRenderer: CantorSplashRenderer = new CantorSplashRenderer();
 
   @State profiles: ConnectionProfile[] = [];
   @State activeProfile: ConnectionProfile | null = null;
@@ -269,6 +184,8 @@ struct Index {
   @State brandRuleOpacity: number = 0;
   @State subBrandOpacity: number = 0;
   @State subBrandOffsetY: number = 10;
+  @State quoteAuthorOpacity: number = 0;
+  @State quoteAuthorOffsetY: number = 8;
 
   private nativeBridge: HarmonyBridgeProxy = new HarmonyBridgeProxy(
     () => { this.startQrScan(); },
@@ -564,359 +481,23 @@ struct Index {
     }
   }
 
-  private clamp01(v: number): number {
-    return v < 0 ? 0 : (v > 1 ? 1 : v);
-  }
-
-  private easeOutCubic(t: number): number {
-    const u: number = 1 - this.clamp01(t);
-    return 1 - u * u * u;
-  }
-
-  private easeOutBackSoft(t: number): number {
-    const x: number = this.clamp01(t);
-    const c1: number = 1.12;
-    const c3: number = c1 + 1;
-    const xm: number = x - 1;
-    return 1 + c3 * xm * xm * xm + c1 * xm * xm;
-  }
-
-  private easeInOutQuint(t: number): number {
-    const x: number = this.clamp01(t);
-    return x < 0.5 ? 16 * x * x * x * x * x : 1 - Math.pow(-2 * x + 2, 5) / 2;
-  }
-
-  private mixNum(a: number, b: number, t: number): number {
-    return a + (b - a) * t;
-  }
-
-  private drawSplashCubeFrame(elapsedMs: number): void {
-    const ctx: CanvasRenderingContext2D = this.splashCanvasCtx;
-    const w: number = ctx.width;
-    const h: number = ctx.height;
-    if (w <= 0 || h <= 0) {
-      return;
-    }
-    ctx.clearRect(0, 0, w, h);
-
-    const cx: number = w * 0.5;
-    const cy: number = h * 0.485;
-    const unitPx: number = Math.min(w, h) * 0.146;
-
-    // Gentle living micro-levitation after initial settle
-    const idleSec: number = Math.max(0, (elapsedMs - 1020) * 0.001);
-    const breatheY: number = Math.sin(idleSec * 2.2) * 2.2 * this.easeOutCubic((elapsedMs - 900) / 400);
-    const auraPulse: number = 1 + Math.sin(elapsedMs * 0.0042) * 0.055;
-    const gatherGlobal: number = this.easeOutCubic(elapsedMs / 520);
-
-    // 1. Soft warm terracotta-apricot ambient bloom
-    const auraR: number = Math.min(w, h) * 0.46 * auraPulse;
-    const auraGrad: CanvasGradient = ctx.createRadialGradient(cx, cy, 4, cx, cy, auraR);
-    const auraAlpha: number = 0.08 + gatherGlobal * 0.17;
-    auraGrad.addColorStop(0.0, `rgba(232, 126, 82, ${(auraAlpha * 1.15).toFixed(3)})`);
-    auraGrad.addColorStop(0.45, `rgba(244, 174, 134, ${(auraAlpha * 0.52).toFixed(3)})`);
-    auraGrad.addColorStop(1.0, 'rgba(250, 246, 240, 0)');
-    ctx.fillStyle = auraGrad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, auraR, 0, Math.PI * 2);
-    ctx.fill();
-
-    // 2. Delicate floating contact shadow underneath the 3x3x3 matrix
-    const shadowAlpha: number = this.easeOutCubic((elapsedMs - 220) / 460) * 0.125;
-    if (shadowAlpha > 0.004) {
-      ctx.save();
-      ctx.translate(cx, cy + unitPx * 2.22);
-      ctx.scale(1.0, 0.24);
-      const shR: number = unitPx * 1.82;
-      const shGrad: CanvasGradient = ctx.createRadialGradient(0, 0, 2, 0, 0, shR);
-      shGrad.addColorStop(0.0, `rgba(148, 86, 56, ${shadowAlpha.toFixed(3)})`);
-      shGrad.addColorStop(0.6, `rgba(176, 114, 82, ${(shadowAlpha * 0.36).toFixed(3)})`);
-      shGrad.addColorStop(1.0, 'rgba(245, 238, 228, 0)');
-      ctx.fillStyle = shGrad;
-      ctx.beginPath();
-      ctx.arc(0, 0, shR, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.restore();
-    }
-
-    // 3. Concentric terracotta-gold resonance ripples on crystal lock-in
-    const ring1T: number = (elapsedMs - 340) / 680;
-    if (ring1T > 0 && ring1T < 1) {
-      const e1: number = this.easeOutCubic(ring1T);
-      const r1: number = unitPx * (0.9 + e1 * 2.35);
-      const a1: number = (1 - e1) * (1 - e1) * 0.34;
-      ctx.beginPath();
-      ctx.arc(cx, cy + breatheY, r1, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(217, 119, 87, ${a1.toFixed(3)})`;
-      ctx.lineWidth = 1.35 * (1 - e1 * 0.55);
-      ctx.stroke();
-    }
-    const ring2T: number = (elapsedMs - 470) / 720;
-    if (ring2T > 0 && ring2T < 1) {
-      const e2: number = this.easeOutCubic(ring2T);
-      const r2: number = unitPx * (1.05 + e2 * 2.65);
-      const a2: number = (1 - e2) * (1 - e2) * 0.22;
-      ctx.beginPath();
-      ctx.arc(cx, cy + breatheY, r2, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(240, 146, 92, ${a2.toFixed(3)})`;
-      ctx.lineWidth = 0.9 * (1 - e2 * 0.5);
-      ctx.stroke();
-    }
-
-    // 4. Camera smoothly glides into exact hero pose of Looma's desktop icon (az=34°, el=26°, top twist=+18°)
-    const poseT: number = this.easeOutCubic(elapsedMs / 980);
-    const idleYaw: number = Math.sin(idleSec * 1.15) * 3.0 * this.easeOutCubic((elapsedMs - 1020) / 400);
-    const azRad: number = (this.mixNum(10, 34, poseT) + idleYaw) * Math.PI / 180;
-    const elRad: number = this.mixNum(16, 26, poseT) * Math.PI / 180;
-    const rollRad: number = this.mixNum(-9, 0, poseT) * Math.PI / 180;
-
-    // Iconic 90° kinetic Rubik's top slice twist (-72° -> +18°) + gentle bottom counter-recoil (+18° -> 0°)
-    const twistT: number = this.easeInOutQuint((elapsedMs - 310) / 680);
-    const topTwistRad: number = this.mixNum(-72, 18, twistT) * Math.PI / 180;
-    const botTwistRad: number = this.mixNum(16, 0, this.easeOutCubic((elapsedMs - 340) / 520)) * Math.PI / 180;
-    const topLift: number = this.mixNum(0.0, 0.085, this.easeOutCubic((elapsedMs - 380) / 560));
-
-    const cTop: number = Math.cos(topTwistRad);
-    const sTop: number = Math.sin(topTwistRad);
-    const cBot: number = Math.cos(botTwistRad);
-    const sBot: number = Math.sin(botTwistRad);
-
-    // Build orthonormal camera basis (+Y strictly UP)
-    const perspDist: number = 6.6;
-    const camX: number = perspDist * Math.cos(elRad) * Math.sin(azRad);
-    const camY: number = perspDist * Math.sin(elRad);
-    const camZ: number = perspDist * Math.cos(elRad) * Math.cos(azRad);
-    const camLen: number = Math.sqrt(camX * camX + camY * camY + camZ * camZ);
-    const fwdX: number = -camX / camLen;
-    const fwdY: number = -camY / camLen;
-    const fwdZ: number = -camZ / camLen;
-
-    // right = normalize(cross(fwd, [0, 1, 0]))
-    let rx: number = -fwdZ;
-    let ry: number = 0;
-    let rz: number = fwdX;
-    const rLen: number = Math.sqrt(rx * rx + rz * rz) || 1;
-    rx /= rLen;
-    rz /= rLen;
-    // up = cross(right, fwd)
-    const ux: number = ry * fwdZ - rz * fwdY;
-    const uy: number = rz * fwdX - rx * fwdZ;
-    const uz: number = rx * fwdY - ry * fwdX;
-
-    const cr: number = Math.cos(rollRad);
-    const sr: number = Math.sin(rollRad);
-    const r2x: number = rx * cr + ux * sr;
-    const r2y: number = ry * cr + uy * sr;
-    const r2z: number = rz * cr + uz * sr;
-    const u2x: number = -rx * sr + ux * cr;
-    const u2y: number = -ry * sr + uy * cr;
-    const u2z: number = -rz * sr + uz * cr;
-
-    // Diagonal specular sheen wave sweeping across the 27 matrix nodes
-    const sheenWavePos: number = this.mixNum(-3.1, 3.3, this.clamp01((elapsedMs - 560) / 560));
-    const sheenActive: boolean = elapsedMs > 540 && elapsedMs < 1180;
-
-    const projected: Array<ProjectedSplashDot> = [];
-    const byKey: Map<string, ProjectedSplashDot> = new Map<string, ProjectedSplashDot>();
-
-    for (let i = 0; i < SPLASH_DOT_SEEDS.length; i++) {
-      const seed: SplashDotSeed = SPLASH_DOT_SEEDS[i];
-      let tx: number = seed.ix;
-      let ty: number = seed.iy;
-      let tz: number = seed.iz;
-
-      if (seed.iy === 1) {
-        const nx: number = tx * cTop - tz * sTop;
-        const nz: number = tx * sTop + tz * cTop;
-        tx = nx;
-        tz = nz;
-        ty += topLift;
-      } else if (seed.iy === -1) {
-        const nx: number = tx * cBot - tz * sBot;
-        const nz: number = tx * sBot + tz * cBot;
-        tx = nx;
-        tz = nz;
-      }
-
-      const localT: number = this.clamp01((elapsedMs - seed.delay) / 430);
-      const gather: number = this.easeOutBackSoft(localT);
-      const swirlAngle: number = (1 - this.easeOutCubic(localT)) * 1.15;
-      const cSw: number = Math.cos(swirlAngle);
-      const sSw: number = Math.sin(swirlAngle);
-
-      const startX: number = seed.sx * cSw - seed.sz * sSw;
-      const startZ: number = seed.sx * sSw + seed.sz * cSw;
-      const px: number = this.mixNum(startX, tx, gather);
-      const py: number = this.mixNum(seed.sy, ty, gather);
-      const pz: number = this.mixNum(startZ, tz, gather);
-
-      const relX: number = px - camX;
-      const relY: number = py - camY;
-      const relZ: number = pz - camZ;
-      const zCam: number = relX * fwdX + relY * fwdY + relZ * fwdZ;
-      const safeZ: number = Math.max(1.2, zCam);
-      const perspScale: number = (perspDist / safeZ) * unitPx;
-
-      const scrX: number = cx + (relX * r2x + relY * r2y + relZ * r2z) * perspScale;
-      const scrY: number = cy + breatheY - (relX * u2x + relY * u2y + relZ * u2z) * perspScale;
-      const depth: number = this.clamp01(1 - (zCam - 4.75) / 3.7);
-
-      let sheenBoost: number = 0;
-      if (sheenActive) {
-        const diag: number = seed.ix - seed.iz + seed.iy * 0.45;
-        const distWave: number = diag - sheenWavePos;
-        sheenBoost = Math.exp(-distWave * distWave * 1.45);
-      }
-
-      const alphaMul: number = this.easeOutCubic(localT * 1.45);
-      const key: string = `${seed.ix},${seed.iy},${seed.iz}`;
-      const dot: ProjectedSplashDot = new ProjectedSplashDot(
-        key,
-        seed.ix,
-        seed.iy,
-        seed.iz,
-        scrX,
-        scrY,
-        zCam,
-        depth,
-        seed.iy === 1,
-        alphaMul,
-        sheenBoost
-      );
-      projected.push(dot);
-      byKey.set(key, dot);
-    }
-
-    // 5. Whisper-thin crystal lattice filaments (fading in seamlessly once nodes lock)
-    const latticeFade: number = this.easeOutCubic((elapsedMs - 340) / 380);
-    if (latticeFade > 0.01) {
-      ctx.lineCap = 'round';
-      for (let i = 0; i < projected.length; i++) {
-        const pa: ProjectedSplashDot = projected[i];
-        if (pa.ix < 1 && (Math.abs(pa.iz) === 1 || pa.iy === 1)) {
-          const pb: ProjectedSplashDot | undefined = byKey.get(`${pa.ix + 1},${pa.iy},${pa.iz}`);
-          if (pb) {
-            const avgD: number = 0.5 * (pa.depth + pb.depth);
-            const avgSh: number = 0.5 * (pa.sheenBoost + pb.sheenBoost);
-            const la: number = (0.075 + avgD * 0.165 + avgSh * 0.18) * latticeFade;
-            ctx.beginPath();
-            ctx.moveTo(pa.x, pa.y);
-            ctx.lineTo(pb.x, pb.y);
-            ctx.lineWidth = 0.8 + avgD * 0.65;
-            ctx.strokeStyle = `rgba(219, 114, 76, ${la.toFixed(3)})`;
-            ctx.stroke();
-          }
-        }
-        if (pa.iz < 1 && (Math.abs(pa.ix) === 1 || pa.iy === 1)) {
-          const pb: ProjectedSplashDot | undefined = byKey.get(`${pa.ix},${pa.iy},${pa.iz + 1}`);
-          if (pb) {
-            const avgD: number = 0.5 * (pa.depth + pb.depth);
-            const avgSh: number = 0.5 * (pa.sheenBoost + pb.sheenBoost);
-            const la: number = (0.075 + avgD * 0.165 + avgSh * 0.18) * latticeFade;
-            ctx.beginPath();
-            ctx.moveTo(pa.x, pa.y);
-            ctx.lineTo(pb.x, pb.y);
-            ctx.lineWidth = 0.8 + avgD * 0.65;
-            ctx.strokeStyle = `rgba(219, 114, 76, ${la.toFixed(3)})`;
-            ctx.stroke();
-          }
-        }
-        if (pa.iy === -1 && Math.abs(pa.ix) === 1 && Math.abs(pa.iz) === 1) {
-          const pb: ProjectedSplashDot | undefined = byKey.get(`${pa.ix},0,${pa.iz}`);
-          if (pb) {
-            const avgD: number = 0.5 * (pa.depth + pb.depth);
-            const la: number = (0.07 + avgD * 0.145) * latticeFade;
-            ctx.beginPath();
-            ctx.moveTo(pa.x, pa.y);
-            ctx.lineTo(pb.x, pb.y);
-            ctx.lineWidth = 0.8 + avgD * 0.6;
-            ctx.strokeStyle = `rgba(219, 114, 76, ${la.toFixed(3)})`;
-            ctx.stroke();
-          }
-        }
-      }
-    }
-
-    // 6. Back-to-front painter sort for silky 27-node terracotta-orange depth rendering
-    projected.sort((a: ProjectedSplashDot, b: ProjectedSplashDot) => b.zCam - a.zCam);
-
-    for (let i = 0; i < projected.length; i++) {
-      const p: ProjectedSplashDot = projected[i];
-      const baseR: number = unitPx * (0.145 + Math.pow(p.depth, 1.08) * 0.188);
-      const radius: number = baseR * (1 + p.sheenBoost * 0.11);
-      let alpha: number = (0.28 + Math.pow(p.depth, 0.82) * 0.72) * p.alphaMul;
-      if (p.depth > 0.74) {
-        alpha = Math.min(1, (alpha + 0.08) * p.alphaMul);
-      }
-
-      // Soft warm glow behind front nodes & wave-lit nodes
-      if (p.depth > 0.6 || p.sheenBoost > 0.18) {
-        const gR: number = radius * (1.7 + p.sheenBoost * 0.55);
-        const gA: number = ((Math.max(0, p.depth - 0.55) * 0.22) + p.sheenBoost * 0.24) * p.alphaMul;
-        const glow: CanvasGradient = ctx.createRadialGradient(p.x, p.y, radius * 0.3, p.x, p.y, gR);
-        glow.addColorStop(0.0, `rgba(235, 116, 66, ${gA.toFixed(3)})`);
-        glow.addColorStop(1.0, 'rgba(235, 116, 66, 0)');
-        ctx.fillStyle = glow;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, gR, 0, Math.PI * 2);
-        ctx.fill();
-      }
-
-      // Exact Looma terracotta palette (#E0744C / #D95E35 / #F17A3E top lift)
-      let crCol: number = p.depth < 0.48
-        ? this.mixNum(236, 224, p.depth / 0.48)
-        : this.mixNum(224, 217, (p.depth - 0.48) / 0.52);
-      let cgCol: number = p.depth < 0.48
-        ? this.mixNum(160, 116, p.depth / 0.48)
-        : this.mixNum(116, 94, (p.depth - 0.48) / 0.52);
-      let cbCol: number = p.depth < 0.48
-        ? this.mixNum(126, 76, p.depth / 0.48)
-        : this.mixNum(76, 53, (p.depth - 0.48) / 0.52);
-
-      if (p.isTop) {
-        crCol = this.mixNum(crCol, 241, 0.30);
-        cgCol = this.mixNum(cgCol, 122, 0.30);
-        cbCol = this.mixNum(cbCol, 63, 0.30);
-      }
-
-      const hiR: number = Math.min(255, Math.round(crCol + 26 + p.sheenBoost * 34));
-      const hiG: number = Math.min(255, Math.round(cgCol + 28 + p.sheenBoost * 46));
-      const hiB: number = Math.min(255, Math.round(cbCol + 18 + p.sheenBoost * 44));
-      const midR: number = Math.round(crCol);
-      const midG: number = Math.round(cgCol);
-      const midB: number = Math.round(cbCol);
-
-      const dotGrad: CanvasGradient = ctx.createRadialGradient(
-        p.x - radius * 0.30,
-        p.y - radius * 0.32,
-        radius * 0.08,
-        p.x,
-        p.y,
-        radius * 1.05
-      );
-      dotGrad.addColorStop(0.0, `rgba(${hiR}, ${hiG}, ${hiB}, ${alpha.toFixed(3)})`);
-      dotGrad.addColorStop(0.68, `rgba(${midR}, ${midG}, ${midB}, ${alpha.toFixed(3)})`);
-      dotGrad.addColorStop(1.0, `rgba(${Math.max(0, midR - 14)}, ${Math.max(0, midG - 14)}, ${Math.max(0, midB - 10)}, ${alpha.toFixed(3)})`);
-
-      ctx.beginPath();
-      ctx.arc(p.x, p.y, radius, 0, Math.PI * 2);
-      ctx.fillStyle = dotGrad;
-      ctx.fill();
-    }
-  }
-
   private startSplashCanvasLoop(): void {
     this.stopSplashCanvasLoop();
+    try {
+      this.splashRenderer.ensureBatonLoaded(this.getAbilityContext());
+    } catch {
+      // Fallback vector baton will render seamlessly if host context is unavailable.
+    }
     if (this.splashStartMs === 0) {
       this.splashStartMs = Date.now();
     }
-    this.drawSplashCubeFrame(Date.now() - this.splashStartMs);
+    this.splashRenderer.drawFrame(this.splashCanvasCtx, Date.now() - this.splashStartMs);
     this.splashFrameTimer = setInterval(() => {
       if (!this.showSplash) {
         this.stopSplashCanvasLoop();
         return;
       }
-      this.drawSplashCubeFrame(Date.now() - this.splashStartMs);
+      this.splashRenderer.drawFrame(this.splashCanvasCtx, Date.now() - this.splashStartMs);
     }, 16);
   }
 
@@ -931,14 +512,16 @@ struct Index {
         curve: Curve.FastOutSlowIn,
         onFinish: () => {
           this.stopSplashCanvasLoop();
+          this.splashRenderer.release();
           this.showSplash = false;
         }
       }, () => {
         this.splashOpacity = 0;
-        this.splashScale = 1.055;
+        this.splashScale = 1.045;
       });
     } catch {
       this.stopSplashCanvasLoop();
+      this.splashRenderer.release();
       this.showSplash = false;
     }
   }
@@ -946,7 +529,7 @@ struct Index {
   private revealSplashLetter(index: number): void {
     try {
       this.getUIContext().animateTo({
-        duration: 480,
+        duration: 440,
         curve: Curve.Friction
       }, () => {
         if (index === 0) { this.chOp0 = 1; this.chY0 = 0; }
@@ -966,7 +549,7 @@ struct Index {
     this.splashStartMs = Date.now();
     try {
       this.getUIContext().animateTo({
-        duration: 560,
+        duration: 460,
         curve: Curve.EaseOut
       }, () => {
         this.splashCanvasOpacity = 1;
@@ -977,30 +560,31 @@ struct Index {
       this.splashCanvasScale = 1;
     }
 
-    // Per-letter staggered editorial reveal for "C a n t o r"
+    // Per-letter staggered serif reveal for "C a n t o r"
     for (let i = 0; i < 6; i++) {
       const idx: number = i;
       setTimeout(() => {
         this.revealSplashLetter(idx);
-      }, 305 + idx * 54);
+      }, 480 + idx * 50);
     }
 
-    // Expanding terracotta accent hairline + tracked subtitle
+    // Terracotta accent hairline
     setTimeout(() => {
       try {
         this.getUIContext().animateTo({
-          duration: 460,
+          duration: 420,
           curve: Curve.Friction
         }, () => {
-          this.brandRuleWidth = 42;
-          this.brandRuleOpacity = 0.88;
+          this.brandRuleWidth = 56;
+          this.brandRuleOpacity = 0.78;
         });
       } catch {
-        this.brandRuleWidth = 42;
-        this.brandRuleOpacity = 0.88;
+        this.brandRuleWidth = 56;
+        this.brandRuleOpacity = 0.78;
       }
-    }, 520);
+    }, 760);
 
+    // Gustav Mahler composer quote
     setTimeout(() => {
       try {
         this.getUIContext().animateTo({
@@ -1014,7 +598,23 @@ struct Index {
         this.subBrandOpacity = 1;
         this.subBrandOffsetY = 0;
       }
-    }, 620);
+    }, 880);
+
+    // Tracked composer attribution
+    setTimeout(() => {
+      try {
+        this.getUIContext().animateTo({
+          duration: 420,
+          curve: Curve.EaseOut
+        }, () => {
+          this.quoteAuthorOpacity = 1;
+          this.quoteAuthorOffsetY = 0;
+        });
+      } catch {
+        this.quoteAuthorOpacity = 1;
+        this.quoteAuthorOffsetY = 0;
+      }
+    }, 1020);
 
     setTimeout(() => {
       this.splashMinDone = true;
@@ -1022,18 +622,19 @@ struct Index {
         this.splashPageReady = true;
       }
       this.tryDismissSplash();
-    }, 1260);
+    }, 1780);
 
     setTimeout(() => {
       this.splashMinDone = true;
       this.splashPageReady = true;
       this.tryDismissSplash();
-    }, 2600);
+    }, 3000);
   }
 
   aboutToDisappear(): void {
     this.onPageHide();
     this.stopSplashCanvasLoop();
+    this.splashRenderer.release();
   }
 
   onPageShow(): void {
@@ -1620,54 +1221,61 @@ struct Index {
   @Builder
   LoomaSplashOverlay() {
     Column() {
-      Blank().layoutWeight(1)
+      Blank().layoutWeight(0.95)
 
-      Column({ space: 18 }) {
+      Column({ space: 14 }) {
         Canvas(this.splashCanvasCtx)
-          .width(236)
-          .height(236)
+          .width('100%')
+          .constraintSize({ maxWidth: 368 })
+          .height(254)
           .opacity(this.splashCanvasOpacity)
           .scale({ x: this.splashCanvasScale, y: this.splashCanvasScale })
           .onReady(() => {
             this.startSplashCanvasLoop();
           })
 
-        Column({ space: 12 }) {
-          Row({ space: 6 }) {
+        Column({ space: 13 }) {
+          Row({ space: 8 }) {
             Text('C')
-              .fontSize(31)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(38)
+              .fontFamily('serif')
+              .fontWeight(FontWeight.Normal)
               .fontColor('#1F1E1C')
               .opacity(this.chOp0)
               .translate({ y: this.chY0 })
             Text('a')
-              .fontSize(31)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(38)
+              .fontFamily('serif')
+              .fontWeight(FontWeight.Normal)
               .fontColor('#1F1E1C')
               .opacity(this.chOp1)
               .translate({ y: this.chY1 })
             Text('n')
-              .fontSize(31)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(38)
+              .fontFamily('serif')
+              .fontWeight(FontWeight.Normal)
               .fontColor('#1F1E1C')
               .opacity(this.chOp2)
               .translate({ y: this.chY2 })
             Text('t')
-              .fontSize(31)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(38)
+              .fontFamily('serif')
+              .fontWeight(FontWeight.Normal)
               .fontColor('#1F1E1C')
               .opacity(this.chOp3)
               .translate({ y: this.chY3 })
             Text('o')
-              .fontSize(31)
-              .fontWeight(FontWeight.Medium)
+              .fontSize(38)
+              .fontFamily('serif')
+              .fontWeight(FontWeight.Normal)
               .fontColor('#1F1E1C')
               .opacity(this.chOp4)
               .translate({ y: this.chY4 })
             Text('r')
-              .fontSize(31)
-              .fontWeight(FontWeight.Medium)
-              .fontColor('#D96843')
+              .fontSize(38)
+              .fontFamily('serif')
+              .fontWeight(FontWeight.Normal)
+              .fontColor('#1F1E1C')
               .opacity(this.chOp5)
               .translate({ y: this.chY5 })
           }
@@ -1675,27 +1283,40 @@ struct Index {
 
           Row()
             .width(this.brandRuleWidth)
-            .height(2)
+            .height(1.5)
             .borderRadius(1)
             .opacity(this.brandRuleOpacity)
-            .linearGradient({
-              angle: 90,
-              colors: [['#00D97757', 0.0], ['#D97757', 0.5], ['#00F17A3E', 1.0]]
-            })
+            .backgroundColor('#D96843')
 
-          Text('CODEX · ANTIGRAVITY · DEEPSEEK')
-            .fontSize(9.5)
-            .fontWeight(FontWeight.Regular)
-            .fontColor('#8C857B')
-            .letterSpacing(2.4)
-            .opacity(this.subBrandOpacity)
-            .translate({ y: this.subBrandOffsetY })
+          Column({ space: 8 }) {
+            Text('“A symphony must be like the world.”')
+              .fontSize(13.5)
+              .fontFamily('serif')
+              .fontStyle(FontStyle.Italic)
+              .fontWeight(FontWeight.Normal)
+              .fontColor('#60584E')
+              .textAlign(TextAlign.Center)
+              .opacity(this.subBrandOpacity)
+              .translate({ y: this.subBrandOffsetY })
+
+            Text('—  GUSTAV MAHLER')
+              .fontSize(9)
+              .fontWeight(FontWeight.Regular)
+              .fontColor('#9A9084')
+              .letterSpacing(2.6)
+              .textAlign(TextAlign.Center)
+              .opacity(this.quoteAuthorOpacity)
+              .translate({ y: this.quoteAuthorOffsetY })
+          }
+          .alignItems(HorizontalAlign.Center)
+          .padding({ left: 20, right: 20 })
         }
         .alignItems(HorizontalAlign.Center)
       }
+      .width('100%')
       .alignItems(HorizontalAlign.Center)
 
-      Blank().layoutWeight(1.18)
+      Blank().layoutWeight(1.22)
     }
     .width('100%')
     .height('100%')

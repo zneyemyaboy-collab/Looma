@@ -1,10 +1,15 @@
 package com.looma.remote
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RadialGradient
+import android.graphics.RectF
 import android.graphics.Shader
 import android.os.SystemClock
 import android.util.AttributeSet
@@ -21,51 +26,129 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * 60fps native 3D terracotta-orange 27-dot Rubik's cube launch animation.
- * Choreographs: golden-angle spiral convergence -> dual resonance ripples ->
- * 90-degree top slice twist -> diagonal amber sheen wave -> hero icon pose.
+ * 60fps native Cantor launch animation:
+ * Ebony conductor's baton sweeping three interwoven 3D satin silk ribbons
+ * (terracotta copper, champagne brushed gold, translucent peach veil)
+ * with downbeat resonance ripples, floating harmonic bokeh, and tip starburst.
  */
 class SplashCubeView @JvmOverloads constructor(
     context: Context,
     attrs: AttributeSet? = null
 ) : View(context, attrs) {
 
-    private data class DotSeed(
-        val ix: Int,
-        val iy: Int,
-        val iz: Int,
-        val sx: Float,
-        val sy: Float,
-        val sz: Float,
-        val delayMs: Float
+    private data class BatonPose(
+        val px: Float,
+        val py: Float,
+        val ang: Float,
+        val alpha: Float
     )
 
-    private data class ProjectedDot(
-        val key: Int,
-        val ix: Int,
-        val iy: Int,
-        val iz: Int,
+    private data class RibbonSpec(
+        val startMs: Float,
+        val durMs: Float,
+        val reachX: Float,
+        val liftY: Float,
+        val archY: Float,
+        val ampY: Float,
+        val freqY: Float,
+        val speed: Float,
+        val phase0: Float,
+        val maxW: Float,
+        val twistF: Float,
+        val twistS: Float,
+        val twistP: Float,
+        val zPhase: Float,
+        val hiR: Float,
+        val hiG: Float,
+        val hiB: Float,
+        val midR: Float,
+        val midG: Float,
+        val midB: Float,
+        val backR: Float,
+        val backG: Float,
+        val backB: Float,
+        val alphaBase: Float
+    )
+
+    private data class RibbonSample(
         val x: Float,
         val y: Float,
-        val zCam: Float,
-        val depth: Float,
-        val isTop: Boolean,
-        val alphaMul: Float,
-        val sheenBoost: Float
+        val ux: Float,
+        val uy: Float,
+        val lx: Float,
+        val ly: Float,
+        val hx1: Float,
+        val hy1: Float,
+        val hx2: Float,
+        val hy2: Float,
+        val z: Float,
+        val cosTw: Float,
+        val slopeLight: Float,
+        val u: Float
     )
 
-    private val seeds: List<DotSeed> = buildSeeds()
-    private val projected = ArrayList<ProjectedDot>(27)
-    private val byKey = HashMap<Int, ProjectedDot>(32)
+    private data class ParticleSeed(
+        val ribbonIdx: Int,
+        val uAnchor: Float,
+        val birthMs: Float,
+        val lifeMs: Float,
+        val driftX: Float,
+        val driftY: Float,
+        val wobbleF: Float,
+        val wobbleP: Float,
+        val size: Float,
+        val isGold: Boolean,
+        val isStar: Boolean
+    )
+
+    private val batonLen = 236f
+    private val pivotFrac = 0.22f
+    private val batonAspect = 70f / 394f
+    private val sampleCount = 56
+
+    private val ribbons: List<RibbonSpec> = listOf(
+        // Voice 1: High-arching Terracotta Copper Master Ribbon
+        RibbonSpec(
+            235f, 620f, 378f, -136f, -58f, 54f, 1.22f, 4.45f, -0.55f,
+            26.5f, 0.92f, 1.75f, 0.35f, 0f,
+            248f, 146f, 96f, 218f, 98f, 50f, 164f, 62f, 28f, 0.96f
+        ),
+        // Voice 2: Luminous Champagne Brushed Gold Ribbon
+        RibbonSpec(
+            285f, 650f, 392f, -72f, -12f, 52f, 1.32f, 3.90f, 1.65f,
+            28.0f, 0.86f, 1.48f, 1.45f, 2.10f,
+            252f, 236f, 200f, 218f, 178f, 122f, 168f, 122f, 74f, 0.95f
+        ),
+        // Voice 3: Ethereal Translucent Peach Silk Veil
+        RibbonSpec(
+            330f, 690f, 366f, -42f, 14f, 58f, 1.42f, 3.55f, 3.55f,
+            24.5f, 0.78f, 1.30f, 2.50f, 4.18f,
+            254f, 220f, 196f, 245f, 180f, 144f, 222f, 142f, 104f, 0.64f
+        )
+    )
+
+    private val particles: List<ParticleSeed> = buildParticleSeeds()
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
     }
+    private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val pathBuf = Path()
+    private val batonRect = RectF()
+    private var batonBitmap: Bitmap? = null
 
     private var startMs: Long = 0L
     private var running: Boolean = false
+
+    init {
+        batonBitmap = try {
+            BitmapFactory.decodeResource(resources, R.drawable.cantor_splash_baton)
+        } catch (_: Throwable) {
+            null
+        }
+    }
 
     fun startAnimationLoop() {
         if (startMs == 0L) startMs = SystemClock.uptimeMillis()
@@ -90,320 +173,537 @@ class SplashCubeView @JvmOverloads constructor(
         if (startMs == 0L) startMs = SystemClock.uptimeMillis()
 
         val elapsed = (SystemClock.uptimeMillis() - startMs).toFloat()
-        val cx = w * 0.5f
-        val cy = h * 0.485f
-        val unit = min(w, h) * 0.146f
+        val scale = min(w / 660f, h / 456f)
+        val ox = w * 0.5f - 360f * scale
+        val oy = h * 0.5f - 434f * scale
 
-        val idleSec = max(0f, (elapsed - 1020f) * 0.001f)
-        val breatheY = sin(idleSec * 2.2f) * (unit * 0.064f) * easeOutCubic((elapsed - 900f) / 400f)
-        val auraPulse = 1f + sin(elapsed * 0.0042f) * 0.055f
-        val gatherGlobal = easeOutCubic(elapsed / 520f)
+        val tip = batonTipAt(elapsed)
+        val tipSx = ox + tip.first * scale
+        val tipSy = oy + tip.second * scale
 
-        // 1. Warm terracotta-apricot ambient bloom
-        val auraR = min(w, h) * 0.46f * auraPulse
-        val auraA = 0.08f + gatherGlobal * 0.17f
-        fillPaint.shader = RadialGradient(
-            cx, cy, max(1f, auraR),
-            intArrayOf(
-                argb(auraA * 1.15f, 232, 126, 82),
-                argb(auraA * 0.52f, 244, 174, 134),
-                Color.argb(0, 250, 246, 240)
-            ),
-            floatArrayOf(0f, 0.45f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, auraR, fillPaint)
-
-        // 2. Soft floating floor shadow beneath the matrix
-        val shAlpha = easeOutCubic((elapsed - 220f) / 460f) * 0.125f
-        if (shAlpha > 0.004f) {
-            canvas.save()
-            canvas.translate(cx, cy + unit * 2.22f)
-            canvas.scale(1f, 0.24f)
-            val shR = unit * 1.82f
+        // 1. Warm terracotta & champagne ambient stage bloom
+        val bloomA = (0.05f + 0.16f * easeOutCubic((elapsed - 180f) / 560f)) *
+            (1f + 0.06f * sin(elapsed * 0.0048f))
+        if (bloomA > 0.005f) {
+            val gx1 = ox + 403f * scale
+            val gy1 = oy + 430f * scale
+            val gr1 = max(1f, 275f * scale)
             fillPaint.shader = RadialGradient(
-                0f, 0f, max(1f, shR),
+                gx1, gy1, gr1,
                 intArrayOf(
-                    argb(shAlpha, 148, 86, 56),
-                    argb(shAlpha * 0.36f, 176, 114, 82),
-                    Color.argb(0, 245, 238, 228)
+                    argb(bloomA * 0.88f, 230, 134, 86),
+                    argb(bloomA * 0.34f, 242, 178, 136),
+                    Color.argb(0, 250, 246, 240)
                 ),
-                floatArrayOf(0f, 0.6f, 1f),
+                floatArrayOf(0f, 0.55f, 1f),
                 Shader.TileMode.CLAMP
             )
-            canvas.drawCircle(0f, 0f, shR, fillPaint)
+            canvas.drawCircle(gx1, gy1, gr1, fillPaint)
+
+            val gx2 = ox + (tip.first + 150f) * scale
+            val gy2 = oy + (tip.second - 50f) * scale
+            val gr2 = max(1f, 190f * scale)
+            fillPaint.shader = RadialGradient(
+                gx2, gy2, gr2,
+                intArrayOf(
+                    argb(bloomA * 0.72f, 238, 198, 136),
+                    Color.argb(0, 250, 246, 240)
+                ),
+                floatArrayOf(0f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawCircle(gx2, gy2, gr2, fillPaint)
+            fillPaint.shader = null
+        }
+
+        // 2. Dual resonance ripples originating from the baton tip
+        drawRipple(canvas, tipSx, tipSy, (elapsed - 225f) / 680f, scale, 0.30f, 217, 108, 68)
+        drawRipple(canvas, tipSx, tipSy, (elapsed - 375f) / 760f, scale, 0.20f, 216, 176, 120)
+
+        // 3. Three interwoven 3D satin silk ribbons
+        val sampled = listOf(
+            sampleRibbon(ribbons[0], elapsed, ox, oy, scale),
+            sampleRibbon(ribbons[1], elapsed, ox, oy, scale),
+            sampleRibbon(ribbons[2], elapsed, ox, oy, scale)
+        )
+
+        // Back-depth arcs (z < 0)
+        drawRibbonZPass(canvas, ribbons[2], sampled[2], false, elapsed)
+        drawRibbonZPass(canvas, ribbons[1], sampled[1], false, elapsed)
+        drawRibbonZPass(canvas, ribbons[0], sampled[0], false, elapsed)
+
+        // Front-depth arcs (z >= 0) for seamless 3D over-under weaving
+        drawRibbonZPass(canvas, ribbons[2], sampled[2], true, elapsed)
+        drawRibbonZPass(canvas, ribbons[1], sampled[1], true, elapsed)
+        drawRibbonZPass(canvas, ribbons[0], sampled[0], true, elapsed)
+
+        // 4. Floating harmonic bokeh & 4-point micro sparkles
+        for (ptc in particles) {
+            val age = (elapsed - ptc.birthMs) / ptc.lifeMs
+            if (age < 0f || age > 1f) continue
+            val curve = sampled[ptc.ribbonIdx]
+            if (curve.isEmpty()) continue
+            val idxC = min(curve.size - 1, (ptc.uAnchor * (curve.size - 1)).toInt())
+            val anchor = curve[idxC]
+            val ae = easeOutCubic(age)
+            val fade = sin(age * PI.toFloat()).coerceAtLeast(0f).pow(0.85f)
+            val px = anchor.x + (ptc.driftX * ae + sin(age * ptc.wobbleF + ptc.wobbleP) * 7f) * scale
+            val py = anchor.y + (ptc.driftY * ae + cos(age * ptc.wobbleF * 0.8f + ptc.wobbleP) * 5f) * scale
+
+            if (ptc.isStar) {
+                val rm = ptc.size * 0.44f * scale * (0.65f + 0.35f * sin(age * PI.toFloat()))
+                val col = if (ptc.isGold) argb(fade * 0.82f, 224, 174, 110) else argb(fade * 0.82f, 222, 110, 66)
+                drawStar4Pt(canvas, px, py, rm, rm * 0.30f, col)
+            } else {
+                val rad = max(2f, ptc.size * 0.46f * scale * (0.65f + 0.35f * sin(age * PI.toFloat())))
+                val rCol = if (ptc.isGold) 226 else 224
+                val gCol = if (ptc.isGold) 178 else 114
+                val bCol = if (ptc.isGold) 114 else 68
+                fillPaint.shader = RadialGradient(
+                    px, py, rad,
+                    intArrayOf(argb(fade * 0.72f, rCol, gCol, bCol), Color.argb(0, rCol, gCol, bCol)),
+                    floatArrayOf(0f, 1f),
+                    Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(px, py, rad, fillPaint)
+                fillPaint.shader = null
+            }
+        }
+
+        // 5. Ebony teardrop conductor's baton rotating smoothly around its 22% grip pivot
+        val pose = batonPoseAt(elapsed)
+        if (pose.alpha > 0.01f) {
+            canvas.save()
+            canvas.translate(ox + pose.px * scale, oy + pose.py * scale)
+            canvas.rotate(pose.ang)
+            val drawW = batonLen * scale
+            val drawH = drawW * batonAspect
+            val bmp = batonBitmap
+            if (bmp != null && !bmp.isRecycled) {
+                bitmapPaint.alpha = (clamp01(pose.alpha) * 255f).roundToInt()
+                batonRect.set(-pivotFrac * drawW, -drawH * 0.5f, (1f - pivotFrac) * drawW, drawH * 0.5f)
+                canvas.drawBitmap(bmp, null, batonRect, bitmapPaint)
+            } else {
+                drawVectorBatonFallback(canvas, drawW, drawH, pose.alpha)
+            }
             canvas.restore()
         }
 
-        // 3. Concentric terracotta-gold resonance ripples on crystal convergence
-        val density = resources.displayMetrics.density
-        drawRipple(canvas, cx, cy + breatheY, (elapsed - 340f) / 680f, unit * 0.9f, unit * 2.35f, 0.34f, 1.35f * density, 217, 119, 87)
-        drawRipple(canvas, cx, cy + breatheY, (elapsed - 470f) / 720f, unit * 1.05f, unit * 2.65f, 0.22f, 0.9f * density, 240, 146, 92)
-
-        // 4. Elevated 3/4 camera converging to exact hero pose of desktop icon (34°, 26°, +18° twist)
-        val poseT = easeOutCubic(elapsed / 980f)
-        val idleYaw = sin(idleSec * 1.15f) * 3.0f * easeOutCubic((elapsed - 1020f) / 400f)
-        val deg = (PI / 180.0).toFloat()
-        val az = (mix(10f, 34f, poseT) + idleYaw) * deg
-        val el = mix(16f, 26f, poseT) * deg
-        val roll = mix(-9f, 0f, poseT) * deg
-
-        val twistT = easeInOutQuint((elapsed - 310f) / 680f)
-        val topTwist = mix(-72f, 18f, twistT) * deg
-        val botTwist = mix(16f, 0f, easeOutCubic((elapsed - 340f) / 520f)) * deg
-        val topLift = mix(0f, 0.085f, easeOutCubic((elapsed - 380f) / 560f))
-
-        val cTop = cos(topTwist)
-        val sTop = sin(topTwist)
-        val cBot = cos(botTwist)
-        val sBot = sin(botTwist)
-
-        val perspDist = 6.6f
-        val camX = perspDist * cos(el) * sin(az)
-        val camY = perspDist * sin(el)
-        val camZ = perspDist * cos(el) * cos(az)
-        val camLen = sqrt(camX * camX + camY * camY + camZ * camZ)
-        val fwdX = -camX / camLen
-        val fwdY = -camY / camLen
-        val fwdZ = -camZ / camLen
-
-        var rx = -fwdZ
-        var rz = fwdX
-        val rLen = max(1e-5f, sqrt(rx * rx + rz * rz))
-        rx /= rLen
-        rz /= rLen
-        val ux = -rz * fwdY
-        val uy = rz * fwdX - rx * fwdZ
-        val uz = rx * fwdY
-
-        val cr = cos(roll)
-        val sr = sin(roll)
-        val r2x = rx * cr + ux * sr
-        val r2y = uy * sr
-        val r2z = rz * cr + uz * sr
-        val u2x = -rx * sr + ux * cr
-        val u2y = uy * cr
-        val u2z = -rz * sr + uz * cr
-
-        val sheenPos = mix(-3.1f, 3.3f, clamp01((elapsed - 560f) / 560f))
-        val sheenActive = elapsed in 540f..1180f
-
-        projected.clear()
-        byKey.clear()
-
-        for (seed in seeds) {
-            var tx = seed.ix.toFloat()
-            var ty = seed.iy.toFloat()
-            var tz = seed.iz.toFloat()
-
-            if (seed.iy == 1) {
-                val nx = tx * cTop - tz * sTop
-                val nz = tx * sTop + tz * cTop
-                tx = nx
-                tz = nz
-                ty += topLift
-            } else if (seed.iy == -1) {
-                val nx = tx * cBot - tz * sBot
-                val nz = tx * sBot + tz * cBot
-                tx = nx
-                tz = nz
-            }
-
-            val localT = clamp01((elapsed - seed.delayMs) / 430f)
-            val gather = easeOutBackSoft(localT)
-            val swirl = (1f - easeOutCubic(localT)) * 1.15f
-            val cSw = cos(swirl)
-            val sSw = sin(swirl)
-
-            val startX = seed.sx * cSw - seed.sz * sSw
-            val startZ = seed.sx * sSw + seed.sz * cSw
-            val px = mix(startX, tx, gather)
-            val py = mix(seed.sy, ty, gather)
-            val pz = mix(startZ, tz, gather)
-
-            val relX = px - camX
-            val relY = py - camY
-            val relZ = pz - camZ
-            val zCam = relX * fwdX + relY * fwdY + relZ * fwdZ
-            val pScale = (perspDist / max(1.2f, zCam)) * unit
-
-            val sx = cx + (relX * r2x + relY * r2y + relZ * r2z) * pScale
-            val sy = cy + breatheY - (relX * u2x + relY * u2y + relZ * u2z) * pScale
-            val depth = clamp01(1f - (zCam - 4.75f) / 3.7f)
-
-            val sheen = if (sheenActive) {
-                val dWave = (seed.ix - seed.iz + seed.iy * 0.45f) - sheenPos
-                exp((-dWave * dWave * 1.45f).toDouble()).toFloat()
-            } else {
-                0f
-            }
-
-            val key = gridKey(seed.ix, seed.iy, seed.iz)
-            val dot = ProjectedDot(
-                key = key,
-                ix = seed.ix,
-                iy = seed.iy,
-                iz = seed.iz,
-                x = sx,
-                y = sy,
-                zCam = zCam,
-                depth = depth,
-                isTop = seed.iy == 1,
-                alphaMul = easeOutCubic(localT * 1.45f),
-                sheenBoost = sheen
-            )
-            projected.add(dot)
-            byKey[key] = dot
-        }
-
-        // 5. Whisper-thin crystal lattice filaments
-        val latticeFade = easeOutCubic((elapsed - 340f) / 380f)
-        if (latticeFade > 0.01f) {
-            for (pa in projected) {
-                if (pa.ix < 1 && (abs(pa.iz) == 1 || pa.iy == 1)) {
-                    byKey[gridKey(pa.ix + 1, pa.iy, pa.iz)]?.let { pb ->
-                        drawFilament(canvas, pa, pb, latticeFade, density, 0.075f, 0.165f)
-                    }
-                }
-                if (pa.iz < 1 && (abs(pa.ix) == 1 || pa.iy == 1)) {
-                    byKey[gridKey(pa.ix, pa.iy, pa.iz + 1)]?.let { pb ->
-                        drawFilament(canvas, pa, pb, latticeFade, density, 0.075f, 0.165f)
-                    }
-                }
-                if (pa.iy == -1 && abs(pa.ix) == 1 && abs(pa.iz) == 1) {
-                    byKey[gridKey(pa.ix, 0, pa.iz)]?.let { pb ->
-                        drawFilament(canvas, pa, pb, latticeFade, density, 0.070f, 0.145f)
-                    }
-                }
-            }
-        }
-
-        // 6. Back-to-front painter's sort for 27 glossy terracotta-orange dots
-        projected.sortByDescending { it.zCam }
-        for (p in projected) {
-            val baseR = unit * (0.145f + p.depth.pow(1.08f) * 0.188f)
-            val r = baseR * (1f + p.sheenBoost * 0.11f)
-            var alpha = (0.28f + p.depth.pow(0.82f) * 0.72f) * p.alphaMul
-            if (p.depth > 0.74f) alpha = min(1f, (alpha + 0.08f) * p.alphaMul)
-
-            if (p.depth > 0.6f || p.sheenBoost > 0.18f) {
-                val gR = r * (1.7f + p.sheenBoost * 0.55f)
-                val gA = (max(0f, p.depth - 0.55f) * 0.22f + p.sheenBoost * 0.24f) * p.alphaMul
-                fillPaint.shader = RadialGradient(
-                    p.x, p.y, max(1f, gR),
-                    intArrayOf(argb(gA, 235, 116, 66), Color.argb(0, 235, 116, 66)),
-                    floatArrayOf(0.25f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                canvas.drawCircle(p.x, p.y, gR, fillPaint)
-            }
-
-            var crCol = if (p.depth < 0.48f) mix(236f, 224f, p.depth / 0.48f) else mix(224f, 217f, (p.depth - 0.48f) / 0.52f)
-            var cgCol = if (p.depth < 0.48f) mix(160f, 116f, p.depth / 0.48f) else mix(116f, 94f, (p.depth - 0.48f) / 0.52f)
-            var cbCol = if (p.depth < 0.48f) mix(126f, 76f, p.depth / 0.48f) else mix(76f, 53f, (p.depth - 0.48f) / 0.52f)
-            if (p.isTop) {
-                crCol = mix(crCol, 241f, 0.30f)
-                cgCol = mix(cgCol, 122f, 0.30f)
-                cbCol = mix(cbCol, 63f, 0.30f)
-            }
-
-            val hiR = min(255, (crCol + 26f + p.sheenBoost * 34f).roundToInt())
-            val hiG = min(255, (cgCol + 28f + p.sheenBoost * 46f).roundToInt())
-            val hiB = min(255, (cbCol + 18f + p.sheenBoost * 44f).roundToInt())
-            val mR = crCol.roundToInt()
-            val mG = cgCol.roundToInt()
-            val mB = cbCol.roundToInt()
-
+        // 6. Luminous warm copper tip glow + 4-point downbeat starburst
+        val burstPeak = sin(clamp01((elapsed - 200f) / 480f) * PI.toFloat())
+        val tipGlowA = 0.32f * easeOutCubic((elapsed - 110f) / 280f) + 0.58f * burstPeak
+        if (tipGlowA > 0.01f) {
+            val tr = max(1f, 72f * scale)
             fillPaint.shader = RadialGradient(
-                p.x - r * 0.28f, p.y - r * 0.30f, max(1f, r * 1.15f),
+                tipSx, tipSy, tr,
                 intArrayOf(
-                    argb(alpha, hiR, hiG, hiB),
-                    argb(alpha, mR, mG, mB),
-                    argb(alpha, max(0, mR - 14), max(0, mG - 14), max(0, mB - 10))
+                    argb(min(1f, tipGlowA * 0.62f), 242, 134, 78),
+                    argb(min(1f, tipGlowA * 0.24f), 242, 152, 98),
+                    Color.argb(0, 242, 134, 78)
                 ),
-                floatArrayOf(0f, 0.68f, 1f),
+                floatArrayOf(0f, 0.48f, 1f),
                 Shader.TileMode.CLAMP
             )
-            canvas.drawCircle(p.x, p.y, r, fillPaint)
+            canvas.drawCircle(tipSx, tipSy, tr, fillPaint)
+            fillPaint.shader = null
         }
-        fillPaint.shader = null
+
+        val starPulse = 0.36f + 0.64f * burstPeak + 0.14f * sin(elapsed * 0.008f)
+        val starA = easeOutCubic((elapsed - 160f) / 200f) * min(1f, starPulse)
+        if (starA > 0.02f) {
+            val rm = (10.5f + 15.5f * burstPeak + 2.2f * sin(elapsed * 0.007f)) * scale
+            drawStar4Pt(canvas, tipSx, tipSy, rm, rm * 0.32f, argb(starA * 0.90f, 226, 114, 66))
+            drawStar4Pt(canvas, tipSx, tipSy, rm * 0.46f, rm * 0.16f, argb(starA * 0.97f, 255, 248, 236))
+        }
 
         if (running) {
             postInvalidateOnAnimation()
         }
     }
 
-    private fun drawRipple(
-        canvas: Canvas, cx: Float, cy: Float, tRaw: Float,
-        rStart: Float, rSpan: Float, maxAlpha: Float, baseWidth: Float,
-        r: Int, g: Int, b: Int
+    private fun batonPoseAt(ms: Float): BatonPose {
+        val basePx = 138f
+        val basePy = 566f
+        val baseAng = -34f
+
+        val inE = easeOutCubic(ms / 240f)
+        val alpha = easeOutCubic(ms / 180f)
+        val slideX = -52f * (1f - inE)
+        val slideY = 28f * (1f - inE)
+
+        val upbeat = sin(clamp01(ms / 320f) * PI.toFloat())
+        val upbeatAng = -19f * upbeat.coerceAtLeast(0f).pow(1.1f)
+        val upbeatY = -22f * upbeat
+
+        val tSw = (ms - 210f) / 620f
+        var sweepAng = 0f
+        var sweepX = 0f
+        var sweepY = 0f
+        if (tSw > 0f) {
+            val swEnv = exp(-3.1f * tSw) * sin(min(tSw, 1.45f) * PI.toFloat() * 1.72f)
+            sweepAng = 23f * swEnv
+            sweepX = 20f * exp(-2.6f * tSw) * sin(min(tSw, 1.25f) * PI.toFloat())
+            sweepY = 18f * exp(-3.0f * tSw) * sin(min(tSw, 1.4f) * PI.toFloat() * 1.55f)
+        }
+
+        val idleW = smoothstep((ms - 660f) / 380f)
+        val sec = max(0f, (ms - 660f) * 0.001f)
+        val breatheAng = (3.4f * sin(sec * 2.85f) + 1.1f * sin(sec * 5.70f + 0.7f)) * idleW
+        val breatheX = 4.2f * cos(sec * 1.90f) * idleW
+        val breatheY = 5.6f * sin(sec * 2.85f - 0.55f) * idleW
+
+        return BatonPose(
+            px = basePx + slideX + sweepX + breatheX,
+            py = basePy + slideY + upbeatY + sweepY + breatheY,
+            ang = baseAng + upbeatAng + sweepAng + breatheAng,
+            alpha = alpha
+        )
+    }
+
+    private fun batonTipAt(ms: Float): Pair<Float, Float> {
+        val pose = batonPoseAt(ms)
+        val rad = pose.ang * (PI.toFloat() / 180f)
+        val tipDist = batonLen * (1f - pivotFrac)
+        return Pair(pose.px + cos(rad) * tipDist, pose.py + sin(rad) * tipDist)
+    }
+
+    private fun sampleRibbon(
+        spec: RibbonSpec,
+        ms: Float,
+        ox: Float,
+        oy: Float,
+        scale: Float
+    ): List<RibbonSample> {
+        val tGrow = (ms - spec.startMs) / spec.durMs
+        if (tGrow <= 0.008f) return emptyList()
+        val grow = easeOutQuart(tGrow)
+        val sec = max(0f, (ms - spec.startMs) * 0.001f)
+        val tip = batonTipAt(ms)
+
+        val xs = FloatArray(sampleCount)
+        val ys = FloatArray(sampleCount)
+        val zs = FloatArray(sampleCount)
+        val cosTws = FloatArray(sampleCount)
+        val halfWs = FloatArray(sampleCount)
+        val us = FloatArray(sampleCount)
+
+        for (i in 0 until sampleCount) {
+            val sn = i.toFloat() / (sampleCount - 1)
+            val u = sn * grow
+            us[i] = u
+
+            val lagMs = max(0f, ms - u * 245f)
+            val lagTip = batonTipAt(lagMs)
+            val whipSmooth = smoothstep(u / 0.22f)
+            val whipDy = (lagTip.second - tip.second) * 0.88f * whipSmooth
+            val whipDx = (lagTip.first - tip.first) * 0.38f * whipSmooth
+
+            val wave1 = sin(u * spec.freqY * PI.toFloat() * 2f - sec * spec.speed + spec.phase0)
+            val wave2 = 0.24f * sin(
+                u * spec.freqY * PI.toFloat() * 3.4f - sec * (spec.speed * 1.42f) + spec.phase0 * 1.4f
+            )
+            val envAmp = u.pow(0.72f) * (1f - 0.08f * u)
+            val arch = spec.archY * sin(u * PI.toFloat())
+            val tailFlick = -26f * sn.pow(3.6f) * (0.78f + 0.22f * sin(sec * 3.4f + spec.phase0))
+
+            val lx = tip.first + u * spec.reachX + whipDx +
+                10f * cos(u * 4.4f - sec * 2.9f + spec.phase0) * u.pow(1.05f)
+            val ly = tip.second + spec.liftY * u.pow(0.90f) + arch +
+                spec.ampY * envAmp * (wave1 + wave2) + whipDy + tailFlick
+
+            xs[i] = ox + lx * scale
+            ys[i] = oy + ly * scale
+            zs[i] = sin(u * 2.05f * PI.toFloat() - sec * 1.85f + spec.zPhase)
+
+            val tw = u * spec.twistF * PI.toFloat() * 2f - sec * spec.twistS + spec.twistP
+            val cosTw = cos(tw)
+            cosTws[i] = cosTw
+
+            val rootEnv = smoothstep(u / 0.14f)
+            val tailEnv = if (sn < 0.76f) {
+                1f - 0.12f * (sn / 0.76f)
+            } else {
+                0.88f * max(0f, 1f - (sn - 0.76f) / 0.24f).pow(0.82f)
+            }
+            val belly = sin(min(1f, 0.08f + sn * 0.92f) * PI.toFloat()).coerceAtLeast(0f).pow(0.36f)
+            val rawW = spec.maxW * (0.18f + 0.82f * belly) * rootEnv * tailEnv
+            val twistScale = 0.20f + 0.80f * abs(cosTw).pow(0.85f)
+            halfWs[i] = max(0.95f, rawW * twistScale) * scale
+        }
+
+        val out = ArrayList<RibbonSample>(sampleCount)
+        for (i in 0 until sampleCount) {
+            val prev = if (i > 0) i - 1 else 0
+            val next = if (i < sampleCount - 1) i + 1 else sampleCount - 1
+            val dx = xs[next] - xs[prev]
+            val dy = ys[next] - ys[prev]
+            val len = max(1e-5f, sqrt(dx * dx + dy * dy))
+            val tx = dx / len
+            val ty = dy / len
+            val nx = -ty
+            val ny = tx
+            val hw = halfWs[i]
+
+            out.add(
+                RibbonSample(
+                    x = xs[i],
+                    y = ys[i],
+                    ux = xs[i] + nx * hw,
+                    uy = ys[i] + ny * hw,
+                    lx = xs[i] - nx * hw,
+                    ly = ys[i] - ny * hw,
+                    hx1 = xs[i] + nx * (hw * 0.42f),
+                    hy1 = ys[i] + ny * (hw * 0.42f),
+                    hx2 = xs[i] - nx * (hw * 0.16f),
+                    hy2 = ys[i] - ny * (hw * 0.16f),
+                    z = zs[i],
+                    cosTw = cosTws[i],
+                    slopeLight = clamp01(0.55f - 0.45f * ty),
+                    u = us[i]
+                )
+            )
+        }
+        return out
+    }
+
+    private fun ribbonColorAt(spec: RibbonSpec, sample: RibbonSample, shimmerPos: Float, alphaMul: Float): Int {
+        val cosTw = sample.cosTw
+        val dSh = (sample.u - shimmerPos) / 0.16f
+        val shimmer = exp(-dSh * dSh) * 0.34f
+        val frontMix = smoothstep((cosTw + 0.22f) / 0.44f)
+        val shine = clamp01(abs(cosTw).pow(0.50f) * (0.36f + 0.64f * sample.slopeLight) + shimmer)
+
+        val fR = spec.midR + (spec.hiR - spec.midR) * shine
+        val fG = spec.midG + (spec.hiG - spec.midG) * shine
+        val fB = spec.midB + (spec.hiB - spec.midB) * shine
+
+        val fold = abs(cosTw).pow(0.62f)
+        val bR = spec.midR + (spec.backR - spec.midR) * 0.66f * fold + (spec.hiR - spec.midR) * shimmer * 0.40f
+        val bG = spec.midG + (spec.backG - spec.midG) * 0.66f * fold + (spec.hiG - spec.midG) * shimmer * 0.40f
+        val bB = spec.midB + (spec.backB - spec.midB) * 0.66f * fold + (spec.hiB - spec.midB) * shimmer * 0.40f
+
+        val r = (bR + (fR - bR) * frontMix).roundToInt().coerceIn(0, 255)
+        val g = (bG + (fG - bG) * frontMix).roundToInt().coerceIn(0, 255)
+        val b = (bB + (fB - bB) * frontMix).roundToInt().coerceIn(0, 255)
+        return argb(spec.alphaBase * alphaMul, r, g, b)
+    }
+
+    private fun drawRibbonSpan(
+        canvas: Canvas,
+        spec: RibbonSpec,
+        samples: List<RibbonSample>,
+        startIdx: Int,
+        endIdx: Int,
+        ms: Float
     ) {
-        if (tRaw <= 0f || tRaw >= 1f) return
-        val e = easeOutCubic(tRaw)
-        strokePaint.color = argb((1f - e) * (1f - e) * maxAlpha, r, g, b)
-        strokePaint.strokeWidth = baseWidth * (1f - e * 0.5f)
-        canvas.drawCircle(cx, cy, rStart + e * rSpan, strokePaint)
+        if (endIdx - startIdx < 1 || samples.size < 2) return
+        val sec = max(0f, (ms - spec.startMs) * 0.001f)
+        val shimmerPos = ((sec * 1.15f) % 1.45f) - 0.2f
+        val first = samples.first()
+        val last = samples.last()
+        val dx = last.x - first.x
+        val dy = last.y - first.y
+        if (dx * dx + dy * dy < 1f) return
+
+        val stopCount = 10
+        val colors = IntArray(stopCount + 1)
+        val positions = FloatArray(stopCount + 1)
+        for (s in 0..stopCount) {
+            val frac = s.toFloat() / stopCount
+            positions[s] = frac
+            val idx = min(samples.size - 1, (frac * (samples.size - 1)).roundToInt())
+            val tailFade = if (frac > 0.88f) clamp01((1f - frac) / 0.12f).pow(0.48f) else 1f
+            val rootFade = if (frac < 0.04f) smoothstep(frac / 0.04f) else 1f
+            colors[s] = ribbonColorAt(spec, samples[idx], shimmerPos, tailFade * rootFade)
+        }
+
+        // 1. Main unbroken satin body
+        pathBuf.reset()
+        pathBuf.moveTo(samples[startIdx].ux, samples[startIdx].uy)
+        for (i in (startIdx + 1)..endIdx) {
+            pathBuf.lineTo(samples[i].ux, samples[i].uy)
+        }
+        for (i in endIdx downTo startIdx) {
+            pathBuf.lineTo(samples[i].lx, samples[i].ly)
+        }
+        pathBuf.close()
+        fillPaint.shader = LinearGradient(first.x, first.y, last.x, last.y, colors, positions, Shader.TileMode.CLAMP)
+        canvas.drawPath(pathBuf, fillPaint)
+
+        // 2. Soft luminous satin highlight band along the upper-middle ridge
+        val hiCount = 8
+        val hiColors = IntArray(hiCount + 1)
+        val hiPositions = FloatArray(hiCount + 1)
+        val hr = (spec.hiR + 14f).roundToInt().coerceIn(0, 255)
+        val hg = (spec.hiG + 14f).roundToInt().coerceIn(0, 255)
+        val hb = (spec.hiB + 12f).roundToInt().coerceIn(0, 255)
+        for (s in 0..hiCount) {
+            val frac = s.toFloat() / hiCount
+            hiPositions[s] = frac
+            val idx = min(samples.size - 1, (frac * (samples.size - 1)).roundToInt())
+            val sm = samples[idx]
+            val frontMix = smoothstep((sm.cosTw + 0.15f) / 0.45f)
+            val tailFade = if (frac > 0.86f) clamp01((1f - frac) / 0.14f) else 1f
+            val hiA = spec.alphaBase * 0.34f * frontMix * (0.4f + 0.6f * abs(sm.cosTw)) * tailFade
+            hiColors[s] = argb(hiA, hr, hg, hb)
+        }
+        pathBuf.reset()
+        pathBuf.moveTo(samples[startIdx].hx1, samples[startIdx].hy1)
+        for (i in (startIdx + 1)..endIdx) {
+            pathBuf.lineTo(samples[i].hx1, samples[i].hy1)
+        }
+        for (i in endIdx downTo startIdx) {
+            pathBuf.lineTo(samples[i].hx2, samples[i].hy2)
+        }
+        pathBuf.close()
+        fillPaint.shader = LinearGradient(first.x, first.y, last.x, last.y, hiColors, hiPositions, Shader.TileMode.CLAMP)
+        canvas.drawPath(pathBuf, fillPaint)
+        fillPaint.shader = null
     }
 
-    private fun drawFilament(
-        canvas: Canvas, pa: ProjectedDot, pb: ProjectedDot,
-        fade: Float, density: Float, aMin: Float, aSpan: Float
+    private fun drawRibbonZPass(
+        canvas: Canvas,
+        spec: RibbonSpec,
+        samples: List<RibbonSample>,
+        frontPass: Boolean,
+        ms: Float
     ) {
-        val avgD = 0.5f * (pa.depth + pb.depth)
-        val avgSh = 0.5f * (pa.sheenBoost + pb.sheenBoost)
-        val alpha = (aMin + avgD * aSpan + avgSh * 0.18f) * fade
-        strokePaint.color = argb(alpha, 219, 114, 76)
-        strokePaint.strokeWidth = (0.8f + avgD * 0.62f) * density
-        canvas.drawLine(pa.x, pa.y, pb.x, pb.y, strokePaint)
-    }
-
-    private fun gridKey(ix: Int, iy: Int, iz: Int): Int = (ix + 1) * 9 + (iy + 1) * 3 + (iz + 1)
-    private fun clamp01(v: Float): Float = if (v < 0f) 0f else if (v > 1f) 1f else v
-    private fun mix(a: Float, b: Float, t: Float): Float = a + (b - a) * t
-    private fun easeOutCubic(t: Float): Float {
-        val u = 1f - clamp01(t)
-        return 1f - u * u * u
-    }
-    private fun easeOutBackSoft(t: Float): Float {
-        val x = clamp01(t)
-        val c1 = 1.12f
-        val xm = x - 1f
-        return 1f + (c1 + 1f) * xm * xm * xm + c1 * xm * xm
-    }
-    private fun easeInOutQuint(t: Float): Float {
-        val x = clamp01(t)
-        return if (x < 0.5f) 16f * x * x * x * x * x else 1f - (-2f * x + 2f).pow(5f) / 2f
-    }
-    private fun argb(alpha01: Float, r: Int, g: Int, b: Int): Int {
-        val a = (clamp01(alpha01) * 255f).roundToInt()
-        return Color.argb(a, r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
-    }
-
-    private fun buildSeeds(): List<DotSeed> {
-        val list = ArrayList<DotSeed>(27)
-        val golden = 2.3999632f
-        var k = 0
-        for (iy in -1..1) {
-            for (ix in -1..1) {
-                for (iz in -1..1) {
-                    val theta = k * golden + 0.45f
-                    val yNorm = 1f - ((k + 0.5f) / 27f) * 2f
-                    val ring = sqrt(max(0.05f, 1f - yNorm * yNorm))
-                    val distNorm = sqrt((ix * ix + iy * iy + iz * iz).toFloat()) / 1.732f
-                    val shellR = 2.15f + (k % 3) * 0.48f + distNorm * 0.55f
-                    list.add(
-                        DotSeed(
-                            ix = ix, iy = iy, iz = iz,
-                            sx = cos(theta) * ring * shellR,
-                            sy = yNorm * shellR * 0.88f,
-                            sz = sin(theta) * ring * shellR,
-                            delayMs = distNorm * 115f + (iy + 1) * 18f
-                        )
-                    )
-                    k++
-                }
+        if (samples.size < 2) return
+        var spanStart = -1
+        for (i in samples.indices) {
+            val inPass = if (frontPass) samples[i].z >= 0f else samples[i].z < 0f
+            if (inPass) {
+                if (spanStart < 0) spanStart = if (i > 0) i - 1 else i
+            } else if (spanStart >= 0) {
+                drawRibbonSpan(canvas, spec, samples, spanStart, i, ms)
+                spanStart = -1
             }
         }
+        if (spanStart >= 0) {
+            drawRibbonSpan(canvas, spec, samples, spanStart, samples.size - 1, ms)
+        }
+    }
+
+    private fun drawRipple(
+        canvas: Canvas,
+        cx: Float,
+        cy: Float,
+        t: Float,
+        scale: Float,
+        maxAlpha: Float,
+        r: Int,
+        g: Int,
+        b: Int
+    ) {
+        if (t <= 0f || t >= 1f) return
+        val e = easeOutCubic(t)
+        val radius = (14f + e * 145f) * scale
+        val alpha = (1f - e).coerceAtLeast(0f).pow(1.85f) * maxAlpha
+        if (alpha <= 0.006f) return
+        strokePaint.color = argb(alpha, r, g, b)
+        strokePaint.strokeWidth = max(0.9f, 1.6f * scale * (1f - e * 0.45f))
+        canvas.drawCircle(cx, cy, radius, strokePaint)
+    }
+
+    private fun drawStar4Pt(canvas: Canvas, cx: Float, cy: Float, rMain: Float, rDiag: Float, color: Int) {
+        if (rMain < 0.8f) return
+        val d = rDiag * 0.34f
+        pathBuf.reset()
+        pathBuf.moveTo(cx, cy - rMain)
+        pathBuf.lineTo(cx + d, cy - d)
+        pathBuf.lineTo(cx + rMain, cy)
+        pathBuf.lineTo(cx + d, cy + d)
+        pathBuf.lineTo(cx, cy + rMain)
+        pathBuf.lineTo(cx - d, cy + d)
+        pathBuf.lineTo(cx - rMain, cy)
+        pathBuf.lineTo(cx - d, cy - d)
+        pathBuf.close()
+        fillPaint.shader = null
+        fillPaint.color = color
+        canvas.drawPath(pathBuf, fillPaint)
+    }
+
+    private fun drawVectorBatonFallback(canvas: Canvas, drawW: Float, drawH: Float, alpha: Float) {
+        val x0 = -pivotFrac * drawW
+        val x1 = (1f - pivotFrac) * drawW
+        val handleEnd = x0 + drawW * 0.28f
+        val handleR = drawH * 0.25f
+
+        pathBuf.reset()
+        pathBuf.moveTo(x0 + handleR, -handleR * 0.92f)
+        pathBuf.quadTo(x0 - handleR * 0.3f, 0f, x0 + handleR, handleR * 0.92f)
+        pathBuf.lineTo(handleEnd, handleR * 0.30f)
+        pathBuf.lineTo(handleEnd, -handleR * 0.30f)
+        pathBuf.close()
+        fillPaint.shader = null
+        fillPaint.color = argb(alpha, 34, 24, 20)
+        canvas.drawPath(pathBuf, fillPaint)
+
+        pathBuf.reset()
+        pathBuf.moveTo(handleEnd - 1f, -handleR * 0.26f)
+        pathBuf.lineTo(x1 - drawW * 0.055f, -drawH * 0.038f)
+        pathBuf.lineTo(x1 - drawW * 0.055f, drawH * 0.038f)
+        pathBuf.lineTo(handleEnd - 1f, handleR * 0.26f)
+        pathBuf.close()
+        fillPaint.color = argb(alpha, 42, 32, 27)
+        canvas.drawPath(pathBuf, fillPaint)
+
+        pathBuf.reset()
+        pathBuf.moveTo(x1 - drawW * 0.06f, -drawH * 0.055f)
+        pathBuf.lineTo(x1, -drawH * 0.024f)
+        pathBuf.lineTo(x1, drawH * 0.024f)
+        pathBuf.lineTo(x1 - drawW * 0.06f, drawH * 0.055f)
+        pathBuf.close()
+        fillPaint.color = argb(alpha, 217, 104, 67)
+        canvas.drawPath(pathBuf, fillPaint)
+    }
+
+    private fun buildParticleSeeds(): List<ParticleSeed> {
+        val list = ArrayList<ParticleSeed>(16)
+        var state = 20261214L
+        fun nextRand(): Float {
+            state = (state * 1664525L + 1013904223L) and 0xFFFFFFFFL
+            return state.toFloat() / 4294967296f
+        }
+        for (i in 0 until 16) {
+            list.add(
+                ParticleSeed(
+                    ribbonIdx = i % 3,
+                    uAnchor = 0.12f + nextRand() * 0.76f,
+                    birthMs = 340f + i * 82f,
+                    lifeMs = 760f + nextRand() * 460f,
+                    driftX = 16f + nextRand() * 36f,
+                    driftY = -48f + nextRand() * 34f,
+                    wobbleF = 3.2f + nextRand() * 2.6f,
+                    wobbleP = nextRand() * (PI.toFloat() * 2f),
+                    size = 10f + nextRand() * 12f,
+                    isGold = (i % 2 == 0),
+                    isStar = (i % 3 == 0)
+                )
+            )
+        }
         return list
+    }
+
+    private fun clamp01(v: Float): Float = if (v < 0f) 0f else if (v > 1f) 1f else v
+
+    private fun smoothstep(t: Float): Float {
+        val x = clamp01(t)
+        return x * x * (3f - 2f * x)
+    }
+
+    private fun easeOutCubic(t: Float): Float {
+        val x = 1f - clamp01(t)
+        return 1f - x * x * x
+    }
+
+    private fun easeOutQuart(t: Float): Float {
+        val x = 1f - clamp01(t)
+        return 1f - x * x * x * x
+    }
+
+    private fun argb(alpha: Float, r: Int, g: Int, b: Int): Int {
+        val a = (clamp01(alpha) * 255f).roundToInt().coerceIn(0, 255)
+        return Color.argb(a, r.coerceIn(0, 255), g.coerceIn(0, 255), b.coerceIn(0, 255))
     }
 }
