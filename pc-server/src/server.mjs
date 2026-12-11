@@ -4271,7 +4271,7 @@ if (isMain) {
               return;
             }
           } catch (err) {
-            process.stderr.write(`[Looma][warn] Auto tunnel attempt ${i + 1} failed: ${err?.message || err}\n`);
+            process.stderr.write(`[Cantor][warn] Auto tunnel attempt ${i + 1} failed: ${err?.message || err}\n`);
           }
         }
       };

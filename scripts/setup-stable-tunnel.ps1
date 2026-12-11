@@ -19,7 +19,7 @@ function Get-PublicOrigin([string]$Value) {
     if (-not [Uri]::TryCreate($Value, [UriKind]::Absolute, [ref]$uri) -or
         $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.AbsolutePath -ne '/' -or
         $uri.Query -or $uri.Fragment) {
-        throw '请填写 HTTPS 公网域名地址，形如 https://looma.example.com。'
+        throw '请填写 HTTPS 公网域名地址，形如 https://cantor.example.com。'
     }
     return $uri.GetLeftPart([UriPartial]::Authority)
 }
@@ -42,7 +42,7 @@ function Wait-PublicHealth([string]$BaseUrl, [int]$WaitSeconds = 45) {
         }
         Start-Sleep -Milliseconds 700
     } while ([DateTime]::UtcNow -lt $expires)
-    throw '公网探活失败。请检查 HTTPS、公开路由和本机目标端口，确保公网返回的是当前 Looma 实例。'
+    throw '公网探活失败。请检查 HTTPS、公开路由和本机目标端口，确保公网返回的是当前 Cantor 实例。'
 }
 
 function Save-FixedPublicUrl([string]$BaseUrl) {
@@ -104,7 +104,7 @@ function Invoke-Tailscale([string]$Arguments) {
 
 $localHealth = Get-Health $origin
 if (-not $localHealth.ok -or $localHealth.service -ne 'agent-control' -or -not $localHealth.bootId) {
-    throw "端口 $Port 的 Looma 尚未就绪，或仍运行旧版本。请先启动支持启动标识的 Looma。"
+    throw "端口 $Port 的 Cantor 尚未就绪，或仍运行旧版本。请先启动支持启动标识的 Cantor。"
 }
 
 switch ($Mode) {
@@ -205,9 +205,9 @@ switch ($Mode) {
     }
 }
 
-Write-Host 'HTTPS 公网探活通过，已比对本机和公网的 Looma 启动标识。'
+Write-Host 'HTTPS 公网探活通过，已比对本机和公网的 Cantor 启动标识。'
 if ($Mode -eq 'Cloudflare') {
-    Write-Host '固定地址已保存。验证连接器已退出，下次经授权重启 Looma 后由守护进程接管。'
+    Write-Host '固定地址已保存。验证连接器已退出，下次经授权重启 Cantor 后由守护进程接管。'
 } elseif ($Mode -eq 'Tailscale') {
     Write-Host '固定地址已保存。可在本机远程设置中打开固定链接配对。'
 }

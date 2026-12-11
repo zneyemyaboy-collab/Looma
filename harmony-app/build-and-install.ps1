@@ -55,7 +55,7 @@ $SignedHap = Join-Path $AppDir 'entry\build\default\outputs\default\entry-defaul
 $UnsignedHap = Join-Path $AppDir 'entry\build\default\outputs\default\entry-default-unsigned.hap'
 
 if (Test-Path $SignedHap) {
-  $OutHap = Join-Path $DistDir 'Looma-harmony7-signed.hap'
+  $OutHap = Join-Path $DistDir 'Cantor-harmony7-signed.hap'
   Copy-Item -Force $SignedHap $OutHap
   Write-Host "[成功] 已签名安装包已导出到: $OutHap" -ForegroundColor Green
 } elseif (Test-Path $UnsignedHap) {
@@ -82,5 +82,5 @@ if (-not $BuildOnly) {
   Write-Host "正在通过 hdc 安装到你的鸿蒙 7.0 手机 ($targetId)..." -ForegroundColor Green
   & $Hdc -t $targetId install -r $OutHap
   if ($LASTEXITCODE -ne 0) { throw "hdc 安装失败 (ExitCode=$LASTEXITCODE)" }
-  Write-Host '[完成] Looma 已安装到你的华为鸿蒙 7.0 手机！' -ForegroundColor Green
+  Write-Host '[完成] Cantor 已安装到你的华为鸿蒙 7.0 手机！' -ForegroundColor Green
 }

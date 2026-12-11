@@ -431,7 +431,7 @@ export class TunnelAuthGateway {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>Looma · 需要扫码配对</title>
+  <title>Cantor · 需要扫码配对</title>
   <style>
     :root { color-scheme: dark; }
     * { box-sizing: border-box; }
@@ -566,7 +566,7 @@ export class TunnelAuthGateway {
     <form id="pairForm" class="pair-form" novalidate>
       <input id="pairInput" class="pair-input" type="text" autocomplete="off" spellcheck="false" placeholder="粘贴含 /connect/ 的完整配对链接或配对令牌" />
       <p id="pairErr" class="form-err"></p>
-      <button type="submit" id="btnSubmit" class="btn btn-primary">验证并进入 Looma</button>
+      <button type="submit" id="btnSubmit" class="btn btn-primary">验证并进入 Cantor</button>
       <button type="button" id="btnReload" class="btn">已配对？刷新重试</button>
     </form>
 
@@ -789,7 +789,7 @@ export class QuickTunnelManager {
       if (body?.ok === true && body.service === "agent-control" && typeof body.bootId === "string" && body.bootId) {
         return { bootId: body.bootId };
       }
-      return { reason: "未返回有效的 Looma 启动标识" };
+      return { reason: "未返回有效的 Cantor 启动标识" };
     } catch (err) {
       signal.throwIfAborted();
       return { reason: err?.name === "TimeoutError" ? "探活超时" : (err?.message || "健康请求失败") };
@@ -799,7 +799,7 @@ export class QuickTunnelManager {
   async #publicHealth(publicUrl, local, signal) {
     const remote = await this.#health(publicUrl, signal);
     if (remote.reason) return remote.reason;
-    return remote.bootId === local.bootId ? "" : "公网返回了其他 Looma 实例";
+    return remote.bootId === local.bootId ? "" : "公网返回了其他 Cantor 实例";
   }
 
   async #activate(candidate) {
@@ -1071,7 +1071,7 @@ export class QuickTunnelManager {
     }
     const tryUrl = async (publicUrl, provider) => {
       if (!local) local = await this.#health(this.#targetOrigin, signal);
-      this.#log("探测 " + provider + " 是否指向当前 Looma 实例");
+      this.#log("探测 " + provider + " 是否指向当前 Cantor 实例");
       const reason = local.reason
         ? "本机探活失败: " + local.reason
         : await this.#publicHealth(publicUrl, local, signal);

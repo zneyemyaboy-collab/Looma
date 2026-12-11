@@ -258,11 +258,13 @@ struct Index {
   @State chOp2: number = 0;
   @State chOp3: number = 0;
   @State chOp4: number = 0;
+  @State chOp5: number = 0;
   @State chY0: number = 18;
   @State chY1: number = 18;
   @State chY2: number = 18;
   @State chY3: number = 18;
   @State chY4: number = 18;
+  @State chY5: number = 18;
   @State brandRuleWidth: number = 0;
   @State brandRuleOpacity: number = 0;
   @State subBrandOpacity: number = 0;
@@ -490,8 +492,8 @@ struct Index {
       return;
     }
 
-    const title = (payload.title && payload.title.trim().length > 0) ? payload.title.trim() : 'Looma 通知';
-    const body = (payload.body && payload.body.trim().length > 0) ? payload.body.trim() : '请打开 Looma 查看任务状态';
+    const title = (payload.title && payload.title.trim().length > 0) ? payload.title.trim() : 'Cantor 通知';
+    const body = (payload.body && payload.body.trim().length > 0) ? payload.body.trim() : '请打开 Cantor 查看任务状态';
     const threadId = payload.threadId ? payload.threadId.trim() : '';
     const isUrgent = payload.severity === 'urgent' || payload.kind === 'approval_required' || payload.kind === 'model_issue';
     const slotType = isUrgent
@@ -952,10 +954,11 @@ struct Index {
         else if (index === 2) { this.chOp2 = 1; this.chY2 = 0; }
         else if (index === 3) { this.chOp3 = 1; this.chY3 = 0; }
         else if (index === 4) { this.chOp4 = 1; this.chY4 = 0; }
+        else if (index === 5) { this.chOp5 = 1; this.chY5 = 0; }
       });
     } catch {
-      this.chOp0 = 1; this.chOp1 = 1; this.chOp2 = 1; this.chOp3 = 1; this.chOp4 = 1;
-      this.chY0 = 0; this.chY1 = 0; this.chY2 = 0; this.chY3 = 0; this.chY4 = 0;
+      this.chOp0 = 1; this.chOp1 = 1; this.chOp2 = 1; this.chOp3 = 1; this.chOp4 = 1; this.chOp5 = 1;
+      this.chY0 = 0; this.chY1 = 0; this.chY2 = 0; this.chY3 = 0; this.chY4 = 0; this.chY5 = 0;
     }
   }
 
@@ -974,12 +977,12 @@ struct Index {
       this.splashCanvasScale = 1;
     }
 
-    // Per-letter staggered editorial reveal for "L o o m a"
-    for (let i = 0; i < 5; i++) {
+    // Per-letter staggered editorial reveal for "C a n t o r"
+    for (let i = 0; i < 6; i++) {
       const idx: number = i;
       setTimeout(() => {
         this.revealSplashLetter(idx);
-      }, 310 + idx * 58);
+      }, 305 + idx * 54);
     }
 
     // Expanding terracotta accent hairline + tracked subtitle
@@ -1631,36 +1634,42 @@ struct Index {
 
         Column({ space: 12 }) {
           Row({ space: 6 }) {
-            Text('L')
+            Text('C')
               .fontSize(31)
               .fontWeight(FontWeight.Medium)
               .fontColor('#1F1E1C')
               .opacity(this.chOp0)
               .translate({ y: this.chY0 })
-            Text('o')
+            Text('a')
               .fontSize(31)
               .fontWeight(FontWeight.Medium)
               .fontColor('#1F1E1C')
               .opacity(this.chOp1)
               .translate({ y: this.chY1 })
-            Text('o')
+            Text('n')
               .fontSize(31)
               .fontWeight(FontWeight.Medium)
               .fontColor('#1F1E1C')
               .opacity(this.chOp2)
               .translate({ y: this.chY2 })
-            Text('m')
+            Text('t')
               .fontSize(31)
               .fontWeight(FontWeight.Medium)
               .fontColor('#1F1E1C')
               .opacity(this.chOp3)
               .translate({ y: this.chY3 })
-            Text('a')
+            Text('o')
+              .fontSize(31)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#1F1E1C')
+              .opacity(this.chOp4)
+              .translate({ y: this.chY4 })
+            Text('r')
               .fontSize(31)
               .fontWeight(FontWeight.Medium)
               .fontColor('#D96843')
-              .opacity(this.chOp4)
-              .translate({ y: this.chY4 })
+              .opacity(this.chOp5)
+              .translate({ y: this.chY5 })
           }
           .justifyContent(FlexAlign.Center)
 
@@ -1707,7 +1716,7 @@ struct Index {
       Blank().layoutWeight(1)
 
       Column({ space: 8 }) {
-        Text('Looma')
+        Text('Cantor')
           .fontSize(28)
           .fontWeight(FontWeight.Medium)
           .fontColor('#ECEAE4')

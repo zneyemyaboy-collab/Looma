@@ -4,7 +4,7 @@ set -euo pipefail
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(cd "$APP_DIR/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
-OUT_APK="$DIST_DIR/Looma-android-v1.0.0.apk"
+OUT_APK="$DIST_DIR/Cantor-android-v1.0.0.apk"
 
 BUILD_ONLY=0
 INSTALL_ONLY=0
@@ -53,5 +53,5 @@ if [[ "$BUILD_ONLY" -eq 0 ]]; then
   else
     adb -s "$DEVICE" shell am start -n com.looma.remote/.MainActivity
   fi
-  echo "[DONE] Looma installed on Android!"
+  echo "[DONE] Cantor installed on Android!"
 fi

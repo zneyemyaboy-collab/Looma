@@ -505,7 +505,7 @@ class MainActivity : AppCompatActivity() {
             addView(icon)
 
             addView(TextView(context).apply {
-                text = "Looma"
+                text = "Cantor"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
                 setTextColor(Color.parseColor("#1F1E1C"))
                 typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
@@ -664,13 +664,13 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER
             }
             letterViews.clear()
-            val word = listOf("L", "o", "o", "m", "a")
+            val word = listOf("C", "a", "n", "t", "o", "r")
             word.forEachIndexed { idx, ch ->
                 val tv = TextView(context).apply {
                     text = ch
                     setTextSize(TypedValue.COMPLEX_UNIT_SP, 31f)
                     typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                    setTextColor(Color.parseColor(if (idx == 4) "#D96843" else "#1F1E1C"))
+                    setTextColor(Color.parseColor(if (idx == word.lastIndex) "#D96843" else "#1F1E1C"))
                     alpha = 0f
                     translationY = dp(18).toFloat()
                     setPadding(dp(3), 0, dp(3), 0)
@@ -722,7 +722,7 @@ class MainActivity : AppCompatActivity() {
         letterViews.forEachIndexed { idx, tv ->
             tv.animate()
                 .alpha(1f).translationY(0f)
-                .setStartDelay(300L + idx * 58L)
+                .setStartDelay(300L + idx * 54L)
                 .setDuration(460L)
                 .setInterpolator(friction)
                 .start()
@@ -916,7 +916,7 @@ class MainActivity : AppCompatActivity() {
         val opts = ScanOptions().apply {
             setCaptureActivity(PortraitScanActivity::class.java)
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-            setPrompt("将电脑端 Looma 配对二维码放入框内")
+            setPrompt("将电脑端 Cantor 配对二维码放入框内")
             setBeepEnabled(false)
             setOrientationLocked(true)
             setBarcodeImageEnabled(false)
@@ -1159,8 +1159,8 @@ class MainActivity : AppCompatActivity() {
     private fun showNativeNotification(payloadJson: String) {
         if (getNativeNotificationPermission() != "granted") return
         val obj = runCatching { JSONObject(payloadJson) }.getOrNull() ?: return
-        val title = obj.optString("title", "Looma 通知").trim().ifEmpty { "Looma 通知" }
-        val body = obj.optString("body", "").trim().ifEmpty { "请打开 Looma 查看任务状态" }
+        val title = obj.optString("title", "Cantor 通知").trim().ifEmpty { "Cantor 通知" }
+        val body = obj.optString("body", "").trim().ifEmpty { "请打开 Cantor 查看任务状态" }
         val kind = obj.optString("kind", "task_completed")
         val severity = obj.optString("severity", "normal")
         val threadId = obj.optString("threadId", "").trim()
@@ -1200,23 +1200,23 @@ class MainActivity : AppCompatActivity() {
         }
         val cleanName = suggestedName.trim()
             .replace(Regex("[<>:\"/\\\\|?*]"), "_")
-            .ifEmpty { "looma_${System.currentTimeMillis()}" }
+            .ifEmpty { "cantor_${System.currentTimeMillis()}" }
             .takeLast(72)
 
         try {
             val dm = getSystemService(DOWNLOAD_SERVICE) as DownloadManager
             val req = DownloadManager.Request(Uri.parse(fullUrl)).apply {
                 setTitle(cleanName)
-                setDescription("Looma 正在保存到下载目录")
+                setDescription("Cantor 正在保存到下载目录")
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 addRequestHeader("User-Agent", USER_AGENT)
                 addRequestHeader("X-Pinggy-No-Screen", "1")
                 val cookie = CookieManager.getInstance().getCookie(fullUrl)
                 if (!cookie.isNullOrEmpty()) addRequestHeader("Cookie", cookie)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Looma${File.separator}$cleanName")
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "Cantor${File.separator}$cleanName")
             }
             dm.enqueue(req)
-            Toast.makeText(this, "开始下载：$cleanName（保存至 Downloads/Looma）", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "开始下载：$cleanName（保存至 Downloads/Cantor）", Toast.LENGTH_SHORT).show()
         } catch (e: Exception) {
             Toast.makeText(this, "下载失败：${e.message}", Toast.LENGTH_SHORT).show()
         }

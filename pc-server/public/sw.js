@@ -1,4 +1,4 @@
-/* Looma lightweight Service Worker for PWA Notification click navigation */
+/* Cantor lightweight Service Worker for PWA Notification click navigation */
 
 globalThis.addEventListener("install", (event) => {
   event.waitUntil(globalThis.skipWaiting?.());

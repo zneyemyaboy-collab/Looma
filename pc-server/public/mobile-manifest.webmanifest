@@ -1,6 +1,6 @@
 {
-  "name": "Looma",
-  "short_name": "Looma",
+  "name": "Cantor",
+  "short_name": "Cantor",
   "description": "极简本地优先的 Codex · Antigravity · DeepSeek 手机远程任务伴侣",
   "start_url": "/m",
   "scope": "/",

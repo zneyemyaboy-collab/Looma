@@ -1,9 +1,9 @@
-# Looma · 安卓用户 AI Agent 一键部署提示词
+# Cantor · 安卓用户 AI Agent 一键部署提示词
 
 将下方代码块完整复制发送给你电脑上的任意 AI Coding Agent（如 **Antigravity / Codex / Claude Code / DeepSeek Harness / Cursor**），Agent 即可自动帮你拉取仓库、启动 PC 端远程中枢、放行局域网防火墙、下载/安装安卓 APK（或自动推送配对链接），并输出扫码二维码。
 
 ```markdown
-请帮我在当前电脑上完整部署并启动开源项目 **Looma**（本地优先的手机远程 AI 编程伴侣，支持 Codex / Antigravity / DeepSeek Harness），并为我的 **Android 手机** 完成安装与配对。
+请帮我在当前电脑上完整部署并启动开源项目 **Cantor**（本地优先的手机远程 AI 编程伴侣，支持 Codex / Antigravity / DeepSeek Harness），并为我的 **Android 手机** 完成安装与配对。
 
 项目仓库：https://github.com/zneyemyaboy-collab/Looma
 
@@ -19,7 +19,7 @@
    - 检查是否已安装 `cloudflared`（`cloudflared --version`）。
    - 如果没有：Windows 可用 `winget install --id Cloudflare.cloudflared`（或下载官方 `cloudflared-windows-amd64.exe` 放到 `Looma/tools/cloudflared.exe`）；macOS 可用 `brew install cloudflared`；若无法安装也没关系，后端支持免安装的 Pinggy 隧道兜底或纯 Wi-Fi 局域网直连。
 
-3. **启动 PC 端 Looma 控制中枢（后台守护）**
+3. **启动 PC 端 Cantor 控制中枢（后台守护）**
    - **Windows 推荐方式**：直接执行 `.\install-daemon.bat`（或 `powershell -ExecutionPolicy Bypass -File .\scripts\install-daemon.ps1`）注册独立后台常驻守护任务（`LoomaRemoteDaemon`，重启 AI 工具或关掉终端也不掉线，开机自启 + 隧道自动重连）；若只需临时前台运行，也可用 `.\start-remote.bat`。
    - **通用/手动方式环境变量**：`HOST=0.0.0.0`、`PORT=43310`、`AGENT_CONTROL_DISABLE_TELEMETRY=1`。
    - Windows 上注意：如果使用 `fnm` / `nvm`，请使用真实 `node.exe` 安装路径（避免临时软链无法命中防火墙规则），并自动探测 Codex 桌面版 `codex.exe`、`agy.exe`、`dsh.cmd`（直接复用 `start-remote.ps1` / `scripts/looma-daemon.ps1` 里的路径发现逻辑即可）。
@@ -34,12 +34,12 @@
    - 同时用 `pc-server/node_modules/qrcode` 把两条链接生成清晰 PNG 二维码（方便我直接手机扫码）。
 
 5. **获取并安装 Android 客户端 APK（或免安装 PWA）**
-   - 先检查 `https://github.com/zneyemyaboy-collab/Looma/releases` 是否有预编译好的 `Looma-android-*.apk`，若有则直接下载到 `Looma/dist/`。
+   - 先检查 `https://github.com/zneyemyaboy-collab/Looma/releases` 是否有预编译好的 `Cantor-android-*.apk`，若有则直接下载到 `dist/`。
    - 若 Release 暂无预编译包，检查本机是否已有 Android Studio / JDK 17 + Gradle + Android SDK（`platforms;android-35`、`build-tools;35.0.0`）：
-     - 有编译环境时运行：Windows `powershell -ExecutionPolicy Bypass -File .\android-app\build-and-install.ps1` / macOS & Linux `./android-app/build-and-install.sh`，产出 `Looma/dist/Looma-android-v1.0.0.apk`；
+     - 有编译环境时运行：Windows `powershell -ExecutionPolicy Bypass -File .\android-app\build-and-install.ps1` / macOS & Linux `./android-app/build-and-install.sh`，产出 `dist/Cantor-android-v1.0.0.apk`；
      - 无编译环境时，可指导我 Fork 后启用 `docs/workflows/android-apk.yml`（复制到 `.github/workflows/`）让 GitHub Actions 免费云端编出 APK，或直接使用零安装 **PWA 模式**（手机浏览器打开配对链接 → 添加到主屏幕）。
    - 若已得到 `.apk`，检查 `adb devices`：
-     - **如果检测到我的安卓手机已通过 USB 开启调试连接**：直接执行 `adb install -r dist/Looma-android-v1.0.0.apk`，并用下面命令一键拉起自动配对（优先推送局域网或公网链接）：
+     - **如果检测到我的安卓手机已通过 USB 开启调试连接**：直接执行 `adb install -r dist/Cantor-android-v1.0.0.apk`，并用下面命令一键拉起自动配对（优先推送局域网或公网链接）：
        `adb shell am start -n com.looma.remote/.MainActivity --es pairUrl "<配对链接>"`
      - **如果未插 USB 线**：告诉我 APK 的本地路径（也可让我直接用手机浏览器打开 Release 下载安装，或在手机浏览器打开配对链接后选「添加到主屏幕」作为免安装 PWA 使用）。
 

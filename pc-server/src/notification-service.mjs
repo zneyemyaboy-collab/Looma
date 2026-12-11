@@ -157,7 +157,7 @@ export function buildWebhookRequest(webhookCfg = {}, notice = {}, { now = Date.n
     : "custom";
   let targetUrl = String(webhookCfg.url || "").trim();
   const secret = String(webhookCfg.secret || "").trim();
-  const title = String(notice.title || "Looma 通知").trim();
+  const title = String(notice.title || "Cantor 通知").trim();
   const body = String(notice.body || "").trim();
   const emoji = kindEmoji(notice.kind);
   const fullText = `${emoji} ${title}${body ? `\n${body}` : ""}`;
@@ -245,7 +245,7 @@ export function buildWebhookRequest(webhookCfg = {}, notice = {}, { now = Date.n
     const payload = {
       title: `${emoji} ${title}`,
       body: body || title,
-      group: "Looma",
+      group: "Cantor",
       level: notice.severity === "urgent" ? "timeSensitive" : "active",
     };
     if (secret) headers.Authorization = `Bearer ${secret}`;
@@ -476,7 +476,7 @@ export class MobileNotificationService {
       id: String(rawNotice.id || `ntf_${randomUUID().slice(0, 10)}`),
       kind,
       severity: rawNotice.severity === "urgent" ? "urgent" : "normal",
-      title: shortText(String(rawNotice.title || "Looma 通知").trim(), 64),
+      title: shortText(String(rawNotice.title || "Cantor 通知").trim(), 64),
       body: shortText(String(rawNotice.body || "").trim(), 140),
       threadId: String(rawNotice.threadId || "").trim(),
       provider: String(rawNotice.provider || "").trim(),
@@ -562,7 +562,7 @@ export class MobileNotificationService {
     const notice = this.#emitNotice({
       kind: "test",
       severity: "urgent",
-      title: "Looma 通知测试成功",
+      title: "Cantor 通知测试成功",
       body: "任务完成、权限待审批、模型异常都将通过此通道及时提醒你。",
       dedupeKey: `test:${this.#now()}:${randomUUID().slice(0, 6)}`,
     }, { forceEmit: true, dispatchWebhook: false });
@@ -619,7 +619,7 @@ export class MobileNotificationService {
       return this.#emitNotice({
         kind: "approval_required",
         severity: "urgent",
-        title: "需要人工验证 · Looma",
+        title: "需要人工验证 · Cantor",
         body: shortText(titleText, 96),
         threadId: String(evt.threadId || "").trim(),
         provider: String(evt.provider || "").trim(),

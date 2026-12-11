@@ -6071,7 +6071,7 @@ function showInAppNoticeBanner(notice) {
   else if (notice.kind === "model_issue") el.classList.add("is-issue");
   else el.classList.add("is-completed");
   $("noticeBannerIcon").innerHTML = noticeKindIconSvg(notice.kind);
-  $("noticeBannerTitle").textContent = notice.title || "Looma 通知";
+  $("noticeBannerTitle").textContent = notice.title || "Cantor 通知";
   $("noticeBannerBody").textContent = notice.body || "";
   el.hidden = false;
   clearTimeout(noticeBannerTimer);
@@ -6093,7 +6093,7 @@ function dispatchSystemNotification(notice) {
     id: notice.id || `ntf_${Date.now()}`,
     kind: notice.kind || "task_completed",
     severity: notice.severity || "normal",
-    title: notice.title || "Looma 通知",
+    title: notice.title || "Cantor 通知",
     body: notice.body || "",
     threadId: notice.threadId || "",
     sound: Boolean(state.notifyPrefs.sound),
@@ -6149,7 +6149,7 @@ function deliverMobileNotice(rawNotice, { force = false } = {}) {
     id: String(rawNotice.id || `ntf_${nowMs}_${Math.random().toString(36).slice(2, 6)}`),
     kind,
     severity: rawNotice.severity === "urgent" ? "urgent" : "normal",
-    title: String(rawNotice.title || "Looma 通知").trim(),
+    title: String(rawNotice.title || "Cantor 通知").trim(),
     body: String(rawNotice.body || "").trim(),
     threadId: String(rawNotice.threadId || "").trim(),
     provider: String(rawNotice.provider || "").trim(),
@@ -6417,7 +6417,7 @@ function renderNotifyRecentList() {
         <span class="notify-recent-dot ${dotCls}" aria-hidden="true"></span>
         <div class="notify-recent-copy">
           <div class="notify-recent-head">
-            <span class="notify-recent-title">${escapeHtml(n.title || "Looma 通知")}</span>
+            <span class="notify-recent-title">${escapeHtml(n.title || "Cantor 通知")}</span>
             <span class="notify-recent-time">${escapeHtml(timeLabel)}</span>
           </div>
           ${n.body ? `<div class="notify-recent-body">${escapeHtml(n.body)}</div>` : ""}
@@ -6461,7 +6461,7 @@ function renderNotifyWebhookMeta() {
     if (!state.notifyServerSupported) {
       statusEl.hidden = false;
       statusEl.className = "notify-webhook-status";
-      statusEl.textContent = "提示：远程直推需在电脑端重启 Looma 守护服务后生效（应用内/系统通知已立即可用）。";
+      statusEl.textContent = "提示：远程直推需在电脑端重启 Cantor 守护服务后生效（应用内/系统通知已立即可用）。";
     } else if (st) {
       statusEl.hidden = false;
       statusEl.className = `notify-webhook-status ${st.ok ? "is-ok" : "is-err"}`;
@@ -6820,7 +6820,7 @@ async function updateWeChatWatchConfig(patch = {}) {
     }
     return true;
   } catch (err) {
-    showToast(Number(err?.status) === 404 ? "请先重启电脑端 Looma 服务以启用自动监听" : `保存失败：${err.message}`, 3000);
+    showToast(Number(err?.status) === 404 ? "请先重启电脑端 Cantor 服务以启用自动监听" : `保存失败：${err.message}`, 3000);
     return false;
   }
 }
@@ -7575,7 +7575,7 @@ function bindSseEvents(listen) {
       deliverMobileNotice({
         kind: "approval_required",
         severity: "urgent",
-        title: "需要人工验证 · Looma",
+        title: "需要人工验证 · Cantor",
         body: String(data.title || data.prompt || "当前任务需要输入验证码或确认信息").slice(0, 96),
         threadId: String(data.threadId || ""),
         provider: String(data.provider || ""),
@@ -8620,7 +8620,7 @@ function bindEvents() {
       return;
     }
     if (!state.notifyServerSupported) {
-      showToast("需先在电脑端重启 Looma 服务后才能发送远程推送", 3200);
+      showToast("需先在电脑端重启 Cantor 服务后才能发送远程推送", 3200);
       return;
     }
     const btn = $("notifyWebhookTestBtn");
@@ -8657,7 +8657,7 @@ function bindEvents() {
     deliverMobileNotice({
       kind: "test",
       severity: "urgent",
-      title: "Looma 通知测试成功",
+      title: "Cantor 通知测试成功",
       body: "任务完成、权限待审批、模型有问题时都会这样第一时间提醒你。",
       threadId: state.activeThreadId || "",
       dedupeKey: `test:${Date.now()}`,
@@ -8861,7 +8861,7 @@ async function boot() {
       deliverMobileNotice({
         kind: "model_issue",
         severity: "urgent",
-        title: "电脑端连接暂时中断 · Looma",
+        title: "电脑端连接暂时中断 · Cantor",
         body: "正在自动重连，如长时间未恢复请检查电脑端服务或切换线路",
         dedupeKey: "host_offline:" + Math.floor(Date.now() / 120_000),
         createdAtMs: Date.now(),

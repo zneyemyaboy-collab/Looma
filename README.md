@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/assets/looma-icon.png" width="112" height="112" alt="Looma App Icon" />
+<img src="docs/assets/looma-icon.png" width="112" height="112" alt="Cantor App Icon" />
 
-# Looma
+# Cantor
 
 **本地优先 · 极简精致的多引擎 AI 编程手机远程伴侣**
 
@@ -41,11 +41,11 @@
 
 ---
 
-### 第 1 步：把 Looma 下载到电脑（不会 Git 也能做）
+### 第 1 步：把 Cantor 下载到电脑（不会 Git 也能做）
 
 - **不会命令行的小白（下载 ZIP 即可）**：
   1. 在本 GitHub 页面右上角点击绿色按钮 **`<> Code`** → **`Download ZIP`**。
-  2. 下载完成后**右键全部解压缩**到一个好记的目录（例如 `D:\Looma`）。
+  2. 下载完成后**右键全部解压缩**到一个好记的目录（例如 `D:\Cantor`）。
 - **会用 Git 的用户**：
   ```bash
   git clone https://github.com/zneyemyaboy-collab/Looma.git
@@ -57,7 +57,7 @@
 ### 第 2 步：启动电脑端控制中枢
 
 - **Windows 用户（直接双击）**：
-  1. 打开解压后的 `Looma` 文件夹，直接双击 **`start-remote.bat`**。
+  1. 打开解压后的项目文件夹，直接双击 **`start-remote.bat`**。
   2. 首次启动会自动安装依赖并弹出一个黑色/蓝色的终端窗口（约 10–30 秒，请勿关闭），同时电脑浏览器会自动打开本机控制面板 `http://127.0.0.1:43310`。
   3. 终端里会陆续打印出**两条二维码和配对链接**：
      - **`[线路 1] 同一 Wi-Fi 局域网`**：适合手机和电脑连在同一个 Wi-Fi，速度最快（延迟 20–100ms），而且地址固定不随重启变化。
@@ -74,7 +74,7 @@
     ```powershell
     winget install Cloudflare.cloudflared
     ```
-    或者下载官方 `cloudflared-windows-amd64.exe` 改名为 `cloudflared.exe` 放进 `Looma\tools\` 文件夹。
+    或者下载官方 `cloudflared-windows-amd64.exe` 改名为 `cloudflared.exe` 放进项目下的 `tools\` 文件夹。
   - 如果暂时没装 `cloudflared`，程序也会尝试自动使用免安装隧道兜底；如只在家里同一 Wi-Fi 下使用，可加 `-LanOnly`（Windows：`.\start-remote.bat -LanOnly`；macOS/Linux：`./start-remote.sh --lan-only`）。
 
 ---
@@ -127,10 +127,10 @@
    cloudflared tunnel login
 
    # 2. 创建永久隧道（记下输出的 <TUNNEL_ID>）
-   cloudflared tunnel create looma-pc
+   cloudflared tunnel create cantor-pc
 
-   # 3. 绑定自定义子域名（如 looma.example.com）
-   cloudflared tunnel route dns looma-pc looma.example.com
+   # 3. 绑定自定义子域名（如 cantor.example.com）
+   cloudflared tunnel route dns cantor-pc cantor.example.com
    ```
 3. **编写本地隧道配置文件**
    - 将上述证书与 `<TUNNEL_ID>.json` 放到数据目录（例如 `%APPDATA%\Agent Control\.cloudflared\`；macOS/Linux 可放 `~/.cloudflared/`），并在同目录新建 `config.yml`：
@@ -139,13 +139,13 @@
      credentials-file: <credentials-json 的绝对路径>
 
      ingress:
-       - hostname: looma.example.com
+       - hostname: cantor.example.com
          service: http://127.0.0.1:43310
        - service: http_status:404
      ```
-4. **设置用户级环境变量并重启 Looma**
+4. **设置用户级环境变量并重启 Cantor**
    - `CLOUDFLARED_TUNNEL_CONFIG` = 上一步 `config.yml` 的完整路径
-   - `AGENT_CONTROL_FIXED_PUBLIC_URL` = `https://looma.example.com`
+   - `AGENT_CONTROL_FIXED_PUBLIC_URL` = `https://cantor.example.com`
    - （可选）如果 `cloudflared` 不在系统默认 `PATH`，额外设置 `CLOUDFLARED_BIN` 指向 `cloudflared` 可执行文件路径。
    - 重启后台守护：`.\install-daemon.bat -Restart`（或在控制面板「远程」设置里保存该固定域名）。待公网 HTTPS 证书生效后，手机扫码一次即可永久使用。
 
@@ -157,7 +157,7 @@
 
 原生 Android 客户端提供 **3D 魔方开机动画、本地离线 ZXing 扫码（不依赖 Google 服务，华为/小米/OPPO/vivo/三星通用）、多线路自动切换与断线恢复页**。
 
-> 注：如果 [GitHub Releases](https://github.com/zneyemyaboy-collab/Looma/releases) 页面当前尚未上传预编译好的 `Looma-android-*.apk`，请直接选 **方式 A** 或 **方式 B**（不需要本地配 Android Studio！）：
+> 注：如果 [GitHub Releases](https://github.com/zneyemyaboy-collab/Looma/releases) 页面当前尚未上传预编译好的 `Cantor-android-*.apk`，请直接选 **方式 A** 或 **方式 B**（不需要本地配 Android Studio！）：
 
 - **方式 A（最快）：让电脑 AI 自动帮你装，或先用浏览器 PWA**
   - 把仓库里的 [ANDROID_AI_DEPLOY_PROMPT.md](docs/ANDROID_AI_DEPLOY_PROMPT.md) 全选复制发给 Antigravity / Codex / Claude Code；
@@ -166,7 +166,7 @@
 - **方式 B（小白推荐，无需配置本地编译环境）：用 GitHub Actions 免费云端编 APK**
   1. 点本仓库右上角 **`Fork`** 复制一份到你的 GitHub 账号下。
   2. 将仓库中的 [docs/workflows/android-apk.yml](docs/workflows/android-apk.yml) 内容复制到你仓库的 `.github/workflows/android-apk.yml` 并提交。
-  3. 在你自己的仓库页面顶部点 **`Actions`** → 找到工作流点击 **`Run workflow`**，等待约 3–5 分钟即可在构建页面底部 `Artifacts` 下载 **`Looma-android-apk`** 压缩包，解压后发给手机安装即可。
+  3. 在你自己的仓库页面顶部点 **`Actions`** → 找到工作流点击 **`Run workflow`**，等待约 3–5 分钟即可在构建页面底部 `Artifacts` 下载 **`Cantor-android-apk`** 压缩包，解压后发给手机安装即可。
 
 - **方式 C（本地有 Android Studio / JDK 17 + SDK 35 的开发者）**：
   ```powershell
@@ -198,7 +198,7 @@
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\harmony-app\build-and-install.ps1
    ```
-   完成后会在 `dist/Looma-harmony7-signed.hap` 导出已签名包并自动安装到你的鸿蒙手机。
+   完成后会在 `dist/Cantor-harmony7-signed.hap` 导出已签名包并自动安装到你的鸿蒙手机。
 
 ---
 
@@ -215,7 +215,7 @@
 | 现象 | 原因与解决方法 |
 | :--- | :--- |
 | 双击 `start-remote.bat` 一闪而过 / 提示 `'node' 不是内部或外部命令` | 未安装 **Node.js ≥ 22.15**（或刚装完没生效）。请从 [nodejs.org](https://nodejs.org/) 下载安装 **v24 LTS** 后，重启终端或再次双击。 |
-| 手机扫 **[线路 1] 局域网二维码** 一直转圈打不开 | 1. 确认手机和电脑连着**同一个家用路由器 Wi-Fi**（手机不要连 5G 流量或访客 Wi-Fi；公司/校园网通常开启了「AP 隔离」禁止设备互访，此时请改扫 **线路 2 公网隧道**）；<br>2. **Windows 防火墙拦截了 `43310` 端口**：在 `Looma` 文件夹按 `Shift + 右键 -> 在终端中打开`，运行 `.\start-remote.bat -OpenFirewall` 点击确认放行即可。 |
+| 手机扫 **[线路 1] 局域网二维码** 一直转圈打不开 | 1. 确认手机和电脑连着**同一个家用路由器 Wi-Fi**（手机不要连 5G 流量或访客 Wi-Fi；公司/校园网通常开启了「AP 隔离」禁止设备互访，此时请改扫 **线路 2 公网隧道**）；<br>2. **Windows 防火墙拦截了 `43310` 端口**：在项目文件夹按 `Shift + 右键 -> 在终端中打开`，运行 `.\start-remote.bat -OpenFirewall` 点击确认放行即可。 |
 | 手机进去了，但任务列表是空的 | 请确认电脑上已经安装 **Antigravity** / **Codex** / **DeepSeek Harness** 中至少一个，并且在该软件里发起过至少 1 次对话；若仍未显示，点手机右上角刷新按钮或切换顶部筛选标签。 |
 | 电脑重启后，昨天手机里存的公网 `trycloudflare.com` 链接打不开了 | 免费版 Cloudflare 临时隧道每次重启进程会随机分配新的公网域名；在家优先使用 **线路 1（局域网固定 IP，重启不失效）**，或者重新在终端/面板扫一次新的线路 2 二维码；希望彻底告别重扫码，可参考上文 **「配置永久固定域名（Cloudflare 免费 Named Tunnel）」** 并配合 `install-daemon.bat` 长期常驻。 |
 | PowerShell 提示「未对文件进行数字签名，无法在此系统上运行该脚本」 | 这是 Windows 默认脚本安全拦截。优先用 `.bat` 入口（如 `.\start-remote.bat`、`.\install-daemon.bat`），或在命令前加上 `powershell -ExecutionPolicy Bypass -File` 即可。 |
@@ -229,7 +229,7 @@
 - **三引擎统一极简操控**：聚焦 `Codex`、`Antigravity`、`DeepSeek Harness`（含严格只读多帧 `zstd` 历史解析与余额快照展示），支持模型、思考深度（`reasoning effort`）、权限模式（`safe / workspace / plan / full / turbo`）随时切换与在线新建工作区。
 - **Claude 1:1 时间线与实时任务清单**：单行可折叠「思考 + 工具调用」时间线（`✓ 完成` 尾节点 + 分类细线图标），输入框上方实时展示折叠任务清单（`#taskPlanDock`），支持实时引导（Steer）与排队追问。
 - **三套独立 60fps 数学动效**（暖陶橙 `#D97757` + 浅暖宣纸丝绒底 `#FAF7F2`）：
-  - **原生冷启动动画**：27 颗 3D 橙色粒子黄金角螺旋聚合 → 顶层 90° 魔方扭转 → 暖金扫光定格成桌面图标姿态 + `L o o m a` 错峰字标（鸿蒙 ArkTS `Canvas` & 安卓 Kotlin 原生 `View` 双端同步）。
+  - **原生冷启动动画**：27 颗 3D 橙色粒子黄金角螺旋聚合 → 顶层 90° 魔方扭转 → 暖金扫光定格成桌面图标姿态 + `C a n t o r` 错峰字标（鸿蒙 ArkTS `Canvas` & 安卓 Kotlin 原生 `View` 双端同步）。
   - **会话加载动画**：3D **多面体粒子蜕变**（点魔方 → 斐波那契球 → 环面 → 正八面体 6 秒循环）。
   - **AI 实时处理动画**：Grok 风格 3×3×3 27 点旋转扭转点魔方。
   - 内置 **9 款 3D 点阵动效实时展厅**（访问 `/loaders-showcase.html` 可 60fps 同屏对比）。
@@ -246,7 +246,7 @@
 <summary>点击预览：内置 9 款暖陶橙 3D 点阵动效展厅（<code>/loaders-showcase.html</code>）</summary>
 <br />
 <p align="center">
-  <img src="docs/assets/loaders-showcase.png" width="760" alt="Looma 3D Loaders Showcase" />
+  <img src="docs/assets/loaders-showcase.png" width="760" alt="Cantor 3D Loaders Showcase" />
 </p>
 </details>
 
@@ -255,7 +255,7 @@
 ## 目录结构
 
 ```text
-Looma/
+Cantor/
 ├── pc-server/                  # PC 端本地控制中枢（基于 guuguo/remodeck MIT 深度定制）
 ├── android-app/                # Android 8.0–15 原生 Kotlin 客户端（含离线 ZXing 扫码 & 3D 启动页）
 ├── harmony-app/                # HarmonyOS 7.0 (Stage / ArkTS) 原生客户端

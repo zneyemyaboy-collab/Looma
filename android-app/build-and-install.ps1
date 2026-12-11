@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RootDir = Split-Path -Parent $AppDir
 $DistDir = Join-Path $RootDir 'dist'
-$OutApk = Join-Path $DistDir 'Looma-android-v1.0.0.apk'
+$OutApk = Join-Path $DistDir 'Cantor-android-v1.0.0.apk'
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 # 自动探测 Android Studio 自带 JBR / SDK
@@ -28,10 +28,10 @@ if (-not $InstallOnly) {
   try {
     $Gradlew = Join-Path $AppDir 'gradlew.bat'
     if (Test-Path $Gradlew) {
-      Write-Host '正在使用 gradlew 编译 Looma Android APK...' -ForegroundColor Green
+      Write-Host '正在使用 gradlew 编译 Cantor Android APK...' -ForegroundColor Green
       & $Gradlew assembleRelease --no-daemon
     } elseif (Get-Command gradle -ErrorAction SilentlyContinue) {
-      Write-Host '正在使用本机 gradle 编译 Looma Android APK...' -ForegroundColor Green
+      Write-Host '正在使用本机 gradle 编译 Cantor Android APK...' -ForegroundColor Green
       & gradle assembleRelease --no-daemon
     } else {
       Write-Host '[未找到 Gradle] 请用 Android Studio 打开 android-app 目录编译，或安装 JDK 17 + Gradle + Android SDK。' -ForegroundColor Red
@@ -72,6 +72,6 @@ if (-not $BuildOnly) {
     } else {
       & $Adb -s $devId shell am start -n com.looma.remote/.MainActivity
     }
-    Write-Host '[完成] Looma 已安装并启动！' -ForegroundColor Green
+    Write-Host '[完成] Cantor 已安装并启动！' -ForegroundColor Green
   }
 }

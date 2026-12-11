@@ -37,7 +37,7 @@ if ($InstallDaemon -or $RestartDaemon) {
 $nodeInfo = Get-PreferredLoomaNode -MinMajor 22 -PreferMinor 15
 if (-not $nodeInfo -or -not $nodeInfo.Exe) {
   $bestMsg = if ($nodeInfo.BestFoundVersion) { "当前检测到最高版本为 v$($nodeInfo.BestFoundVersion)" } else { "未检测到 Node.js" }
-  throw "Looma 需要 Node.js >= 22.15（推荐 v24 LTS），$bestMsg。请从 https://nodejs.org/ 安装新版 Node.js 后重试。"
+  throw "Cantor 需要 Node.js >= 22.15（推荐 v24 LTS），$bestMsg。请从 https://nodejs.org/ 安装新版 Node.js 后重试。"
 }
 $NodeExe = $nodeInfo.Exe
 Add-LoomaNodeToPath -NodeDir $nodeInfo.Dir -ToolsDir $ToolsDir
@@ -72,7 +72,7 @@ $env:HOST = '0.0.0.0'
 $env:PORT = "$Port"
 $env:AGENT_CONTROL_DISABLE_TELEMETRY = '1'
 
-Write-Host '=== Looma PC 远程控制中枢启动器 ===' -ForegroundColor Cyan
+Write-Host '=== Cantor PC 远程控制中枢启动器 ===' -ForegroundColor Cyan
 Write-Host "Node 运行时      : $NodeExe (v$($nodeInfo.Version))"
 Write-Host "Codex 引擎       : $(if ($env:CODEX_BIN) { $env:CODEX_BIN } else { '自动查找 PATH' })"
 Write-Host "Antigravity 引擎 : $(if ($env:AGY_BIN) { $env:AGY_BIN } else { '自动查找 PATH' })"
@@ -97,7 +97,7 @@ try {
 
 $serverProc = $null
 if (-not $alreadyUp) {
-  Write-Host "正在启动 Looma 后端服务 ($NodeExe)..." -ForegroundColor Green
+  Write-Host "正在启动 Cantor 后端服务 ($NodeExe)..." -ForegroundColor Green
   $serverProc = Start-Process -FilePath $NodeExe -ArgumentList 'src/server.mjs' -WorkingDirectory $PcDir -PassThru -NoNewWindow
 } else {
   Write-Host "检测到端口 $Port 服务已在运行，直接获取配对信息..." -ForegroundColor Green

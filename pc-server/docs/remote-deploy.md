@@ -36,14 +36,14 @@ RemoDeck（原 Agent Control）支持四种公网访问方式。已有可用固�
 ## 三、方案 3：Cloudflare Named Tunnel（固定域名）
 
 1. 在 [Cloudflare Zero Trust](https://one.dash.cloudflare.com/) 中创建 Cloudflare Tunnel，添加公开主机名，并把 HTTP 源站设为 `127.0.0.1:43310`。确保本机已安装 `cloudflared`。[Cloudflare 设置文档](https://developers.cloudflare.com/tunnel/get-started/)
-2. Windows 从仓库根目录运行 `.\scripts\setup-stable-tunnel.ps1 -Mode Cloudflare -PublicUrl https://looma.example.com`，把示例域名换为自己的公网域名，按提示粘贴连接器令牌。脚本用独立连接器验证公网，成功后保存 `fixedPublicUrl`，并把连接器令牌存入当前 Windows 用户的 `CLOUDFLARED_TUNNEL_TOKEN` 环境变量。Looma 从自己的进程环境接收该变量，并仅通过 `TUNNEL_TOKEN` 子进程环境传给 `cloudflared`。[Cloudflare 运行参数](https://developers.cloudflare.com/tunnel/reference/run-parameters/#token)
-3. Windows 新配置在下次正式启动时接管。通过本机「手机远程 → 固定链接隧道」查看配对二维码。已有外部连接器的用户可在这个界面直接保存固定公网地址。其他平台可在 Looma 启动环境提供 `CLOUDFLARED_TUNNEL_TOKEN`，并通过本机界面保存地址或设置 `AGENT_CONTROL_FIXED_PUBLIC_URL`。
+2. Windows 从仓库根目录运行 `.\scripts\setup-stable-tunnel.ps1 -Mode Cloudflare -PublicUrl https://cantor.example.com`，把示例域名换为自己的公网域名，按提示粘贴连接器令牌。脚本用独立连接器验证公网，成功后保存 `fixedPublicUrl`，并把连接器令牌存入当前 Windows 用户的 `CLOUDFLARED_TUNNEL_TOKEN` 环境变量。Cantor 从自己的进程环境接收该变量，并仅通过 `TUNNEL_TOKEN` 子进程环境传给 `cloudflared`。[Cloudflare 运行参数](https://developers.cloudflare.com/tunnel/reference/run-parameters/#token)
+3. Windows 新配置在下次正式启动时接管。通过本机「手机远程 → 固定链接隧道」查看配对二维码。已有外部连接器的用户可在这个界面直接保存固定公网地址。其他平台可在 Cantor 启动环境提供 `CLOUDFLARED_TUNNEL_TOKEN`，并通过本机界面保存地址或设置 `AGENT_CONTROL_FIXED_PUBLIC_URL`。
 
 ### 启动选线与公网自愈
 
-启用 `AGENT_CONTROL_AUTO_TUNNEL=1` 后，Looma 先检查已配置的固定公网地址或已就绪的 Tailscale Funnel。只有公网 `/health?lite=1` 的启动标识与本机一致时才采用该线路。若设置了连接器令牌且固定域名尚未就绪，Looma 会在尝试临时隧道前启动 Cloudflare Named Tunnel。Windows 可运行 `.\scripts\setup-stable-tunnel.ps1 -Mode Check -PublicUrl https://looma.example.com` 复核当前公网连通性。
+启用 `AGENT_CONTROL_AUTO_TUNNEL=1` 后，Cantor 先检查已配置的固定公网地址或已就绪的 Tailscale Funnel。只有公网 `/health?lite=1` 的启动标识与本机一致时才采用该线路。若设置了连接器令牌且固定域名尚未就绪，Cantor 会在尝试临时隧道前启动 Cloudflare Named Tunnel。Windows 可运行 `.\scripts\setup-stable-tunnel.ps1 -Mode Check -PublicUrl https://cantor.example.com` 复核当前公网连通性。
 
-临时 Cloudflare 线路默认先走 HTTP/2，失败后依次尝试去除进程的代理环境变量并使用 IPv4，以及切换传输协议。必要时会降级到 Pinggy 或 localhost.run。用 `AGENT_CONTROL_TUNNEL_SSH_FALLBACK=0` 可关闭 SSH 降级。Pinggy 免费线路最多维持 60 分钟，Looma 每 10 分钟探测优先线路，只有探活通过后才切换。[Pinggy 免费线路说明](https://pinggy.io/)
+临时 Cloudflare 线路默认先走 HTTP/2，失败后依次尝试去除进程的代理环境变量并使用 IPv4，以及切换传输协议。必要时会降级到 Pinggy 或 localhost.run。用 `AGENT_CONTROL_TUNNEL_SSH_FALLBACK=0` 可关闭 SSH 降级。Pinggy 免费线路最多维持 60 分钟，Cantor 每 10 分钟探测优先线路，只有探活通过后才切换。[Pinggy 免费线路说明](https://pinggy.io/)
 
 公网默认每 30 秒探活，连续失败三次自动重建。设置 `AGENT_CONTROL_TUNNEL_AUTO_RECONNECT=0` 可关闭自动重建和优先线路回切。`/api/tunnel` 提供当前提供商、健康状态、临时线路期限、重连次数和最近失败原因。Cloudflare Quick Tunnel 官方不支持 SSE，需持续接收实时事件时请选择固定线路。[Cloudflare Quick Tunnel 限制](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/#limitations)
 

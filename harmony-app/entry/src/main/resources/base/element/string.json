@@ -2,7 +2,7 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "Looma 鸿蒙远程智能体客户端"
+      "value": "Cantor 鸿蒙远程智能体客户端"
     },
     {
       "name": "EntryAbility_desc",
@@ -10,7 +10,7 @@
     },
     {
       "name": "EntryAbility_label",
-      "value": "Looma"
+      "value": "Cantor"
     }
   ]
 }

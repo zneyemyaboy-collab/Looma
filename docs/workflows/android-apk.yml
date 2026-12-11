@@ -1,5 +1,5 @@
 # Copy this file to `.github/workflows/android-apk.yml` (requires GitHub token with `workflow` scope)
-# to automatically build Looma-android.apk on push or tag.
+# to automatically build Cantor-android.apk on push or tag.
 name: Build Android APK
 
 on:
@@ -32,5 +32,5 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Looma-android-apk
+          name: Cantor-android-apk
           path: android-app/app/build/outputs/apk/release/app-release.apk

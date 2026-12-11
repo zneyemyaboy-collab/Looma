@@ -35,11 +35,11 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 if ! curl -fsS "http://127.0.0.1:$PORT/health?lite=1" >/dev/null 2>&1; then
-  echo "[INFO] Starting Looma pc-server on http://0.0.0.0:$PORT ..."
+  echo "[INFO] Starting Cantor pc-server on http://0.0.0.0:$PORT ..."
   (cd "$PC_DIR" && node src/server.mjs) &
   SERVER_PID=$!
 else
-  echo "[INFO] Detected running Looma pc-server on port $PORT."
+  echo "[INFO] Detected running Cantor pc-server on port $PORT."
 fi
 
 PAIR_ARGS=("$ROOT/scripts/print-pairing.mjs")
@@ -49,6 +49,6 @@ fi
 node "${PAIR_ARGS[@]}"
 
 if [[ -n "$SERVER_PID" ]]; then
-  echo "[INFO] Looma server running (Ctrl+C to stop)..."
+  echo "[INFO] Cantor server running (Ctrl+C to stop)..."
   wait "$SERVER_PID"
 fi
