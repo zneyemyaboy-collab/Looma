@@ -373,6 +373,7 @@ internal static class LoomaHiddenHost
             string npmGlobal = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "npm");
             env["PATH"] = string.Join(";", new[] { Path.GetDirectoryName(options.Node), tools, npmGlobal, env["PATH"] });
             string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            UseUserSetting(env, "CLOUDFLARED_BIN");
             UseInstalledExecutable(env, "AGY_BIN", Path.Combine(local, "agy", "bin", "agy.exe"));
             UseInstalledExecutable(env, "CLOUDFLARED_BIN", Path.Combine(tools, "cloudflared.exe"));
             if (string.IsNullOrWhiteSpace(env["CODEX_BIN"]))
