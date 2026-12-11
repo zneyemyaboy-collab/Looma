@@ -686,7 +686,7 @@ export class QuickTunnelManager {
     onDiagnostic = () => {},
     fetchImpl = globalThis.fetch,
     healthIntervalMs = 30_000,
-    healthTimeoutMs = 4_000,
+    healthTimeoutMs = 8_000,
     preferredRetryMs = 10 * 60_000,
     retryDelayMs = 3_000,
   } = {}) {
