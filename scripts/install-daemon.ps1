@@ -201,7 +201,111 @@ $taskOptions = @{
   Force = $true
 }
 
+function Test-RunningInsideLoomaDaemonTree {
+  param([int]$TargetPort, [string]$StateDir)
+  $targetPids = New-Object 'System.Collections.Generic.HashSet[int]'
+  $listener = Get-LoomaListener
+  if ($listener -and $listener.OwningProcess) {
+    $null = $targetPids.Add([int]$listener.OwningProcess)
+  }
+  $stateFile = Join-Path $StateDir 'daemon-state.json'
+  if (Test-Path -LiteralPath $stateFile -PathType Leaf) {
+    try {
+      $st = Get-Content -LiteralPath $stateFile -Encoding UTF8 -Raw | ConvertFrom-Json
+      if ($st.hostPid) { $null = $targetPids.Add([int]$st.hostPid) }
+      if ($st.nodePid) { $null = $targetPids.Add([int]$st.nodePid) }
+    } catch {}
+  }
+  if ($targetPids.Count -eq 0) { return $false }
+  $curPid = $PID
+  for ($hop = 0; $hop -lt 32 -and $curPid -gt 4; $hop++) {
+    if ($targetPids.Contains($curPid)) { return $true }
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $curPid" -ErrorAction SilentlyContinue
+    if (-not $proc -or -not $proc.ParentProcessId -or $proc.ParentProcessId -eq $curPid) { break }
+    $curPid = [int]$proc.ParentProcessId
+  }
+  return $false
+}
+
+function Start-DetachedLoomaTaskRestart {
+  param(
+    [string]$TaskName,
+    [int]$TargetPort,
+    [string]$OldHostExe,
+    [string]$LogDirectory
+  )
+  $helperPath = Join-Path $env:TEMP ("looma-detached-restart-$TargetPort-" + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.ps1')
+  $escapedTask = $TaskName.Replace("'", "''")
+  $escapedExe = ([string]$OldHostExe).Replace("'", "''")
+  $escapedLog = (Join-Path $LogDirectory 'reload-audit.log').Replace("'", "''")
+  $helperScript = @"
+`$ErrorActionPreference = 'SilentlyContinue'
+Start-Sleep -Milliseconds 1200
+`$taskName = '$escapedTask'
+`$oldExe = '$escapedExe'
+`$port = $TargetPort
+`$auditLog = '$escapedLog'
+function Write-Audit([string]`$msg) {
+  try {
+    `$ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+    Add-Content -LiteralPath `$auditLog -Value "[`$ts] `$msg" -Encoding UTF8
+  } catch {}
+}
+Write-Audit "Detached WMI restarter started (PID=`$PID) for `$taskName on port `$port"
+if (`$oldExe -and (Test-Path -LiteralPath `$oldExe -PathType Leaf)) {
+  try {
+    `$psi = New-Object System.Diagnostics.ProcessStartInfo `$oldExe, "--port `$port --stop"
+    `$psi.UseShellExecute = `$false
+    `$psi.CreateNoWindow = `$true
+    `$sp = [System.Diagnostics.Process]::Start(`$psi)
+    if (`$sp) {
+      if (-not `$sp.WaitForExit(3000)) { `$sp.Kill() }
+      `$sp.Dispose()
+    }
+  } catch {}
+}
+for (`$i = 0; `$i -lt 35; `$i++) {
+  `$t = Get-ScheduledTask -TaskName `$taskName -ErrorAction SilentlyContinue
+  `$l = Get-NetTCPConnection -LocalPort `$port -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ((-not `$t -or `$t.State -ne 'Running') -and -not `$l) { break }
+  Start-Sleep -Milliseconds 250
+}
+`$t = Get-ScheduledTask -TaskName `$taskName -ErrorAction SilentlyContinue
+if (`$t -and `$t.State -eq 'Running') {
+  Stop-ScheduledTask -TaskName `$taskName -ErrorAction SilentlyContinue
+  Start-Sleep -Milliseconds 800
+}
+Start-ScheduledTask -TaskName `$taskName -ErrorAction SilentlyContinue
+`$ok = `$false
+for (`$i = 0; `$i -lt 40; `$i++) {
+  try {
+    `$h = Invoke-RestMethod -Uri "http://127.0.0.1:`$port/health?lite=1" -TimeoutSec 2
+    if (`$h.ok -eq `$true -and `$h.service -eq 'agent-control') { `$ok = `$true; break }
+  } catch {}
+  Start-Sleep -Milliseconds 500
+}
+Write-Audit "Detached WMI restarter finished for `$taskName (healthy=`$ok)"
+Remove-Item -LiteralPath `$MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"@
+  Set-Content -LiteralPath $helperPath -Value $helperScript -Encoding UTF8
+  $cmdLine = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$helperPath`""
+  $created = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmdLine }
+  if (-not $created -or $created.ReturnValue -ne 0) {
+    Remove-Item -LiteralPath $helperPath -Force -ErrorAction SilentlyContinue
+    throw "无法通过 WMI 启动独立重启器（ReturnValue=$($created.ReturnValue)）。"
+  }
+  return [int]$created.ProcessId
+}
+
 $oldXml = if ($Restart -and $existing) { Export-ScheduledTask -TaskName $taskName }
+$insideDaemonTree = $Restart -and $existing -and (Test-RunningInsideLoomaDaemonTree -TargetPort $Port -StateDir $logDir)
+if ($insideDaemonTree) {
+  $oldHostExe = [string]$existing.Actions[0].Execute
+  Register-ScheduledTask @taskOptions | Out-Null
+  $helperPid = Start-DetachedLoomaTaskRestart -TaskName $taskName -TargetPort $Port -OldHostExe $oldHostExe -LogDirectory $logDir
+  Write-Host "检测到当前命令位于守护进程树内，已注册新任务并委派独立 WMI 重启器（PID $helperPid）执行无缝切换。" -ForegroundColor Green
+  exit 0
+}
 if ($Restart -and $existing) { Stop-LoomaDaemonTask -Task $existing }
 try {
   Register-ScheduledTask @taskOptions | Out-Null

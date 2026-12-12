@@ -1056,3 +1056,92 @@ test("QuotaService filters Codex rollout by workspace accountId, picks latest ev
   assert.equal(rNewFallback.byKey["codex:default"].workspaceId, "ws-new-9a4");
   assert.ok(rpcCalls >= 4);
 });
+
+test("QuotaService parses creator_account_id from >8KB truncated session_meta and live-queries fresh workspace on cold boot", async (t) => {
+  const root = await mkdtemp(join(os.tmpdir(), "ac-quota-codex-bigmeta-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+
+  const codexHome = join(root, ".codex");
+  const sessionsDir = join(codexHome, "sessions", "2026", "12", "12");
+  await mkdir(sessionsDir, { recursive: true });
+
+  const nowSec = 1797062400;
+  // Real Codex session_meta line > 16KB due to base_instructions (truncated past HEAD_READ_BYTES=8KB).
+  const bigSessionMeta = JSON.stringify({
+    timestamp: new Date((nowSec - 300) * 1000).toISOString(),
+    type: "session_meta",
+    payload: {
+      account_scoped: true,
+      creator_account_id: "ws-old-746",
+      id: "s-big",
+      base_instructions: { text: "X".repeat(20_000) },
+    },
+  });
+  await writeFile(join(sessionsDir, "rollout-big-meta.jsonl"), [
+    bigSessionMeta,
+    JSON.stringify({
+      timestamp: new Date((nowSec - 120) * 1000).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        rate_limits: {
+          limit_id: "premium",
+          primary: null,
+          secondary: null,
+          credits: { has_credits: false, unlimited: false, balance: null },
+          plan_type: "team",
+          rate_limit_reached_type: "workspace_member_credits_depleted",
+        },
+      },
+    }),
+  ].join("\n") + "\n", "utf8");
+
+  const rpcCalls = [];
+  const svc = new QuotaService({
+    homeDir: root,
+    cockpitDir: join(root, "no-cockpit"),
+    ttlMs: 30_000,
+    nowFn: () => nowSec * 1000,
+    codexQuotaReader: async (_profile, { refresh }) => {
+      rpcCalls.push(Boolean(refresh));
+      if (!refresh) return null; // cold boot: client not yet connected
+      return {
+        ordinaryUsageAllowed: true,
+        accountId: "ws-new-9a4",
+        rateLimits: {
+          limitId: "codex",
+          primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: nowSec + 18000 },
+          secondary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: nowSec + 604800 },
+          planType: "team",
+        },
+        updatedAt: nowSec,
+        source: "rpc",
+      };
+    },
+  });
+
+  const coldNewWorkspaceProfile = {
+    id: "default",
+    provider: "codex",
+    installed: true,
+    home: codexHome,
+    account: {
+      signedIn: true,
+      email: "user@example.com",
+      accountId: "ws-new-9a4",
+      planType: "team",
+      authFingerprint: "fp-cold-new",
+    },
+  };
+
+  const res = await svc.collectAll([coldNewWorkspaceProfile], { refresh: false });
+  const q = res.byKey["codex:default"];
+  // Must NOT leak ws-old-746's depleted rollout despite >8KB truncated session_meta,
+  // and must automatically fetch fresh ws-new-9a4 quota via live RPC.
+  assert.equal(q.workspaceId, "ws-new-9a4");
+  assert.equal(q.statusTone, "ok");
+  assert.equal(q.summaryText, "余 100%");
+  assert.equal(q.windows.fiveHour.remainingPercent, 100);
+  assert.equal(q.windows.weekly.remainingPercent, 100);
+  assert.deepEqual(rpcCalls, [false, true]);
+});

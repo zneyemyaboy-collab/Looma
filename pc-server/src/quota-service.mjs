@@ -1253,7 +1253,10 @@ export class QuotaService {
         const id = String(obj?.payload?.creator_account_id || obj?.payload?.account_id || "").trim();
         if (id) return id;
       } catch {
-        // Ignore truncated or non-JSON line in head chunk.
+        // Real Codex rollouts embed 20KB+ base_instructions inside line 0 (session_meta),
+        // truncating the JSON within HEAD_READ_BYTES; creator_account_id sits near the start.
+        const match = line.match(/"(?:creator_account_id|account_id)"\s*:\s*"([^"]+)"/);
+        if (match?.[1]) return match[1].trim();
       }
     }
     return "";
@@ -1336,6 +1339,14 @@ export class QuotaService {
     }
     if (!rawData && profile.home) {
       rawData = await this.#readLatestCodexRolloutRateLimits(profile.home, { expectedAccountId });
+    }
+    if (!rawData && this.#codexQuotaReader && !ctx.refresh && !authInvalidated && expectedAccountId && profile.account?.signedIn) {
+      const res = await this.#codexQuotaReader(profile, { refresh: true }).catch(() => null);
+      if (res) {
+        rawData = (res.rateLimits || res.rateLimitsByLimitId || res.ordinaryUsageAllowed === false)
+          ? res
+          : { rateLimits: res, updatedAt: ctx.nowSec, source: "rpc" };
+      }
     }
 
     const rl = rawData?.rateLimits || null;

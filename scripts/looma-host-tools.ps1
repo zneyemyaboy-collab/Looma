@@ -2,19 +2,25 @@ function Get-LoomaHostExecutable {
   param([string]$RepositoryRoot)
 
   $build = Get-LoomaHostBuild -RepositoryRoot $RepositoryRoot
-  if (Test-LoomaHostExecutable -Executable $build) { return $build }
-
-  # A checkout may reside on a path that the .NET Framework treats as remote.
-  # Stage the locally compiled program on the user's local disk without loosening runtime policy.
+  # Always prefer staging the compiled host under LocalAppData so .NET Framework trust /
+  # SmartScreen / dot-prefixed checkout paths (e.g. .gemini) never sandbox or hang Task Scheduler,
+  # and so tools\LoomaHiddenHost.exe is never locked during future rebuilds.
   $buildHash = (Get-FileHash -LiteralPath $build -Algorithm SHA256).Hash.Substring(0, 16)
   $directory = Join-Path $env:LOCALAPPDATA "Looma\bin\$buildHash"
-  New-Item -ItemType Directory -Path $directory -Force | Out-Null
   $localExe = Join-Path $directory 'LoomaHiddenHost.exe'
-  if (-not (Test-Path -LiteralPath $localExe -PathType Leaf)) {
-    Copy-Item -LiteralPath $build -Destination $localExe
+  try {
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    if (-not (Test-Path -LiteralPath $localExe -PathType Leaf)) {
+      Copy-Item -LiteralPath $build -Destination $localExe -Force
+    }
+    Unblock-File -LiteralPath $localExe -ErrorAction SilentlyContinue
+    if (Test-LoomaHostExecutable -Executable $localExe) { return $localExe }
+  } catch {
+    # Fall back to validating the in-repo binary only if LocalAppData staging fails.
   }
-  if (-not (Test-LoomaHostExecutable -Executable $localExe)) { throw 'The compiled Looma host could not run in the current user context.' }
-  return $localExe
+
+  if (Test-LoomaHostExecutable -Executable $build) { return $build }
+  throw 'The compiled Looma host could not run in the current user context.'
 }
 
 function Test-LoomaHostExecutable {

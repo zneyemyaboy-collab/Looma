@@ -1239,12 +1239,14 @@ function renderQuotaSheet() {
     );
     if (!hasCardData) {
       const prof = state.profiles.find((p) => p.provider === prov);
+      const wsShort = q?.workspaceId ? String(q.workspaceId).trim().slice(0, 6) : "";
+      const fallbackBadge = [q?.planLabel || (prof?.online ? "在线" : "就绪"), wsShort ? `WS ${wsShort}` : ""].filter(Boolean).join(" · ");
       const statusText = prof?.online ? "本机 CLI 已接入（暂无余额快照）" : "未检测到额度信息";
       return `
         <div class="quota-card">
           <div class="quota-card-head">
             <span class="quota-provider"><span class="brand-badge">${brandIconHtml(prov, "is-lg")}</span><span>${escapeHtml(providerName(prov))}</span></span>
-            <span class="quota-plan">${prof?.online ? "在线" : "就绪"}</span>
+            <span class="quota-plan">${escapeHtml(fallbackBadge)}</span>
           </div>
           <div class="quota-reset-line">${escapeHtml(statusText)}</div>
         </div>
