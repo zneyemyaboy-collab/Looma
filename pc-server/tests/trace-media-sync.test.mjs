@@ -300,6 +300,7 @@ test("mobile.js Claude trace media rendering surfaces unique thinking images/vid
   assert.match(src, /function collectTurnAgentVisualKeys\(/);
   assert.match(src, /function renderClaudeTraceMediaBlockHtml\(/);
   assert.match(src, /class="cc-thought-media"/);
+  assert.doesNotMatch(src, /思考过程画面/);
   assert.match(src, /class="cc-trace-inline-media"/);
   assert.match(src, /lastLiveThoughtMediaHtml/);
 

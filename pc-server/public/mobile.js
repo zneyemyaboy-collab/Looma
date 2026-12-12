@@ -3480,28 +3480,6 @@ function collectUniqueTraceVisualMedia(traces, excludeKeys = null) {
   return out;
 }
 
-function renderClaudeMediaIconSvg({ hasVideo = false, hasImage = true } = {}) {
-  if (hasVideo && !hasImage) {
-    return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="3.4" width="8.6" height="9.2" rx="1.6"/><path d="M10.8 6.5l3-1.8v6.6l-3-1.8z"/></svg>`;
-  }
-  return `<svg class="cc-tl-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.8"/><circle cx="5.8" cy="6.2" r="1.1"/><path d="M2.6 11.2l3.1-3 2.4 2.2 2-1.8 3.3 3"/></svg>`;
-}
-
-function formatTraceMediaSummaryPhrase(mediaItems) {
-  const list = Array.isArray(mediaItems) ? mediaItems : [];
-  if (!list.length) return "";
-  let imgCount = 0;
-  let vidCount = 0;
-  for (const m of list) {
-    if (m.kind === "video") vidCount += 1;
-    else if (m.kind === "image") imgCount += 1;
-  }
-  const parts = [];
-  if (imgCount) parts.push(`${imgCount} 张图片`);
-  if (vidCount) parts.push(`${vidCount} 段视频`);
-  return parts.join(" · ");
-}
-
 function renderClaudeTraceMediaBlockHtml(mediaItems, { variant = "surface" } = {}) {
   const visual = (Array.isArray(mediaItems) ? mediaItems : []).filter((m) => m && (m.kind === "image" || m.kind === "video"));
   if (!visual.length) return "";
@@ -3542,18 +3520,7 @@ function renderClaudeTraceMediaBlockHtml(mediaItems, { variant = "surface" } = {
   if (isInline) {
     return `<div class="cc-trace-inline-media"><div class="${stackCls}">${cards}</div></div>`;
   }
-  const hasVideo = visual.some((m) => m.kind === "video");
-  const hasImage = visual.some((m) => m.kind === "image");
-  const countText = formatTraceMediaSummaryPhrase(visual);
-  return `
-    <div class="cc-thought-media">
-      <div class="cc-thought-media-head">
-        ${renderClaudeMediaIconSvg({ hasVideo, hasImage })}
-        <span>思考过程画面${countText ? ` · ${escapeHtml(countText)}` : ""}</span>
-      </div>
-      <div class="${stackCls}">${cards}</div>
-    </div>
-  `;
+  return `<div class="cc-thought-media"><div class="${stackCls}">${cards}</div></div>`;
 }
 
 function buildTraceItem(item, threadId = "") {
@@ -3846,9 +3813,7 @@ function buildClaudeTraceSummary(traces) {
     else if (m.kind === "image") mediaImgCount += 1;
   }
   if (!stepItems.length) {
-    const base = thoughtItems.length > 1 ? `思考过程（${thoughtItems.length} 段）` : "思考过程";
-    const phrase = formatTraceMediaSummaryPhrase(uniqueMedia);
-    return phrase ? `${base} · 含 ${phrase}` : base;
+    return thoughtItems.length > 1 ? `思考过程（${thoughtItems.length} 段）` : "思考过程";
   }
   const counts = { read: 0, search: 0, edit: 0, bash: 0, plan: 0, image: 0, tool: 0 };
   for (const s of stepItems) {
@@ -3860,8 +3825,8 @@ function buildClaudeTraceSummary(traces) {
   if (counts.search) clauses.push(counts.search > 1 ? `搜索了 ${counts.search} 次` : "搜索了代码");
   if (counts.edit) clauses.push(counts.edit > 1 ? `修改了 ${counts.edit} 个文件` : "修改了文件");
   if (counts.bash) clauses.push(counts.bash > 1 ? `运行了 ${counts.bash} 条命令` : "运行了命令");
-  if (mediaImgCount) clauses.push(`输出了 ${mediaImgCount} 张图片`);
-  if (mediaVidCount) clauses.push(`输出了 ${mediaVidCount} 段视频`);
+  if (mediaImgCount) clauses.push(mediaImgCount > 1 ? `生成了 ${mediaImgCount} 张图片` : "生成了图片");
+  if (mediaVidCount) clauses.push(mediaVidCount > 1 ? `生成了 ${mediaVidCount} 段视频` : "生成了视频");
   if (!mediaImgCount && counts.image) clauses.push(counts.image > 1 ? `查看了 ${counts.image} 张画面` : "查看了画面");
   if (counts.plan) clauses.push("更新了任务计划");
   if (counts.tool) clauses.push(counts.tool > 1 ? `调用了 ${counts.tool} 个工具` : "调用了工具");
@@ -3874,11 +3839,10 @@ function renderClaudeTraceGroupHtml(traces) {
   if (!list.length) return "";
   // 纯单段思考：使用极简 Claude 思考折叠行
   if (list.length === 1 && list[0].kind === "thinking") {
-    const phrase = formatTraceMediaSummaryPhrase(list[0].media);
     return renderClaudeThinkingHtml(list[0].detail, {
       isLive: false,
       showCube: false,
-      label: phrase ? `思考过程 · 含 ${phrase}` : "思考过程",
+      label: "思考过程",
       media: list[0].media || [],
     });
   }
@@ -4659,8 +4623,7 @@ function renderLiveTurn() {
       pendingProbeUrls.push(item.probeUrl);
       return false;
     });
-    const thoughtMediaPhrase = formatTraceMediaSummaryPhrase(liveThoughtMedia);
-    const wantLabel = thoughtMediaPhrase ? `思考过程 · 含 ${thoughtMediaPhrase}` : "思考过程";
+    const wantLabel = "思考过程";
     const existingDetails = thoughtDetailsSlot.querySelector("details.cc-thinking");
     if (existingDetails && !existingDetails.querySelector(".agent-cube-canvas")) {
       const lbl = existingDetails.querySelector(".cc-think-label");

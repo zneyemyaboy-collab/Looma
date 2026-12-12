@@ -1690,24 +1690,9 @@ button, input, textarea, select {
   overflow-y: auto;
 }
 
-/* Claude 风格思考链图像 / 视频产出同步呈现 */
+/* Claude Code 风格思考链图像 / 视频产出同步呈现 */
 .cc-thought-media {
-  margin: 4px 0 6px;
-  padding-left: 14px;
-  border-left: 1.5px solid var(--border);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.cc-thought-media-head {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  line-height: 1.35;
-  color: var(--text-muted);
-  font-weight: 450;
+  margin: 6px 0 4px;
 }
 
 .cc-trace-inline-media {
