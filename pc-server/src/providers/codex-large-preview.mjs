@@ -44,7 +44,74 @@ const PREVIEW_PROCESS_ITEM_TYPES = new Set([
   "McpToolCall",
   "Extension",
   "Reasoning",
+  "ImageGeneration",
+  "ImageView",
 ]);
+
+function extractEmbeddedImagePartsFromText(rawText) {
+  const s = String(rawText || "").trim();
+  if (!s || s.length < 40 || !s.includes('"image"')) return [];
+  if (!(s.startsWith("{") || s.startsWith("["))) return [];
+  try {
+    const parsed = JSON.parse(s);
+    const list = Array.isArray(parsed?.content)
+      ? parsed.content
+      : (Array.isArray(parsed) ? parsed : (parsed?.type === "image" ? [parsed] : []));
+    const parts = [];
+    for (const entry of list) {
+      if (!entry || typeof entry !== "object") continue;
+      if (entry.type === "image" && typeof entry.data === "string" && entry.data.length > 32) {
+        const mime = String(entry.mimeType || entry.mime_type || "image/png").trim() || "image/png";
+        parts.push({
+          type: "image",
+          url: entry.data.startsWith("data:") ? entry.data : `data:${mime};base64,${entry.data}`,
+          ...(entry.name ? { name: String(entry.name) } : {}),
+        });
+      } else if ((entry.type === "input_image" || entry.type === "image_url") && (entry.image_url || entry.url)) {
+        const url = typeof entry.image_url === "string" ? entry.image_url : (entry.image_url?.url || entry.url || "");
+        if (url) parts.push({ type: "image", url });
+      }
+    }
+    return parts;
+  } catch {
+    return [];
+  }
+}
+
+function compactPreviewToolResult(result) {
+  if (!result || typeof result !== "object") return undefined;
+  const rawContent = Array.isArray(result.content) ? result.content : [];
+  const nextContent = [];
+  let hasMedia = false;
+  for (const part of rawContent) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "image" || part.type === "input_image" || part.type === "localImage" || part.type === "image_url") {
+      nextContent.push(part);
+      hasMedia = true;
+      continue;
+    }
+    if (part.type === "text" && typeof part.text === "string") {
+      const embedded = extractEmbeddedImagePartsFromText(part.text);
+      if (embedded.length) {
+        nextContent.push(...embedded);
+        hasMedia = true;
+        continue;
+      }
+      if (/\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)\b/i.test(part.text)) {
+        nextContent.push({
+          type: "text",
+          text: truncateToolTextForRead(part.text, MAX_PREVIEW_TOOL_TEXT_CHARS),
+        });
+        hasMedia = true;
+      }
+    }
+  }
+  if (!hasMedia && typeof result.output === "string" && /\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)\b/i.test(result.output)) {
+    return { output: truncateToolTextForRead(result.output, MAX_PREVIEW_TOOL_TEXT_CHARS) };
+  }
+  if (!nextContent.length) return undefined;
+  return { content: nextContent };
+}
 
 function isClockSleepCallPayload(payload = {}) {
   const name = String(payload?.name || "").trim();
@@ -99,20 +166,64 @@ function previewProcessItem(item, payload = null) {
           ? { error: { message: truncateToolTextForRead(item.stderr, MAX_PREVIEW_TOOL_TEXT_CHARS) } }
           : {}),
       };
-    case "McpToolCall":
+    case "McpToolCall": {
+      const compactResult = compactPreviewToolResult(item.result);
       return {
         type: "mcpToolCall",
         id,
         status,
         tool: item.tool,
         arguments: item.arguments,
+        ...(compactResult ? { result: compactResult } : {}),
         error: item.error,
       };
+    }
+    case "ImageGeneration": {
+      const savedPath = String(item.savedPath || item.saved_path || "").trim();
+      const revisedPrompt = String(item.revisedPrompt || item.revised_prompt || "").trim();
+      const startedAtMs = Number(payload?.started_at_ms ?? item.startedAtMs);
+      const completedAtMs = Number(payload?.completed_at_ms ?? item.completedAtMs);
+      return {
+        type: "imageGeneration",
+        id,
+        status: status || "completed",
+        ...(savedPath ? { savedPath } : {}),
+        ...(revisedPrompt ? { revisedPrompt: revisedPrompt.slice(0, 400) } : {}),
+        ...(!savedPath && typeof item.result === "string" && item.result.length > 64 ? { result: item.result } : {}),
+        ...(Number.isFinite(startedAtMs) && startedAtMs > 0 ? { startedAtMs } : {}),
+        ...(Number.isFinite(completedAtMs) && completedAtMs > 0 ? { completedAtMs } : {}),
+      };
+    }
+    case "ImageView": {
+      const viewPath = String(item.path || item.file_path || item.filePath || "").trim();
+      if (!viewPath) return null;
+      return {
+        type: "imageView",
+        id,
+        status: status || "completed",
+        path: viewPath,
+      };
+    }
     case "Extension": {
       const rawDuration = Number(item.durationMs ?? item.duration_ms);
       const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
-      const startedAtMs = Number(payload?.started_at_ms);
-      const completedAtMs = Number(payload?.completed_at_ms);
+      const startedAtMs = Number(payload?.started_at_ms ?? item.startedAtMs);
+      const completedAtMs = Number(payload?.completed_at_ms ?? item.completedAtMs);
+      const savedPath = String(item.savedPath || item.saved_path || "").trim();
+      const isImageGen = item.kind === "image_gen.generation" || Boolean(savedPath);
+      if (isImageGen) {
+        const revisedPrompt = String(item.revisedPrompt || item.revised_prompt || "").trim();
+        return {
+          type: "imageGeneration",
+          id,
+          status: status || "completed",
+          ...(savedPath ? { savedPath } : {}),
+          ...(revisedPrompt ? { revisedPrompt: revisedPrompt.slice(0, 400) } : {}),
+          ...(!savedPath && typeof item.result === "string" && item.result.length > 64 ? { result: item.result } : {}),
+          ...(Number.isFinite(startedAtMs) && startedAtMs > 0 ? { startedAtMs } : {}),
+          ...(Number.isFinite(completedAtMs) && completedAtMs > 0 ? { completedAtMs } : {}),
+        };
+      }
       return {
         type: "mcpToolCall",
         id,

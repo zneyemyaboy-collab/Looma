@@ -257,27 +257,58 @@ function truncateCompactText(raw, maxLen) {
   return `${s.slice(0, maxLen)}\n…（移动端已精简，原文共 ${s.length} 字符）`;
 }
 
+function preserveCompactMedia(item) {
+  return Array.isArray(item?.media) && item.media.length ? { media: item.media.slice(0, 8) } : {};
+}
+
 function compactThreadItemForMobile(item, isRecent) {
   if (!item || typeof item !== "object") return item;
   const type = String(item.type || "");
   if (type === "userMessage" || type === "agentMessage") return item;
+  const mediaField = preserveCompactMedia(item);
   const reasonCap = isRecent ? 700 : 180;
   const cmdCap = isRecent ? 600 : 160;
   const outCap = isRecent ? 800 : 200;
   const argCap = isRecent ? 320 : 120;
   const resCap = isRecent ? 650 : 180;
   const diffCap = isRecent ? 800 : 220;
+  if (type === "imageGeneration" || type === "ImageGeneration") {
+    const out = {
+      type: "imageGeneration",
+      id: item.id,
+      status: item.status || "completed",
+      ...(item.savedPath ? { savedPath: item.savedPath } : {}),
+      ...mediaField,
+    };
+    if (typeof item.revisedPrompt === "string" && item.revisedPrompt) {
+      out.revisedPrompt = truncateCompactText(item.revisedPrompt, isRecent ? 240 : 100);
+    }
+    return out;
+  }
+  if (type === "imageView" || type === "ImageView") {
+    return {
+      type: "imageView",
+      id: item.id,
+      status: item.status || "completed",
+      ...(item.path ? { path: item.path } : {}),
+      ...mediaField,
+    };
+  }
   if (type === "reasoning") {
-    const out = { type: "reasoning", id: item.id };
-    if (Array.isArray(item.summary)) {
-      const joined = item.summary.join("\n");
-      out.summary = [truncateCompactText(joined, reasonCap)];
-    } else if (typeof item.summary === "string" && item.summary) {
-      out.summary = truncateCompactText(item.summary, reasonCap);
-    } else if (typeof item.content === "string" && item.content) {
-      out.content = truncateCompactText(item.content, reasonCap);
-    } else if (typeof item.text === "string" && item.text) {
-      out.text = truncateCompactText(item.text, reasonCap);
+    const out = { type: "reasoning", id: item.id, ...mediaField };
+    const summaryText = Array.isArray(item.summary)
+      ? item.summary.map((s) => String(s || "").trim()).filter(Boolean).join("\n")
+      : (typeof item.summary === "string" ? item.summary.trim() : "");
+    const contentText = Array.isArray(item.content)
+      ? item.content.map((c) => (typeof c === "string" ? c : String(c?.text || ""))).map((s) => s.trim()).filter(Boolean).join("\n")
+      : (typeof item.content === "string" ? item.content.trim() : "");
+    const plainText = typeof item.text === "string" ? item.text.trim() : "";
+    if (summaryText) {
+      out.summary = Array.isArray(item.summary) ? [truncateCompactText(summaryText, reasonCap)] : truncateCompactText(summaryText, reasonCap);
+    } else if (contentText) {
+      out.content = truncateCompactText(contentText, reasonCap);
+    } else if (plainText) {
+      out.text = truncateCompactText(plainText, reasonCap);
     }
     return out;
   }
@@ -288,10 +319,11 @@ function compactThreadItemForMobile(item, isRecent) {
       status: item.status,
       command: truncateCompactText(String(item.command || ""), cmdCap),
       aggregatedOutput: truncateCompactText(String(item.aggregatedOutput || item.output || ""), outCap),
+      ...mediaField,
     };
   }
   if (type === "fileChange" || type === "patch") {
-    const out = { type, id: item.id, status: item.status, path: item.path, filePath: item.filePath };
+    const out = { type, id: item.id, status: item.status, path: item.path, filePath: item.filePath, ...mediaField };
     if (typeof item.diff === "string") out.diff = truncateCompactText(item.diff, diffCap);
     if (typeof item.patch === "string") out.patch = truncateCompactText(item.patch, diffCap);
     if (typeof item.text === "string") out.text = truncateCompactText(item.text, diffCap);
@@ -315,6 +347,7 @@ function compactThreadItemForMobile(item, isRecent) {
       id: item.id,
       tool: rawToolName,
       status: item.status,
+      ...mediaField,
     };
     if (item.error) {
       const errStr = typeof item.error === "string" ? item.error : JSON.stringify(item.error);
@@ -342,10 +375,23 @@ function compactTurnItemsForMobile(items, isRecent) {
   const flushRun = () => {
     if (!traceRun.length) return;
     if (traceRun.length > 5) {
-      const skipped = traceRun.length - 4;
+      const skippedItems = traceRun.slice(0, -4);
+      const skipped = skippedItems.length;
+      const skippedMedia = [];
+      const seen = new Set();
+      for (const sk of skippedItems) {
+        if (!Array.isArray(sk?.media)) continue;
+        for (const m of sk.media) {
+          const key = String(m?.path || "").replace(/\\/g, "/").toLowerCase();
+          if (!key || seen.has(key) || skippedMedia.length >= 12) continue;
+          seen.add(key);
+          skippedMedia.push(m);
+        }
+      }
       out.push({
         type: "reasoning",
         summary: `已自动折叠 ${skipped} 条早期思考/工具调用记录（完整日志可在电脑端查看）`,
+        ...(skippedMedia.length ? { media: skippedMedia } : {}),
       });
       traceRun = traceRun.slice(-4);
     }

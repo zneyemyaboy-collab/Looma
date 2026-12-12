@@ -1737,6 +1737,72 @@ function mapToolCallToItem(toolCall, stepIndex, toolIdx, defaultStatus = "comple
   };
 }
 
+const AGY_TRACE_MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)$/i;
+const AGY_TRACE_VIDEO_EXT_RE = /\.(?:mp4|m4v|webm|mov|mkv|avi)$/i;
+const AGY_MEDIA_TOOL_NAME_RE = /(?:image|browser|video|screen|render|subagent|media|artifact)/i;
+
+function normalizeAntigravityStepMedia(rawMedia) {
+  if (!Array.isArray(rawMedia) || !rawMedia.length) return [];
+  const out = [];
+  const seen = new Set();
+  for (const m of rawMedia) {
+    const uri = String(m?.uri || m?.path || "").trim();
+    if (!uri || seen.has(uri)) continue;
+    const clean = uri.split(/[?#]/)[0];
+    const mime = String(m?.mimeType || m?.mime_type || "").toLowerCase();
+    const isVideo = mime.startsWith("video/") || AGY_TRACE_VIDEO_EXT_RE.test(clean);
+    const isImage = mime.startsWith("image/") || (!isVideo && AGY_TRACE_MEDIA_EXT_RE.test(clean));
+    if (!isImage && !isVideo) continue;
+    seen.add(uri);
+    out.push({
+      kind: isVideo ? "video" : "image",
+      path: uri,
+    });
+  }
+  return out;
+}
+
+function extractAntigravityMediaPathsFromText(rawText) {
+  const s = String(rawText || "");
+  if (!s || !/\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)\b/i.test(s)) return [];
+  const out = [];
+  const seen = new Set();
+  const push = (raw) => {
+    const clean = String(raw || "").trim().replace(/^["'`(<]+|["'`>),.;:!?]+$/g, "");
+    if (!clean) return;
+    const noQuery = clean.split(/[?#]/)[0];
+    if (!AGY_TRACE_MEDIA_EXT_RE.test(noQuery)) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({
+      kind: AGY_TRACE_VIDEO_EXT_RE.test(noQuery) ? "video" : "image",
+      path: clean,
+    });
+  };
+  let m;
+  const fileUriRe = /\bfile:\/\/\/[^\s"'<>|*?)）\]】，。；！？、]+?\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)\b/gi;
+  while ((m = fileUriRe.exec(s)) !== null) push(m[0]);
+  const absPathRe = /(?<![A-Za-z])(?:[A-Za-z]:[\\/]|\/(?:Users|home|tmp|var)\/)[^\s`"'<>|*?)）\]】，。；！？、,;]+?\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)\b/gi;
+  while ((m = absPathRe.exec(s)) !== null) push(m[0]);
+  return out.slice(0, 8);
+}
+
+function appendMediaEntries(target, entries) {
+  if (!target || !Array.isArray(entries) || !entries.length) return;
+  const existing = Array.isArray(target.media) ? target.media : [];
+  const seen = new Set(existing.map((e) => String(e?.path || "").toLowerCase()).filter(Boolean));
+  const merged = [...existing];
+  for (const entry of entries) {
+    const key = String(entry?.path || "").toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push(entry);
+    if (merged.length >= 8) break;
+  }
+  if (merged.length) target.media = merged;
+}
+
 function stripToolEchoHeader(text) {
   return String(text || "")
     .replace(/^(?:(?:Created At|Completed At):[^\n]*(?:\n|$))+/i, "")
@@ -1922,7 +1988,10 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
           && (
             step.type === "PLANNER_RESPONSE"
             || step.type === "USER_INPUT"
-            || (step.type === "GENERIC" && step.status === "ERROR")
+            || (step.type === "GENERIC" && (
+              step.status === "ERROR"
+              || (pendingToolTargets[0] && AGY_MEDIA_TOOL_NAME_RE.test(String(pendingToolTargets[0].tool || "")))
+            ))
           )
         ) {
           patched.content = fullStep.content;
@@ -1993,13 +2062,26 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
         turn.error = null;
       }
 
+      const stepMedia = normalizeAntigravityStepMedia(step.media);
       if (step.thinking) {
-        turn.items.push({
+        const thinkItem = {
           type: "reasoning",
           id: `agy-think-${step.step_index ?? idx}`,
           summary: [],
           content: [String(step.thinking).slice(0, 3000)],
-        });
+        };
+        if (stepMedia.length) appendMediaEntries(thinkItem, stepMedia);
+        turn.items.push(thinkItem);
+      } else if (stepMedia.length) {
+        for (let mIdx = 0; mIdx < stepMedia.length; mIdx += 1) {
+          turn.items.push({
+            type: "imageView",
+            id: `agy-media-${step.step_index ?? idx}-${mIdx}`,
+            status: "completed",
+            path: stepMedia[mIdx].path,
+            media: [stepMedia[mIdx]],
+          });
+        }
       }
       if (Array.isArray(step.tool_calls)) {
         step.tool_calls.forEach((tc, toolIdx) => {
@@ -2056,9 +2138,13 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
       const rawErrorSource = String(step.content || step.error || "");
       const cleanedText = stripToolEchoHeader(rawErrorSource);
       const status = String(step.status || "");
+      const genericMedia = normalizeAntigravityStepMedia(step.media);
       if (pendingToolTargets.length > 0) {
         const target = pendingToolTargets.shift();
         const filePath = extractToolTargetPath(target?.tool || target?.type, target?.arguments, target?.changes);
+        if (genericMedia.length && target && target.type !== "ignored") {
+          appendMediaEntries(target, genericMedia);
+        }
         if (target?.type === "commandExecution") {
           if (status === "ERROR") {
             target.status = "failed";
@@ -2071,6 +2157,8 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
             };
           } else if (cleanedText) {
             target.aggregatedOutput = cleanedText.slice(-2400);
+            const extraCmdMedia = extractAntigravityMediaPathsFromText(cleanedText);
+            if (extraCmdMedia.length) appendMediaEntries(target, extraCmdMedia);
           }
         } else if (target?.type === "mcpToolCall") {
           if (status === "ERROR") {
@@ -2082,6 +2170,11 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
             };
           } else if (cleanedText) {
             target.result = { content: [{ type: "text", text: cleanedText.slice(0, 500) }] };
+            const isReadLike = /^(?:read_file|view_file|mcp_.*search|mcp_.*outline|mcp_.*read_slices|grep|glob)$/i.test(String(target.tool || ""));
+            if (!isReadLike) {
+              const extraToolMedia = extractAntigravityMediaPathsFromText(cleanedText);
+              if (extraToolMedia.length) appendMediaEntries(target, extraToolMedia);
+            }
           }
         } else if (target?.type === "fileChange") {
           if (status === "ERROR") {
@@ -2089,6 +2182,16 @@ function parseAntigravityTranscriptInternal(lines, { rawId = "", fullLinesMap = 
             target.status = "failed";
             target.error = { message: friendlyMsg, path: filePath, recoverable: true };
           }
+        }
+      } else if (genericMedia.length) {
+        for (let mIdx = 0; mIdx < genericMedia.length; mIdx += 1) {
+          turn.items.push({
+            type: "imageView",
+            id: `agy-gen-media-${step.step_index ?? idx}-${mIdx}`,
+            status: "completed",
+            path: genericMedia[mIdx].path,
+            media: [genericMedia[mIdx]],
+          });
         }
       } else if (status === "ERROR") {
         const fallbackTarget = [...turn.items].reverse().find((item) => (
@@ -2159,16 +2262,25 @@ const parsedTranscriptCache = new Map();
 
 function extractStepIndexesNeededFromFull(compactLines) {
   const needed = new Set();
+  let pendingMediaTools = 0;
   for (const line of compactLines) {
-    if (!line.trim() || !line.includes("truncated_fields")) continue;
+    if (!line.trim()) continue;
+    const hasTruncated = line.includes("truncated_fields");
+    const maybePlannerTools = line.includes('"PLANNER_RESPONSE"') && line.includes('"tool_calls"');
+    if (!hasTruncated && !maybePlannerTools) continue;
     try {
       const step = JSON.parse(line);
+      if (step?.type === "PLANNER_RESPONSE" && Array.isArray(step.tool_calls)) {
+        pendingMediaTools = step.tool_calls.filter((tc) => AGY_MEDIA_TOOL_NAME_RE.test(String(tc?.name || ""))).length;
+      }
       if (!Array.isArray(step?.truncated_fields) || step.step_index === undefined) continue;
       const needsTools = step.truncated_fields.includes("tool_calls");
       const needsErrContent = step.type === "GENERIC" && step.status === "ERROR" && step.truncated_fields.includes("content");
+      const needsMediaGeneric = step.type === "GENERIC" && pendingMediaTools > 0 && step.truncated_fields.includes("content");
+      if (step.type === "GENERIC" && pendingMediaTools > 0) pendingMediaTools -= 1;
       const needsMsgContent = (step.type === "PLANNER_RESPONSE" || step.type === "USER_INPUT")
         && step.truncated_fields.includes("content");
-      if (needsTools || needsErrContent || needsMsgContent) {
+      if (needsTools || needsErrContent || needsMediaGeneric || needsMsgContent) {
         needed.add(Number(step.step_index));
       }
     } catch {
@@ -2191,7 +2303,7 @@ export async function readAntigravityThreadHistory(appDataDir, rawId, {
   const convDbPath = resolve(appDataDir, "conversations", `${rawId}.db`);
   const convDbWalPath = `${convDbPath}-wal`;
   const normalizedDetail = detail === "full" ? "full" : "auto";
-  const cacheKey = `${compactPath}|${normalizedDetail}|v5`;
+  const cacheKey = `${compactPath}|${normalizedDetail}|v6`;
 
   const [compactStat, fullStat, dbStat, walStat] = await Promise.all([
     stat(compactPath).catch(() => null),

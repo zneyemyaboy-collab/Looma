@@ -1690,6 +1690,88 @@ button, input, textarea, select {
   overflow-y: auto;
 }
 
+/* Claude 风格思考链图像 / 视频产出同步呈现 */
+.cc-thought-media {
+  margin: 4px 0 6px;
+  padding-left: 14px;
+  border-left: 1.5px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cc-thought-media-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--text-muted);
+  font-weight: 450;
+}
+
+.cc-trace-inline-media {
+  margin: 6px 0 4px 2px;
+}
+
+.media-stack.is-trace-surface {
+  margin-top: 0;
+  gap: 8px;
+}
+
+.media-stack.is-trace-surface .media-card.is-trace-card {
+  border-radius: 12px;
+}
+
+.media-stack.is-trace-surface .media-img {
+  max-height: 240px;
+}
+
+.media-stack.is-trace-surface .media-card.is-compact .media-img {
+  height: 132px;
+  object-fit: cover;
+}
+
+.media-stack.is-trace-surface .media-video {
+  max-height: 260px;
+}
+
+.media-stack.is-trace-inline {
+  margin-top: 0;
+  gap: 6px;
+}
+
+.media-stack.is-trace-inline .media-card.is-trace-card {
+  border-radius: 10px;
+}
+
+.media-stack.is-trace-inline .media-img {
+  max-height: 196px;
+}
+
+.media-stack.is-trace-inline .media-card.is-compact .media-img {
+  height: 112px;
+  object-fit: cover;
+}
+
+.media-stack.is-trace-inline .media-video {
+  max-height: 210px;
+}
+
+.media-stack.is-trace-inline .media-footer {
+  padding: 5px 9px;
+}
+
+.media-stack.is-trace-inline .media-name {
+  font-size: 11.5px;
+}
+
+.media-stack.is-trace-inline .media-dl-btn {
+  height: 24px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
 /* 实时流式运行区 */
 .live-turn-box {
   margin-top: 14px;

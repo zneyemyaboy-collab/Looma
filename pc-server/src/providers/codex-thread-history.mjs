@@ -192,16 +192,48 @@ function normalizeCodexTurns(turns = [], automationNames = null) {
             continue;
           }
         }
-      } else if (item?.type === "Extension" || item?.type === "extension") {
-        const rawDuration = Number(item.durationMs ?? item.duration_ms);
-        const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+      } else if (item?.type === "ImageGeneration" || item?.type === "imageGeneration") {
+        const savedPath = String(item.savedPath || item.saved_path || "").trim();
+        const revisedPrompt = String(item.revisedPrompt || item.revised_prompt || "").trim();
         item = {
-          type: "mcpToolCall",
-          id: item.id || "",
+          ...item,
+          type: "imageGeneration",
           status: item.status || "completed",
-          tool: item.kind || item.tool || "extension",
-          ...(durationMs ? { durationMs, arguments: { duration_ms: durationMs } } : {}),
+          ...(savedPath ? { savedPath } : {}),
+          ...(revisedPrompt ? { revisedPrompt: revisedPrompt.slice(0, 400) } : {}),
         };
+      } else if (item?.type === "ImageView" || item?.type === "imageView") {
+        const viewPath = String(item.path || item.file_path || item.filePath || "").trim();
+        item = {
+          ...item,
+          type: "imageView",
+          status: item.status || "completed",
+          path: viewPath,
+        };
+      } else if (item?.type === "Extension" || item?.type === "extension") {
+        const savedPath = String(item.savedPath || item.saved_path || "").trim();
+        const isImageGen = item.kind === "image_gen.generation" || Boolean(savedPath);
+        if (isImageGen) {
+          const revisedPrompt = String(item.revisedPrompt || item.revised_prompt || "").trim();
+          item = {
+            type: "imageGeneration",
+            id: item.id || "",
+            status: item.status || "completed",
+            ...(savedPath ? { savedPath } : {}),
+            ...(revisedPrompt ? { revisedPrompt: revisedPrompt.slice(0, 400) } : {}),
+            ...(!savedPath && typeof item.result === "string" && item.result.length > 64 ? { result: item.result } : {}),
+          };
+        } else {
+          const rawDuration = Number(item.durationMs ?? item.duration_ms);
+          const durationMs = Number.isFinite(rawDuration) && rawDuration > 0 ? rawDuration : null;
+          item = {
+            type: "mcpToolCall",
+            id: item.id || "",
+            status: item.status || "completed",
+            tool: item.kind || item.tool || "extension",
+            ...(durationMs ? { durationMs, arguments: { duration_ms: durationMs } } : {}),
+          };
+        }
       }
       normalizedItems.push(item);
     }

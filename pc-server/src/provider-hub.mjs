@@ -510,6 +510,7 @@ function inlinePartPayloadLength(part) {
 }
 
 const DEFAULT_INLINE_IMAGE_OFFLOAD_MIN_CHARS = 16 * 1024;
+const TOOL_INLINE_IMAGE_OFFLOAD_MIN_CHARS = 64;
 const INLINE_IMAGE_EXT_BY_SUBTYPE = {
   png: ".png",
   jpg: ".jpg",
@@ -517,6 +518,24 @@ const INLINE_IMAGE_EXT_BY_SUBTYPE = {
   webp: ".webp",
   gif: ".gif",
 };
+const TRACE_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i;
+const TRACE_VIDEO_EXT_RE = /\.(?:mp4|m4v|webm|mov|mkv|avi)$/i;
+const TRACE_MEDIA_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)$/i;
+const TRACE_NOISE_MEDIA_NAME_RE = /^(?:favicon(?:\.[^.]+)?|icon-\d+x?\d*\.png|apple-touch-icon[^.]*\.png|logo(?:[-_]\d+)?\.png)$/i;
+const TRACE_NOISE_MEDIA_DIR_RE = /(?:^|[\\/])(?:node_modules|\.git|__pycache__)[\\/]/i;
+const TRACE_READ_ONLY_TOOL_RE = /^(?:read_file|view_file|read|grep(?:_search)?|glob|search(?:_web)?|find.*|list_dir|ls|mcp_agy-fast_.*)$/i;
+
+function detectImageExtFromMagic(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return "";
+  for (const ext of [".png", ".jpg", ".webp", ".gif"]) {
+    if (hasValidImageMagic(buf, ext)) return ext;
+  }
+  return "";
+}
+
+function isMediaOutputExt(ext = "") {
+  return TRACE_MEDIA_EXT_RE.test(`x${String(ext || "").toLowerCase()}`);
+}
 
 function extractInlineImageForOffload(part) {
   if (!part || typeof part !== "object") return null;
@@ -537,7 +556,34 @@ function extractInlineImageForOffload(part) {
     if (!ext) return null;
     return { ext, base64: part.source.data, payloadLen: part.source.data.length };
   }
+  if ((part.type === "image" || part.type === "input_image") && typeof part.data === "string" && part.data.length >= 64) {
+    const mimeRaw = String(part.mimeType || part.mime_type || "");
+    const media = mimeRaw.match(/^image\/(png|jpe?g|webp|gif)$/i);
+    const ext = media ? INLINE_IMAGE_EXT_BY_SUBTYPE[media[1].toLowerCase()] : "";
+    return { ext, base64: part.data, payloadLen: part.data.length };
+  }
   return null;
+}
+
+function extractEmbeddedJsonPartsForOffload(part) {
+  if (!part || part.type !== "text" || typeof part.text !== "string") return null;
+  const raw = part.text.trim();
+  if (raw.length < 64 || !raw.includes('"image"') || !(raw.startsWith("{") || raw.startsWith("["))) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const list = Array.isArray(parsed?.content)
+    ? parsed.content
+    : (Array.isArray(parsed) ? parsed : (parsed?.type === "image" ? [parsed] : []));
+  if (!list.length) return null;
+  const hasImage = list.some((entry) => entry && typeof entry === "object" && extractInlineImageForOffload(entry));
+  if (!hasImage) return null;
+  return list;
 }
 
 /**
@@ -560,34 +606,74 @@ export async function offloadOversizedThreadInlineImages(thread, {
   const threadDir = resolve(cacheDir, "inline", scopeHash);
   let dirReady = false;
 
-  const offloadPartArray = async (parts) => {
+  const persistBase64Image = async (base64, hintExt = "") => {
+    const bytes = Buffer.from(base64, "base64");
+    if (!bytes.length || bytes.length > MAX_PREVIEW_IMAGE_BYTES) return "";
+    const ext = hintExt || detectImageExtFromMagic(bytes.subarray(0, 12));
+    if (!ext || !hasValidImageMagic(bytes.subarray(0, 12), ext)) return "";
+    const digest = createHash("sha256").update(bytes).digest("hex").slice(0, 24);
+    const filePath = resolve(threadDir, `inline-${digest}${ext}`);
+    const exists = await stat(filePath).then((st) => st.isFile()).catch(() => false);
+    if (!exists) {
+      if (!dirReady) {
+        await mkdir(threadDir, { recursive: true, mode: 0o700 });
+        dirReady = true;
+      }
+      await writeFile(filePath, bytes, { mode: 0o600 });
+    }
+    return filePath;
+  };
+
+  const offloadPartArray = async (parts, { isToolResult = false } = {}) => {
     if (!Array.isArray(parts) || !parts.length) return { changed: false, parts };
     let changed = false;
-    const nextParts = [...parts];
-    for (let idx = 0; idx < nextParts.length; idx += 1) {
-      const part = nextParts[idx];
-      const candidate = extractInlineImageForOffload(part);
-      if (!candidate) continue;
-      if (candidate.payloadLen < minDataUrlChars || candidate.payloadLen > maxSingleDataUrlChars) continue;
-      const bytes = Buffer.from(candidate.base64, "base64");
-      if (!bytes.length || bytes.length > MAX_PREVIEW_IMAGE_BYTES) continue;
-      if (!hasValidImageMagic(bytes.subarray(0, 12), candidate.ext)) continue;
-
-      const digest = createHash("sha256").update(bytes).digest("hex").slice(0, 24);
-      const filePath = resolve(threadDir, `inline-${digest}${candidate.ext}`);
-      const exists = await stat(filePath).then((st) => st.isFile()).catch(() => false);
-      if (!exists) {
-        if (!dirReady) {
-          await mkdir(threadDir, { recursive: true, mode: 0o700 });
-          dirReady = true;
+    const nextParts = [];
+    const effectiveMinChars = isToolResult ? Math.min(minDataUrlChars, TOOL_INLINE_IMAGE_OFFLOAD_MIN_CHARS) : minDataUrlChars;
+    for (let idx = 0; idx < parts.length; idx += 1) {
+      const part = parts[idx];
+      if (isToolResult) {
+        const embeddedList = extractEmbeddedJsonPartsForOffload(part);
+        if (embeddedList) {
+          let replacedAny = false;
+          for (const sub of embeddedList) {
+            const subCand = extractInlineImageForOffload(sub);
+            if (subCand && subCand.payloadLen >= effectiveMinChars && subCand.payloadLen <= maxSingleDataUrlChars) {
+              const filePath = await persistBase64Image(subCand.base64, subCand.ext);
+              if (filePath) {
+                nextParts.push({
+                  type: "localImage",
+                  path: filePath,
+                  name: String(sub?.name || "").trim() || "页面截图",
+                });
+                replacedAny = true;
+                continue;
+              }
+            }
+            if (sub?.type === "text" && typeof sub.text === "string" && sub.text.trim()) {
+              nextParts.push({ type: "text", text: sub.text });
+            }
+          }
+          if (replacedAny) {
+            changed = true;
+            continue;
+          }
         }
-        await writeFile(filePath, bytes, { mode: 0o600 });
       }
-      nextParts[idx] = {
+      const candidate = extractInlineImageForOffload(part);
+      if (!candidate || candidate.payloadLen < effectiveMinChars || candidate.payloadLen > maxSingleDataUrlChars) {
+        nextParts.push(part);
+        continue;
+      }
+      const filePath = await persistBase64Image(candidate.base64, candidate.ext);
+      if (!filePath) {
+        nextParts.push(part);
+        continue;
+      }
+      nextParts.push({
         type: "localImage",
         path: filePath,
-        name: String(part?.name || "").trim() || "图片",
-      };
+        name: String(part?.name || "").trim() || (isToolResult ? "页面截图" : "图片"),
+      });
       changed = true;
     }
     return { changed, parts: changed ? nextParts : parts };
@@ -604,14 +690,33 @@ export async function offloadOversizedThreadInlineImages(thread, {
       const item = nextItems[iIdx];
       if (!item || typeof item !== "object") continue;
       let nextItem = null;
+      if (item.type === "imageGeneration" || item.type === "ImageGeneration") {
+        let savedPath = String(item.savedPath || item.saved_path || "").trim();
+        const savedExists = savedPath
+          ? await stat(savedPath).then((st) => st.isFile() && st.size > 0).catch(() => false)
+          : false;
+        if (!savedExists && typeof item.result === "string" && item.result.length >= 64 && item.result.length <= maxSingleDataUrlChars * 2) {
+          const base64Body = item.result.replace(/^data:image\/[a-z0-9+.-]+;base64,/i, "");
+          const offloaded = await persistBase64Image(base64Body, "");
+          if (offloaded) savedPath = offloaded;
+        }
+        if (savedPath || typeof item.result === "string") {
+          const { result: _dropResult, ...rest } = item;
+          nextItem = {
+            ...rest,
+            type: "imageGeneration",
+            ...(savedPath ? { savedPath } : {}),
+          };
+        }
+      }
       if (Array.isArray(item.content)) {
-        const res = await offloadPartArray(item.content);
+        const res = await offloadPartArray(item.content, { isToolResult: false });
         if (res.changed) {
-          nextItem = { ...item, content: res.parts };
+          nextItem = { ...(nextItem || item), content: res.parts };
         }
       }
       if (item.result && typeof item.result === "object" && Array.isArray(item.result.content)) {
-        const res = await offloadPartArray(item.result.content);
+        const res = await offloadPartArray(item.result.content, { isToolResult: true });
         if (res.changed) {
           nextItem = { ...(nextItem || item), result: { ...item.result, content: res.parts } };
         }
@@ -620,6 +725,216 @@ export async function offloadOversizedThreadInlineImages(thread, {
         nextItems[iIdx] = nextItem;
         itemsChanged = true;
       }
+    }
+    if (itemsChanged) {
+      nextTurns[tIdx] = { ...turn, items: nextItems };
+      turnsChanged = true;
+    }
+  }
+  return turnsChanged ? { ...thread, turns: nextTurns } : thread;
+}
+
+function classifyTraceMediaKind(filePath = "") {
+  const clean = String(filePath || "").split(/[?#]/)[0].trim();
+  if (TRACE_VIDEO_EXT_RE.test(clean)) return "video";
+  if (TRACE_IMAGE_EXT_RE.test(clean)) return "image";
+  return "";
+}
+
+function isLikelyNoiseTraceMedia(absPath = "", { explicit = false } = {}) {
+  if (!absPath) return true;
+  if (TRACE_NOISE_MEDIA_DIR_RE.test(absPath)) return true;
+  if (!explicit) {
+    const base = basename(absPath);
+    if (TRACE_NOISE_MEDIA_NAME_RE.test(base)) return true;
+  }
+  return false;
+}
+
+function collectTraceMediaCandidates(item, { cwd = "" } = {}) {
+  if (!item || typeof item !== "object") return [];
+  const type = String(item.type || "");
+  if (type === "userMessage" || type === "agentMessage" || type === "processSummary") return [];
+
+  const candidates = [];
+  const seen = new Set();
+  const pushRef = (rawRef, { caption = "", explicit = false } = {}) => {
+    const str = String(rawRef || "").trim();
+    if (!str || str.includes("\0")) return;
+    if (/^(?:https?:|data:|mailto:|tel:|javascript:)/i.test(str)) return;
+    const { cleanPath } = splitFilePathAndAnchor(str);
+    if (!cleanPath) return;
+    const kind = classifyTraceMediaKind(cleanPath);
+    if (!kind) return;
+    const abs = isAbsolute(cleanPath) ? resolve(cleanPath) : (cwd ? resolve(cwd, cleanPath) : "");
+    if (!abs) return;
+    if (isLikelyNoiseTraceMedia(abs, { explicit })) return;
+    if (isBlockedPreviewFile(abs, { allowCodexGenerated: true })) return;
+    const key = abs.replace(/\\/g, "/").toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    candidates.push({
+      kind,
+      path: abs,
+      name: basename(abs),
+      ...(caption ? { caption: String(caption).trim().slice(0, 60) } : {}),
+    });
+  };
+
+  const pushFromText = (rawText, { caption = "" } = {}) => {
+    const s = String(rawText || "");
+    if (!s || !/\.(?:png|jpe?g|webp|gif|bmp|avif|mp4|m4v|webm|mov|mkv|avi)\b/i.test(s)) return;
+    for (const ref of extractFileRefsFromMarkdownText(s)) {
+      pushRef(ref, { caption, explicit: false });
+    }
+  };
+
+  const pushFromPartArray = (parts, { caption = "" } = {}) => {
+    if (!Array.isArray(parts)) return;
+    for (const part of parts) {
+      if (!part || typeof part !== "object") continue;
+      if (part.type === "localImage" || part.type === "image" || part.type === "video") {
+        const p = part.path || part.uri || "";
+        const partLabel = part.name && part.name !== "页面截图" && part.name !== "图片" ? part.name : "";
+        if (p) pushRef(p, { caption: caption || partLabel || part.name || "", explicit: true });
+      } else if (part.type === "text" && typeof part.text === "string") {
+        pushFromText(part.text, { caption });
+      }
+    }
+  };
+
+  // Pre-attached structured media (e.g., Antigravity step.media)
+  if (Array.isArray(item.media)) {
+    for (const entry of item.media) {
+      if (entry?.path) pushRef(entry.path, { caption: entry.caption || "", explicit: true });
+    }
+  }
+
+  if (type === "imageGeneration" || type === "ImageGeneration") {
+    const savedPath = item.savedPath || item.saved_path || "";
+    if (savedPath) pushRef(savedPath, { caption: "生成图片", explicit: true });
+    return candidates.slice(0, 8);
+  }
+
+  if (type === "imageView" || type === "ImageView") {
+    const viewPath = item.path || item.file_path || item.filePath || "";
+    if (viewPath) pushRef(viewPath, { caption: "画面预览", explicit: true });
+    return candidates.slice(0, 8);
+  }
+
+  if (type === "reasoning") {
+    if (Array.isArray(item.summary)) {
+      for (const s of item.summary) pushFromText(s);
+    } else if (typeof item.summary === "string") {
+      pushFromText(item.summary);
+    }
+    if (Array.isArray(item.content)) {
+      for (const part of item.content) {
+        if (typeof part === "string") pushFromText(part);
+        else if (part && typeof part === "object") {
+          if (part.path) pushRef(part.path, { caption: part.name || "", explicit: true });
+          if (typeof part.text === "string") pushFromText(part.text);
+        }
+      }
+    } else if (typeof item.content === "string") {
+      pushFromText(item.content);
+    }
+    if (typeof item.text === "string") pushFromText(item.text);
+    return candidates.slice(0, 8);
+  }
+
+  if (type === "fileChange" || type === "patch") {
+    if (item.path) pushRef(item.path, { explicit: true });
+    if (item.filePath) pushRef(item.filePath, { explicit: true });
+    if (Array.isArray(item.changes)) {
+      for (const ch of item.changes) {
+        if (ch?.path) pushRef(ch.path, { explicit: true });
+        if (ch?.filePath) pushRef(ch.filePath, { explicit: true });
+      }
+    } else if (item.changes && typeof item.changes === "object") {
+      for (const p of Object.keys(item.changes)) pushRef(p, { explicit: true });
+    }
+    return candidates.slice(0, 8);
+  }
+
+  if (type === "commandExecution") {
+    pushFromText(item.aggregatedOutput || item.output || "");
+    pushFromText(item.command || "");
+    return candidates.slice(0, 8);
+  }
+
+  if (type === "mcpToolCall" || type === "toolCall" || type === "toolUse") {
+    const toolName = String(item.tool || item.name || item.toolName || "").trim();
+    const args = item.arguments && typeof item.arguments === "object" ? item.arguments : null;
+    const titleHint = typeof args?.title === "string" ? args.title.trim() : "";
+    if (Array.isArray(item.result?.content)) {
+      const isReadOnly = TRACE_READ_ONLY_TOOL_RE.test(toolName);
+      if (isReadOnly) {
+        // Only trust structured image/video parts for read-only tools, never prose inside read source files.
+        for (const part of item.result.content) {
+          if (part && (part.type === "localImage" || part.type === "image" || part.type === "video") && part.path) {
+            pushRef(part.path, { caption: part.name || titleHint, explicit: true });
+          }
+        }
+      } else {
+        pushFromPartArray(item.result.content, { caption: titleHint });
+      }
+    } else if (!TRACE_READ_ONLY_TOOL_RE.test(toolName)) {
+      if (typeof item.result === "string") pushFromText(item.result, { caption: titleHint });
+      else if (typeof item.result?.output === "string") pushFromText(item.result.output, { caption: titleHint });
+    }
+    if (!TRACE_READ_ONLY_TOOL_RE.test(toolName) && args) {
+      for (const k of ["Path", "path", "TargetFile", "AbsolutePath", "File", "file_path", "outputPath", "output_path", "savePath", "savedPath"]) {
+        if (typeof args[k] === "string") pushRef(args[k], { caption: titleHint, explicit: true });
+      }
+    }
+    return candidates.slice(0, 8);
+  }
+
+  return candidates.slice(0, 8);
+}
+
+/**
+ * Extract verified existing image/video outputs produced inside thinking / tool trace items
+ * so compact mobile payloads and Claude-style trace timelines can sync them reliably.
+ */
+export async function annotateThreadTraceMedia(thread, { cwd = "" } = {}) {
+  if (!thread || typeof thread !== "object" || !Array.isArray(thread.turns) || !thread.turns.length) {
+    return thread;
+  }
+  const effectiveCwd = String(cwd || thread.cwd || "").trim();
+  const statCache = new Map();
+  const checkFileExists = async (absPath) => {
+    const key = absPath.replace(/\\/g, "/").toLowerCase();
+    if (statCache.has(key)) return statCache.get(key);
+    const ok = await stat(absPath)
+      .then((st) => st.isFile() && st.size > 0 && st.size <= MAX_PREVIEW_OUTPUT_FILE_BYTES)
+      .catch(() => false);
+    statCache.set(key, ok);
+    return ok;
+  };
+
+  let turnsChanged = false;
+  const nextTurns = [...thread.turns];
+  const startTurnIdx = Math.max(0, nextTurns.length - 20);
+  for (let tIdx = startTurnIdx; tIdx < nextTurns.length; tIdx += 1) {
+    const turn = nextTurns[tIdx];
+    if (!turn || !Array.isArray(turn.items) || !turn.items.length) continue;
+    let itemsChanged = false;
+    const nextItems = [...turn.items];
+    for (let iIdx = 0; iIdx < nextItems.length; iIdx += 1) {
+      const item = nextItems[iIdx];
+      const candidates = collectTraceMediaCandidates(item, { cwd: effectiveCwd });
+      if (!candidates.length) continue;
+      const verified = [];
+      for (const cand of candidates) {
+        if (await checkFileExists(cand.path)) {
+          verified.push(cand);
+        }
+      }
+      if (!verified.length) continue;
+      nextItems[iIdx] = { ...item, media: verified };
+      itemsChanged = true;
     }
     if (itemsChanged) {
       nextTurns[tIdx] = { ...turn, items: nextItems };
@@ -958,8 +1273,18 @@ function buildProcessSummaryItem(items = [], { turnId = "", groupIndex = 0, part
     }
   };
 
+  const mediaList = [];
+  const mediaSeen = new Set();
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
+    if (Array.isArray(item.media)) {
+      for (const m of item.media) {
+        const key = String(m?.path || "").replace(/\\/g, "/").toLowerCase();
+        if (!key || mediaSeen.has(key) || mediaList.length >= 12) continue;
+        mediaSeen.add(key);
+        mediaList.push(m);
+      }
+    }
     if (item.type === "reasoning") {
       reasoningCount += 1;
     } else if (item.type === "agentMessage") {
@@ -1025,6 +1350,7 @@ function buildProcessSummaryItem(items = [], { turnId = "", groupIndex = 0, part
     noteCount,
     totalItems: items.length,
     detailAvailable: true,
+    ...(mediaList.length ? { media: mediaList } : {}),
     ...(partialHead ? { partialHead: true } : {}),
   };
 }
@@ -3153,6 +3479,11 @@ export class ProviderHub {
     for (const turn of turns) {
       for (const item of Array.isArray(turn?.items) ? turn.items : []) {
         if (!item || typeof item !== "object") continue;
+        if (Array.isArray(item.media)) {
+          for (const m of item.media) {
+            if (m?.path) addCandidateRef(m.path);
+          }
+        }
         if (item.type === "userMessage" && Array.isArray(item.content)) {
           for (const part of item.content) {
             if (part?.path) addCandidateRef(part.path);
@@ -3162,6 +3493,22 @@ export class ProviderHub {
           }
         } else if (item.type === "agentMessage" && item.text) {
           for (const ref of extractFileRefsFromMarkdownText(item.text)) addCandidateRef(ref);
+        } else if (item.type === "imageGeneration" || item.type === "ImageGeneration") {
+          if (item.savedPath || item.saved_path) addCandidateRef(item.savedPath || item.saved_path);
+        } else if (item.type === "imageView" || item.type === "ImageView") {
+          if (item.path || item.file_path || item.filePath) addCandidateRef(item.path || item.file_path || item.filePath);
+        } else if (item.type === "reasoning") {
+          const texts = [
+            ...(Array.isArray(item.summary) ? item.summary : (typeof item.summary === "string" ? [item.summary] : [])),
+            ...(Array.isArray(item.content) ? item.content.map((p) => (typeof p === "string" ? p : (p?.text || ""))) : (typeof item.content === "string" ? [item.content] : [])),
+            typeof item.text === "string" ? item.text : "",
+          ];
+          for (const t of texts) {
+            for (const ref of extractFileRefsFromMarkdownText(t)) addCandidateRef(ref);
+          }
+        } else if (item.type === "commandExecution") {
+          for (const ref of extractFileRefsFromMarkdownText(item.aggregatedOutput || item.output || "")) addCandidateRef(ref);
+          for (const ref of extractFileRefsFromMarkdownText(item.command || "")) addCandidateRef(ref);
         } else if (item.type === "fileChange" && item.changes) {
           if (Array.isArray(item.changes)) {
             for (const ch of item.changes) {
@@ -3170,10 +3517,20 @@ export class ProviderHub {
           } else if (typeof item.changes === "object") {
             for (const key of Object.keys(item.changes)) addCandidateRef(key);
           }
-        } else if (item.type === "mcpToolCall" && item.arguments && typeof item.arguments === "object") {
-          const a = item.arguments;
-          for (const k of ["Path", "path", "TargetFile", "AbsolutePath", "File", "file_path"]) {
-            if (a[k]) addCandidateRef(a[k]);
+        } else if (item.type === "mcpToolCall") {
+          if (item.arguments && typeof item.arguments === "object") {
+            const a = item.arguments;
+            for (const k of ["Path", "path", "TargetFile", "AbsolutePath", "File", "file_path", "outputPath", "output_path", "savePath", "savedPath"]) {
+              if (a[k]) addCandidateRef(a[k]);
+            }
+          }
+          if (Array.isArray(item.result?.content)) {
+            for (const part of item.result.content) {
+              if (part?.path) addCandidateRef(part.path);
+              if (part?.type === "text" && part.text) {
+                for (const ref of extractFileRefsFromMarkdownText(part.text)) addCandidateRef(ref);
+              }
+            }
           }
         }
       }
@@ -3205,11 +3562,12 @@ export class ProviderHub {
     }
 
     const ext = extname(decodedInput).toLowerCase();
+    const allowCodexGenerated = Boolean(imagesOnly || isMediaOutputExt(ext));
     const mimeType = imagesOnly ? ALLOWED_PREVIEW_IMAGE_MIMES[ext] : "";
     if (imagesOnly && !mimeType) {
       throw Object.assign(new Error("仅支持预览 png、jpg、jpeg、webp 或 gif 本地图片"), { status: 403 });
     }
-    if (isBlockedPreviewFile(decodedInput, { allowCodexGenerated: imagesOnly })) {
+    if (isBlockedPreviewFile(decodedInput, { allowCodexGenerated })) {
       throw Object.assign(new Error("禁止访问受保护或敏感文件"), { status: 403 });
     }
 
@@ -3257,7 +3615,7 @@ export class ProviderHub {
       }
     }
 
-    if (!targetPath || isBlockedPreviewFile(targetPath, { allowCodexGenerated: imagesOnly })) {
+    if (!targetPath || isBlockedPreviewFile(targetPath, { allowCodexGenerated })) {
       throw Object.assign(new Error("禁止访问该文件路径"), { status: 403 });
     }
 
@@ -3265,6 +3623,10 @@ export class ProviderHub {
     const realTmpDir = await realpath(tmpDir).catch(() => tmpDir);
     const agyBrainDir = homeDir ? resolve(homeDir, ".gemini", "antigravity", "brain") : "";
     const realAgyBrainDir = agyBrainDir ? await realpath(agyBrainDir).catch(() => agyBrainDir) : "";
+    const codexGenDir = homeDir ? resolve(homeDir, ".codex", "generated_images") : "";
+    const realCodexGenDir = codexGenDir ? await realpath(codexGenDir).catch(() => codexGenDir) : "";
+    const codexVizDir = homeDir ? resolve(homeDir, ".codex", "visualizations") : "";
+    const realCodexVizDir = codexVizDir ? await realpath(codexVizDir).catch(() => codexVizDir) : "";
     const dshAttachmentsDir = homeDir ? resolve(homeDir, ".dsh", "attachments") : "";
     const realDshAttachmentsDir = dshAttachmentsDir ? await realpath(dshAttachmentsDir).catch(() => dshAttachmentsDir) : "";
     const uploadsDir = resolve(this.#dataDir, "uploads");
@@ -3283,6 +3645,15 @@ export class ProviderHub {
     const inAgyBrainLogical = Boolean(isAbsInput && agyBrainDir && (
       isSubpathOrEqual(agyBrainDir, targetPath) || isSubpathOrEqual(realAgyBrainDir, targetPath)
     ));
+    const inCodexGeneratedLogical = Boolean(
+      allowCodexGenerated
+      && parsed.provider === "codex"
+      && isAbsInput
+      && (
+        (codexGenDir && (isSubpathOrEqual(codexGenDir, targetPath) || isSubpathOrEqual(realCodexGenDir, targetPath)))
+        || (codexVizDir && (isSubpathOrEqual(codexVizDir, targetPath) || isSubpathOrEqual(realCodexVizDir, targetPath)))
+      ),
+    );
     const inDshAttachmentsLogical = Boolean(isAbsInput && dshAttachmentsDir && (
       isSubpathOrEqual(dshAttachmentsDir, targetPath) || isSubpathOrEqual(realDshAttachmentsDir, targetPath)
     ));
@@ -3303,9 +3674,12 @@ export class ProviderHub {
     if (!isAbsInput && !inWorkspaceLogical) {
       throw Object.assign(new Error(imagesOnly ? "禁止通过相对路径越界访问工作区外图片" : "禁止通过相对路径越界访问工作区外文件"), { status: 403 });
     }
-    if (!inWorkspaceLogical && !inTempLogical && !inAgyBrainLogical && !inDshAttachmentsLogical && !inUploadsLogical && !inInlinePreviewLogical) {
+    const normExplicitKey = (p) => (process.platform === "win32" ? String(p || "").replace(/\\/g, "/").toLowerCase() : String(p || ""));
+    if (!inWorkspaceLogical && !inTempLogical && !inAgyBrainLogical && !inCodexGeneratedLogical && !inDshAttachmentsLogical && !inUploadsLogical && !inInlinePreviewLogical) {
       const explicitSet = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, readResult);
-      explicitlyAttached = explicitSet.has(targetPath);
+      const targetKey = normExplicitKey(targetPath);
+      explicitlyAttached = explicitSet.has(targetPath)
+        || Array.from(explicitSet).some((cand) => normExplicitKey(cand) === targetKey);
       if (!explicitlyAttached) {
         for (const cand of explicitSet) {
           if (!cand || cand === "/" || isUserHomePath(cand, homeDir) || isBlockedPreviewFile(cand)) continue;
@@ -3349,7 +3723,7 @@ export class ProviderHub {
     }
 
     const realTarget = await realpath(targetPath).catch(() => targetPath);
-    if (isBlockedPreviewFile(realTarget, { allowCodexGenerated: imagesOnly })) {
+    if (isBlockedPreviewFile(realTarget, { allowCodexGenerated })) {
       throw Object.assign(new Error("禁止访问受保护或敏感文件"), { status: 403 });
     }
     if (isDirectory && (realTarget === "/" || isUserHomePath(realTarget, homeDir))) {
@@ -3361,7 +3735,7 @@ export class ProviderHub {
       if (!isSubpathOrEqual(realExplicitBase, realTarget)) {
         throw Object.assign(new Error("禁止访问目录外符号链接文件"), { status: 403 });
       }
-    } else if (inWorkspaceLogical && !inTempLogical && !inAgyBrainLogical && !explicitlyAttached) {
+    } else if (inWorkspaceLogical && !inTempLogical && !inAgyBrainLogical && !inCodexGeneratedLogical && !explicitlyAttached) {
       const realCwd = await realpath(threadCwd).catch(() => threadCwd);
       if (!isSubpathOrEqual(realCwd, realTarget)) {
         const explicitSet = await this.#listExplicitThreadFilePaths(cleanId, threadCwd, readResult);
@@ -3369,13 +3743,17 @@ export class ProviderHub {
           throw Object.assign(new Error("禁止通过越界符号链接访问工作区外文件"), { status: 403 });
         }
       }
-    } else if ((inTempLogical || inAgyBrainLogical || inDshAttachmentsLogical || inUploadsLogical || inInlinePreviewLogical) && !inWorkspaceLogical && !explicitlyAttached) {
+    } else if ((inTempLogical || inAgyBrainLogical || inCodexGeneratedLogical || inDshAttachmentsLogical || inUploadsLogical || inInlinePreviewLogical) && !inWorkspaceLogical && !explicitlyAttached) {
       const inRealTemp = isSubpathOrEqual(realTmpDir, realTarget);
       const inRealAgy = Boolean(realAgyBrainDir && isSubpathOrEqual(realAgyBrainDir, realTarget));
+      const inRealCodexGen = Boolean(
+        (realCodexGenDir && isSubpathOrEqual(realCodexGenDir, realTarget))
+        || (realCodexVizDir && isSubpathOrEqual(realCodexVizDir, realTarget)),
+      );
       const inRealDsh = Boolean(realDshAttachmentsDir && isSubpathOrEqual(realDshAttachmentsDir, realTarget));
       const inRealUploads = isSubpathOrEqual(realUploadsDir, realTarget) || isSubpathOrEqual(realWechatInboxDir, realTarget);
       const inRealInlinePreview = isSubpathOrEqual(realInlinePreviewDir, realTarget);
-      if (!inRealTemp && !inRealAgy && !inRealDsh && !inRealUploads && !inRealInlinePreview) {
+      if (!inRealTemp && !inRealAgy && !inRealCodexGen && !inRealDsh && !inRealUploads && !inRealInlinePreview) {
         throw Object.assign(new Error("禁止访问目录外符号链接文件"), { status: 403 });
       }
     }
@@ -3529,6 +3907,7 @@ export class ProviderHub {
         threadKey: compositeId,
       })
       : enriched;
+    thread = await annotateThreadTraceMedia(thread, { cwd: thread?.cwd || "" });
     thread = capOversizedThreadToolOutputs(capOversizedThreadInlineImages(thread));
     if (detail === "compact") {
       thread = compactThreadProcessItems(thread);
