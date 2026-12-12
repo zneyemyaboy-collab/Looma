@@ -9,7 +9,6 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { scanBarcode, scanCore } from '@kit.ScanKit';
 import { ConnectionProfile, ConnectionStore } from '../model/ConnectionStore';
 import { findHealthyAlternate, lineKind, probeLine } from '../model/LineHealth';
-import { CantorSplashRenderer } from '../model/CantorSplashRenderer';
 
 const WEB_LOG_DOMAIN = 0x0000;
 const WEB_LOG_TAG = 'AgentRemoteWeb';
@@ -146,11 +145,13 @@ struct Index {
   private splashMinDone: boolean = false;
   private splashPageReady: boolean = false;
   private splashDismissed: boolean = false;
-  private splashStartMs: number = 0;
-  private splashFrameTimer: number = -1;
-  private splashCanvasSettings: RenderingContextSettings = new RenderingContextSettings(true);
-  private splashCanvasCtx: CanvasRenderingContext2D = new CanvasRenderingContext2D(this.splashCanvasSettings);
-  private splashRenderer: CantorSplashRenderer = new CantorSplashRenderer();
+  private splashVideoStarted: boolean = false;
+  private splashVideoFinished: boolean = false;
+  private splashCoverTimer: number = -1;
+  private splashStartWatchdog: number = -1;
+  private splashFallbackTimer: number = -1;
+  private splashDetachTimer: number = -1;
+  private splashVideoController: VideoController = new VideoController();
 
   @State profiles: ConnectionProfile[] = [];
   @State activeProfile: ConnectionProfile | null = null;
@@ -166,26 +167,9 @@ struct Index {
   @State showSplash: boolean = true;
   @State splashOpacity: number = 1;
   @State splashScale: number = 1;
-  @State splashCanvasScale: number = 0.94;
-  @State splashCanvasOpacity: number = 0;
-  @State chOp0: number = 0;
-  @State chOp1: number = 0;
-  @State chOp2: number = 0;
-  @State chOp3: number = 0;
-  @State chOp4: number = 0;
-  @State chOp5: number = 0;
-  @State chY0: number = 18;
-  @State chY1: number = 18;
-  @State chY2: number = 18;
-  @State chY3: number = 18;
-  @State chY4: number = 18;
-  @State chY5: number = 18;
-  @State brandRuleWidth: number = 0;
-  @State brandRuleOpacity: number = 0;
-  @State subBrandOpacity: number = 0;
-  @State subBrandOffsetY: number = 10;
-  @State quoteAuthorOpacity: number = 0;
-  @State quoteAuthorOffsetY: number = 8;
+  @State splashCoverOpacity: number = 1;
+  @State splashEndPosterOpacity: number = 0;
+  @State splashShowVideo: boolean = true;
 
   private nativeBridge: HarmonyBridgeProxy = new HarmonyBridgeProxy(
     () => { this.startQrScan(); },
@@ -221,8 +205,11 @@ struct Index {
     }
   }
 
-  private applySystemTheme(isDark: boolean): void {
+  private applySystemTheme(isDark: boolean, force: boolean = false): void {
     this.isDarkTheme = isDark;
+    if (this.showSplash && !force) {
+      return;
+    }
     const bgHex = isDark ? '#141413' : '#FAF9F5';
     const contentHex = isDark ? '#ECEAE4' : '#1F1E1C';
     try {
@@ -474,31 +461,123 @@ struct Index {
     });
   }
 
-  private stopSplashCanvasLoop(): void {
-    if (this.splashFrameTimer !== -1) {
-      clearInterval(this.splashFrameTimer);
-      this.splashFrameTimer = -1;
+  private clearSplashTimers(): void {
+    if (this.splashCoverTimer !== -1) {
+      clearTimeout(this.splashCoverTimer);
+      this.splashCoverTimer = -1;
+    }
+    if (this.splashStartWatchdog !== -1) {
+      clearTimeout(this.splashStartWatchdog);
+      this.splashStartWatchdog = -1;
+    }
+    if (this.splashFallbackTimer !== -1) {
+      clearTimeout(this.splashFallbackTimer);
+      this.splashFallbackTimer = -1;
+    }
+    if (this.splashDetachTimer !== -1) {
+      clearTimeout(this.splashDetachTimer);
+      this.splashDetachTimer = -1;
     }
   }
 
-  private startSplashCanvasLoop(): void {
-    this.stopSplashCanvasLoop();
+  private stopSplashVideoSafely(): void {
     try {
-      this.splashRenderer.ensureBatonLoaded(this.getAbilityContext());
+      this.splashVideoController.stop();
     } catch {
-      // Fallback vector baton will render seamlessly if host context is unavailable.
+      // Ignore video stop failures during teardown.
     }
-    if (this.splashStartMs === 0) {
-      this.splashStartMs = Date.now();
+  }
+
+  private onSplashVideoStart(): void {
+    if (this.splashVideoStarted || this.splashDismissed) {
+      return;
     }
-    this.splashRenderer.drawFrame(this.splashCanvasCtx, Date.now() - this.splashStartMs);
-    this.splashFrameTimer = setInterval(() => {
-      if (!this.showSplash) {
-        this.stopSplashCanvasLoop();
-        return;
+    this.splashVideoStarted = true;
+    if (this.splashStartWatchdog !== -1) {
+      clearTimeout(this.splashStartWatchdog);
+      this.splashStartWatchdog = -1;
+    }
+    // Wait one frame (~35ms) before revealing the video surface so hardware decoder init never flashes black.
+    // Frames 0..7 (~120ms) are pure #FAF5F0, making the handoff optically seamless.
+    this.splashCoverTimer = setTimeout(() => {
+      this.splashCoverTimer = -1;
+      this.splashCoverOpacity = 0;
+    }, 35);
+  }
+
+  private onSplashVideoFinish(): void {
+    if (this.splashVideoFinished) {
+      return;
+    }
+    this.splashVideoFinished = true;
+    if (this.splashStartWatchdog !== -1) {
+      clearTimeout(this.splashStartWatchdog);
+      this.splashStartWatchdog = -1;
+    }
+    // Anchor the pixel-identical final frame before detaching the hardware Video surface
+    // so the subsequent opacity/scale fade-out runs smoothly on a pure ArkUI Image layer.
+    this.splashCoverOpacity = 0;
+    this.splashEndPosterOpacity = 1;
+    this.splashDetachTimer = setTimeout(() => {
+      this.splashDetachTimer = -1;
+      this.stopSplashVideoSafely();
+      this.splashShowVideo = false;
+      this.splashMinDone = true;
+      if (this.activeProfile === null) {
+        this.splashPageReady = true;
       }
-      this.splashRenderer.drawFrame(this.splashCanvasCtx, Date.now() - this.splashStartMs);
-    }, 16);
+      this.tryDismissSplash();
+    }, 48);
+  }
+
+  private onSplashVideoError(): void {
+    if (this.splashVideoFinished || this.splashDismissed) {
+      return;
+    }
+    this.splashVideoFinished = true;
+    if (this.splashStartWatchdog !== -1) {
+      clearTimeout(this.splashStartWatchdog);
+      this.splashStartWatchdog = -1;
+    }
+    this.stopSplashVideoSafely();
+    this.splashShowVideo = false;
+    this.splashCoverOpacity = 0;
+    try {
+      this.getUIContext().animateTo({
+        duration: 320,
+        curve: Curve.EaseOut
+      }, () => {
+        this.splashEndPosterOpacity = 1;
+      });
+    } catch {
+      this.splashEndPosterOpacity = 1;
+    }
+    this.splashDetachTimer = setTimeout(() => {
+      this.splashDetachTimer = -1;
+      this.splashMinDone = true;
+      if (this.activeProfile === null) {
+        this.splashPageReady = true;
+      }
+      this.tryDismissSplash();
+    }, 1250);
+  }
+
+  private performSplashFadeOut(): void {
+    this.applySystemTheme(this.isDarkTheme, true);
+    try {
+      this.getUIContext().animateTo({
+        duration: 420,
+        curve: Curve.FastOutSlowIn,
+        onFinish: () => {
+          this.showSplash = false;
+        }
+      }, () => {
+        this.splashOpacity = 0;
+        this.splashScale = 1.035;
+      });
+    } catch {
+      this.showSplash = false;
+    }
   }
 
   private tryDismissSplash(): void {
@@ -506,135 +585,46 @@ struct Index {
       return;
     }
     this.splashDismissed = true;
-    try {
-      this.getUIContext().animateTo({
-        duration: 420,
-        curve: Curve.FastOutSlowIn,
-        onFinish: () => {
-          this.stopSplashCanvasLoop();
-          this.splashRenderer.release();
-          this.showSplash = false;
-        }
-      }, () => {
-        this.splashOpacity = 0;
-        this.splashScale = 1.045;
-      });
-    } catch {
-      this.stopSplashCanvasLoop();
-      this.splashRenderer.release();
-      this.showSplash = false;
-    }
-  }
-
-  private revealSplashLetter(index: number): void {
-    try {
-      this.getUIContext().animateTo({
-        duration: 440,
-        curve: Curve.Friction
-      }, () => {
-        if (index === 0) { this.chOp0 = 1; this.chY0 = 0; }
-        else if (index === 1) { this.chOp1 = 1; this.chY1 = 0; }
-        else if (index === 2) { this.chOp2 = 1; this.chY2 = 0; }
-        else if (index === 3) { this.chOp3 = 1; this.chY3 = 0; }
-        else if (index === 4) { this.chOp4 = 1; this.chY4 = 0; }
-        else if (index === 5) { this.chOp5 = 1; this.chY5 = 0; }
-      });
-    } catch {
-      this.chOp0 = 1; this.chOp1 = 1; this.chOp2 = 1; this.chOp3 = 1; this.chOp4 = 1; this.chOp5 = 1;
-      this.chY0 = 0; this.chY1 = 0; this.chY2 = 0; this.chY3 = 0; this.chY4 = 0; this.chY5 = 0;
+    this.clearSplashTimers();
+    this.splashCoverOpacity = 0;
+    this.splashEndPosterOpacity = 1;
+    if (this.splashShowVideo) {
+      this.stopSplashVideoSafely();
+      this.splashShowVideo = false;
+      setTimeout(() => {
+        this.performSplashFadeOut();
+      }, 32);
+    } else {
+      this.performSplashFadeOut();
     }
   }
 
   private startLaunchSplashAnimation(): void {
-    this.splashStartMs = Date.now();
-    try {
-      this.getUIContext().animateTo({
-        duration: 460,
-        curve: Curve.EaseOut
-      }, () => {
-        this.splashCanvasOpacity = 1;
-        this.splashCanvasScale = 1;
-      });
-    } catch {
-      this.splashCanvasOpacity = 1;
-      this.splashCanvasScale = 1;
-    }
+    this.clearSplashTimers();
+    this.splashVideoStarted = false;
+    this.splashVideoFinished = false;
 
-    // Per-letter staggered serif reveal for "C a n t o r"
-    for (let i = 0; i < 6; i++) {
-      const idx: number = i;
-      setTimeout(() => {
-        this.revealSplashLetter(idx);
-      }, 480 + idx * 50);
-    }
-
-    // Terracotta accent hairline
-    setTimeout(() => {
-      try {
-        this.getUIContext().animateTo({
-          duration: 420,
-          curve: Curve.Friction
-        }, () => {
-          this.brandRuleWidth = 56;
-          this.brandRuleOpacity = 0.78;
-        });
-      } catch {
-        this.brandRuleWidth = 56;
-        this.brandRuleOpacity = 0.78;
+    // Watchdog: if video fails to start within 1.2s on an unsupported decoder, fall back to static hero frame.
+    this.splashStartWatchdog = setTimeout(() => {
+      this.splashStartWatchdog = -1;
+      if (!this.splashVideoStarted && !this.splashVideoFinished && !this.splashDismissed) {
+        this.onSplashVideoError();
       }
-    }, 760);
+    }, 1200);
 
-    // Gustav Mahler composer quote
-    setTimeout(() => {
-      try {
-        this.getUIContext().animateTo({
-          duration: 440,
-          curve: Curve.EaseOut
-        }, () => {
-          this.subBrandOpacity = 1;
-          this.subBrandOffsetY = 0;
-        });
-      } catch {
-        this.subBrandOpacity = 1;
-        this.subBrandOffsetY = 0;
-      }
-    }, 880);
-
-    // Tracked composer attribution
-    setTimeout(() => {
-      try {
-        this.getUIContext().animateTo({
-          duration: 420,
-          curve: Curve.EaseOut
-        }, () => {
-          this.quoteAuthorOpacity = 1;
-          this.quoteAuthorOffsetY = 0;
-        });
-      } catch {
-        this.quoteAuthorOpacity = 1;
-        this.quoteAuthorOffsetY = 0;
-      }
-    }, 1020);
-
-    setTimeout(() => {
-      this.splashMinDone = true;
-      if (this.activeProfile === null) {
-        this.splashPageReady = true;
-      }
-      this.tryDismissSplash();
-    }, 1780);
-
-    setTimeout(() => {
+    // Hard timeout: video is 3.10s; guarantee splash exits even if network/page load stalls.
+    this.splashFallbackTimer = setTimeout(() => {
+      this.splashFallbackTimer = -1;
       this.splashMinDone = true;
       this.splashPageReady = true;
       this.tryDismissSplash();
-    }, 3000);
+    }, 4800);
   }
 
   aboutToDisappear(): void {
     this.onPageHide();
-    this.stopSplashCanvasLoop();
-    this.splashRenderer.release();
+    this.clearSplashTimers();
+    this.stopSplashVideoSafely();
   }
 
   onPageShow(): void {
@@ -1220,110 +1210,50 @@ struct Index {
 
   @Builder
   LoomaSplashOverlay() {
-    Column() {
-      Blank().layoutWeight(0.95)
-
-      Column({ space: 14 }) {
-        Canvas(this.splashCanvasCtx)
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.splashShowVideo) {
+        Video({
+          src: $rawfile('cantor_splash_v4.mp4'),
+          previewUri: $rawfile('cantor_splash_bg.png'),
+          controller: this.splashVideoController
+        })
           .width('100%')
-          .constraintSize({ maxWidth: 368 })
-          .height(254)
-          .opacity(this.splashCanvasOpacity)
-          .scale({ x: this.splashCanvasScale, y: this.splashCanvasScale })
-          .onReady(() => {
-            this.startSplashCanvasLoop();
+          .height('100%')
+          .backgroundColor('#FAF5F0')
+          .muted(true)
+          .autoPlay(true)
+          .controls(false)
+          .loop(false)
+          .objectFit(ImageFit.Contain)
+          .onStart(() => {
+            this.onSplashVideoStart();
           })
-
-        Column({ space: 13 }) {
-          Row({ space: 8 }) {
-            Text('C')
-              .fontSize(38)
-              .fontFamily('serif')
-              .fontWeight(FontWeight.Normal)
-              .fontColor('#1F1E1C')
-              .opacity(this.chOp0)
-              .translate({ y: this.chY0 })
-            Text('a')
-              .fontSize(38)
-              .fontFamily('serif')
-              .fontWeight(FontWeight.Normal)
-              .fontColor('#1F1E1C')
-              .opacity(this.chOp1)
-              .translate({ y: this.chY1 })
-            Text('n')
-              .fontSize(38)
-              .fontFamily('serif')
-              .fontWeight(FontWeight.Normal)
-              .fontColor('#1F1E1C')
-              .opacity(this.chOp2)
-              .translate({ y: this.chY2 })
-            Text('t')
-              .fontSize(38)
-              .fontFamily('serif')
-              .fontWeight(FontWeight.Normal)
-              .fontColor('#1F1E1C')
-              .opacity(this.chOp3)
-              .translate({ y: this.chY3 })
-            Text('o')
-              .fontSize(38)
-              .fontFamily('serif')
-              .fontWeight(FontWeight.Normal)
-              .fontColor('#1F1E1C')
-              .opacity(this.chOp4)
-              .translate({ y: this.chY4 })
-            Text('r')
-              .fontSize(38)
-              .fontFamily('serif')
-              .fontWeight(FontWeight.Normal)
-              .fontColor('#1F1E1C')
-              .opacity(this.chOp5)
-              .translate({ y: this.chY5 })
-          }
-          .justifyContent(FlexAlign.Center)
-
-          Row()
-            .width(this.brandRuleWidth)
-            .height(1.5)
-            .borderRadius(1)
-            .opacity(this.brandRuleOpacity)
-            .backgroundColor('#D96843')
-
-          Column({ space: 8 }) {
-            Text('“A symphony must be like the world.”')
-              .fontSize(13.5)
-              .fontFamily('serif')
-              .fontStyle(FontStyle.Italic)
-              .fontWeight(FontWeight.Normal)
-              .fontColor('#60584E')
-              .textAlign(TextAlign.Center)
-              .opacity(this.subBrandOpacity)
-              .translate({ y: this.subBrandOffsetY })
-
-            Text('—  GUSTAV MAHLER')
-              .fontSize(9)
-              .fontWeight(FontWeight.Regular)
-              .fontColor('#9A9084')
-              .letterSpacing(2.6)
-              .textAlign(TextAlign.Center)
-              .opacity(this.quoteAuthorOpacity)
-              .translate({ y: this.quoteAuthorOffsetY })
-          }
-          .alignItems(HorizontalAlign.Center)
-          .padding({ left: 20, right: 20 })
-        }
-        .alignItems(HorizontalAlign.Center)
+          .onFinish(() => {
+            this.onSplashVideoFinish();
+          })
+          .onError(() => {
+            this.onSplashVideoError();
+          })
       }
-      .width('100%')
-      .alignItems(HorizontalAlign.Center)
 
-      Blank().layoutWeight(1.22)
+      Image($rawfile('cantor_splash_end.jpg'))
+        .width('100%')
+        .height('100%')
+        .objectFit(ImageFit.Contain)
+        .opacity(this.splashEndPosterOpacity)
+
+      if (this.splashCoverOpacity > 0) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor('#FAF5F0')
+          .opacity(this.splashCoverOpacity)
+      }
     }
     .width('100%')
     .height('100%')
-    .linearGradient({
-      angle: 162,
-      colors: [['#FEFDFB', 0.0], ['#FAF6F0', 0.56], ['#F1EAE0', 1.0]]
-    })
+    .backgroundColor('#FAF5F0')
+    .hitTestBehavior(HitTestMode.Block)
     .opacity(this.splashOpacity)
     .scale({ x: this.splashScale, y: this.splashScale })
     .onAppear(() => {

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="splash_bg">#FAF7F2</color>
+    <color name="splash_bg">#FAF5F0</color>
     <color name="brand_accent">#D97757</color>
     <color name="ink_primary">#1F1E1C</color>
     <color name="ink_muted">#7C766C</color>

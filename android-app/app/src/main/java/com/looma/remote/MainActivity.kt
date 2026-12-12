@@ -9,8 +9,10 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -20,6 +22,8 @@ import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
@@ -110,8 +114,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var welcomeOverlay: LinearLayout
     private lateinit var offlineOverlay: LinearLayout
     private lateinit var offlineMsgView: TextView
-    private lateinit var splashOverlay: LinearLayout
-    private lateinit var splashCube: SplashCubeView
+    private lateinit var splashOverlay: FrameLayout
+    private lateinit var splashTextureView: TextureView
+    private lateinit var splashEndPosterView: ImageView
+    private lateinit var splashCoverView: View
+    private var splashMediaPlayer: MediaPlayer? = null
+    private var splashSurface: Surface? = null
+    private var splashVideoStarted: Boolean = false
+    private var splashVideoFinished: Boolean = false
     private lateinit var topEscapeStrip: View
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -236,7 +246,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         lineProbeExecutor.shutdownNow()
         mainHandler.removeCallbacksAndMessages(null)
-        splashCube.stopAnimationLoop()
+        releaseSplashPlayer()
         webView.destroy()
         super.onDestroy()
     }
@@ -254,7 +264,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun buildUi() {
         rootStack = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#FAF7F2"))
+            setBackgroundColor(Color.parseColor("#FAF5F0"))
         }
 
         contentContainer = FrameLayout(this).apply {
@@ -350,7 +360,14 @@ class MainActivity : AppCompatActivity() {
             onLabel = {
                 activeProfile?.let { lineKind(it) + if (lineLatencyMs >= 0) " · $lineLatencyMs ms" else "" }.orEmpty()
             },
-            onTheme = { dark -> mainHandler.post { applySystemBars(dark, splashMode = false) } },
+            onTheme = { dark ->
+                mainHandler.post {
+                    isDarkTheme = dark
+                    if (splashDismissed) {
+                        applySystemBars(dark, splashMode = false)
+                    }
+                }
+            },
             onDownload = { url, fileName -> mainHandler.post { startNativeDownload(url, fileName) } },
             onRequestNotificationPermission = { mainHandler.post { requestNativeNotificationPermission() } },
             onGetNotificationPermission = { getNativeNotificationPermission() },
@@ -629,167 +646,208 @@ class MainActivity : AppCompatActivity() {
             || t.contains("tunnel not found")
     }
 
-    private val letterViews = mutableListOf<TextView>()
-    private lateinit var brandRuleView: View
-    private lateinit var subBrandView: TextView
-    private lateinit var quoteAuthorView: TextView
-
-    private fun createSplashOverlay(): LinearLayout {
-        val bg = GradientDrawable(
-            GradientDrawable.Orientation.TL_BR,
-            intArrayOf(
-                Color.parseColor("#FEFDFB"),
-                Color.parseColor("#FAF6F0"),
-                Color.parseColor("#F1EAE0")
-            )
-        )
-        return LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = bg
+    private fun createSplashOverlay(): FrameLayout {
+        val splashBgColor = Color.parseColor("#FAF5F0")
+        return FrameLayout(this).apply {
+            setBackgroundColor(splashBgColor)
             isClickable = true
             isFocusable = true
 
-            val stageWidth = (resources.displayMetrics.widthPixels - dp(20)).coerceAtMost(dp(368))
-            splashCube = SplashCubeView(context).apply {
-                layoutParams = LinearLayout.LayoutParams(stageWidth, dp(254)).apply {
-                    bottomMargin = dp(12)
-                }
-                alpha = 0f
-                scaleX = 0.96f
-                scaleY = 0.96f
+            splashTextureView = TextureView(context).apply {
+                isOpaque = true
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    Gravity.CENTER
+                )
             }
-            addView(splashCube)
+            addView(splashTextureView)
 
-            val lettersRow = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-            }
-            letterViews.clear()
-            val word = listOf("C", "a", "n", "t", "o", "r")
-            word.forEach { ch ->
-                val tv = TextView(context).apply {
-                    text = ch
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 38f)
-                    typeface = Typeface.SERIF
-                    setTextColor(Color.parseColor("#1F1E1C"))
-                    alpha = 0f
-                    translationY = dp(18).toFloat()
-                    setPadding(dp(4), 0, dp(4), 0)
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                val cw = v.width
+                val ch = v.height
+                if (cw > 0 && ch > 0) {
+                    val targetRatio = 9f / 16f
+                    val containerRatio = cw.toFloat() / ch.toFloat()
+                    val vw: Int
+                    val vh: Int
+                    if (containerRatio > targetRatio) {
+                        vh = ch
+                        vw = (ch * targetRatio).roundToInt()
+                    } else {
+                        vw = cw
+                        vh = (cw / targetRatio).roundToInt()
+                    }
+                    val lp = splashTextureView.layoutParams as FrameLayout.LayoutParams
+                    if (lp.width != vw || lp.height != vh) {
+                        lp.width = vw
+                        lp.height = vh
+                        lp.gravity = Gravity.CENTER
+                        splashTextureView.layoutParams = lp
+                    }
                 }
-                letterViews.add(tv)
-                lettersRow.addView(tv)
             }
-            addView(lettersRow)
 
-            brandRuleView = View(context).apply {
-                background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#D96843"))
-                    cornerRadius = dp(1).toFloat()
-                }
+            splashEndPosterView = ImageView(context).apply {
+                setImageResource(R.drawable.cantor_splash_end)
+                scaleType = ImageView.ScaleType.FIT_CENTER
                 alpha = 0f
-                scaleX = 0.04f
-                layoutParams = LinearLayout.LayoutParams(dp(56), maxOf(2, (1.5f * resources.displayMetrics.density).toInt())).apply {
-                    topMargin = dp(13)
-                    bottomMargin = dp(14)
-                }
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             }
-            addView(brandRuleView)
+            addView(splashEndPosterView)
 
-            subBrandView = TextView(context).apply {
-                text = "“A symphony must be like the world.”"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                typeface = Typeface.create(Typeface.SERIF, Typeface.ITALIC)
-                setTextColor(Color.parseColor("#60584E"))
-                gravity = Gravity.CENTER
-                setPadding(dp(20), 0, dp(20), 0)
-                alpha = 0f
-                translationY = dp(10).toFloat()
+            splashCoverView = View(context).apply {
+                setBackgroundColor(splashBgColor)
+                alpha = 1f
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
             }
-            addView(subBrandView)
-
-            quoteAuthorView = TextView(context).apply {
-                text = "—  GUSTAV MAHLER"
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
-                setTextColor(Color.parseColor("#9A9084"))
-                letterSpacing = 0.24f
-                gravity = Gravity.CENTER
-                alpha = 0f
-                translationY = dp(8).toFloat()
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    topMargin = dp(8)
-                }
-            }
-            addView(quoteAuthorView)
+            addView(splashCoverView)
         }
     }
 
-    private fun startLaunchSplash() {
-        splashCube.startAnimationLoop()
-        splashCube.animate()
-            .alpha(1f).scaleX(1f).scaleY(1f)
-            .setDuration(460L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
-
-        val friction = PathInterpolator(0.2f, 0.85f, 0.25f, 1f)
-        letterViews.forEachIndexed { idx, tv ->
-            tv.animate()
-                .alpha(1f).translationY(0f)
-                .setStartDelay(480L + idx * 50L)
-                .setDuration(440L)
-                .setInterpolator(friction)
-                .start()
+    private fun releaseSplashPlayer() {
+        runCatching {
+            splashMediaPlayer?.let { mp ->
+                if (mp.isPlaying) mp.stop()
+                mp.release()
+            }
         }
+        splashMediaPlayer = null
+        runCatching { splashSurface?.release() }
+        splashSurface = null
+    }
 
-        brandRuleView.animate()
-            .alpha(0.78f).scaleX(1f)
-            .setStartDelay(760L)
-            .setDuration(420L)
-            .setInterpolator(friction)
-            .start()
+    private fun playSplashVideoOnSurface(surfaceTexture: SurfaceTexture) {
+        if (splashDismissed || splashVideoFinished) return
+        releaseSplashPlayer()
+        val surface = Surface(surfaceTexture)
+        splashSurface = surface
+        try {
+            val afd = resources.openRawResourceFd(R.raw.cantor_splash_v4)
+            val mp = MediaPlayer()
+            splashMediaPlayer = mp
+            mp.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+            afd.close()
+            mp.setSurface(surface)
+            mp.isLooping = false
+            mp.setVolume(0f, 0f)
+            mp.setOnInfoListener { _, what, _ ->
+                if (what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
+                    splashVideoStarted = true
+                    splashCoverView.visibility = View.GONE
+                    true
+                } else {
+                    false
+                }
+            }
+            mp.setOnPreparedListener { player ->
+                if (splashDismissed || splashVideoFinished) {
+                    releaseSplashPlayer()
+                    return@setOnPreparedListener
+                }
+                player.start()
+                mainHandler.postDelayed({
+                    if (!splashDismissed && !splashVideoStarted) {
+                        splashVideoStarted = true
+                        splashCoverView.visibility = View.GONE
+                    }
+                }, 70L)
+            }
+            mp.setOnCompletionListener {
+                onSplashVideoCompleted()
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                onSplashVideoFailed()
+                true
+            }
+            mp.prepareAsync()
+        } catch (_: Throwable) {
+            onSplashVideoFailed()
+        }
+    }
 
-        subBrandView.animate()
-            .alpha(1f).translationY(0f)
-            .setStartDelay(880L)
-            .setDuration(440L)
+    private fun onSplashVideoCompleted() {
+        if (splashVideoFinished) return
+        splashVideoFinished = true
+        splashCoverView.visibility = View.GONE
+        splashEndPosterView.alpha = 1f
+        splashTextureView.visibility = View.GONE
+        releaseSplashPlayer()
+        splashMinDone = true
+        if (activeProfile == null) splashPageReady = true
+        tryDismissSplash()
+    }
+
+    private fun onSplashVideoFailed() {
+        if (splashVideoFinished || splashDismissed) return
+        splashVideoFinished = true
+        releaseSplashPlayer()
+        splashTextureView.visibility = View.GONE
+        splashCoverView.visibility = View.GONE
+        splashEndPosterView.animate()
+            .alpha(1f)
+            .setDuration(320L)
             .setInterpolator(DecelerateInterpolator())
             .start()
-
-        quoteAuthorView.animate()
-            .alpha(1f).translationY(0f)
-            .setStartDelay(1020L)
-            .setDuration(420L)
-            .setInterpolator(DecelerateInterpolator())
-            .start()
-
         mainHandler.postDelayed({
             splashMinDone = true
             if (activeProfile == null) splashPageReady = true
             tryDismissSplash()
-        }, 1780L)
+        }, 1250L)
+    }
+
+    private fun startLaunchSplash() {
+        splashVideoStarted = false
+        splashVideoFinished = false
+
+        splashTextureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                playSplashVideoOnSurface(st)
+            }
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                releaseSplashPlayer()
+                return true
+            }
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
+        if (splashTextureView.isAvailable) {
+            splashTextureView.surfaceTexture?.let { playSplashVideoOnSurface(it) }
+        }
+
+        mainHandler.postDelayed({
+            if (!splashVideoStarted && !splashVideoFinished && !splashDismissed) {
+                onSplashVideoFailed()
+            }
+        }, 1200L)
 
         mainHandler.postDelayed({
             splashMinDone = true
             splashPageReady = true
             tryDismissSplash()
-        }, 3000L)
+        }, 4800L)
     }
 
     private fun tryDismissSplash() {
         if (splashDismissed || !splashMinDone || !splashPageReady) return
         splashDismissed = true
+        splashCoverView.visibility = View.GONE
+        splashEndPosterView.alpha = 1f
+        splashTextureView.visibility = View.GONE
+        releaseSplashPlayer()
+        applySystemBars(isDarkTheme, splashMode = false)
         splashOverlay.animate()
-            .alpha(0f).scaleX(1.045f).scaleY(1.045f)
-            .setDuration(400L)
+            .alpha(0f).scaleX(1.035f).scaleY(1.035f)
+            .setDuration(420L)
             .setInterpolator(PathInterpolator(0.4f, 0f, 0.2f, 1f))
             .withEndAction {
-                splashCube.stopAnimationLoop()
                 splashOverlay.visibility = View.GONE
-                applySystemBars(isDarkTheme, splashMode = false)
             }
             .start()
     }
@@ -797,7 +855,7 @@ class MainActivity : AppCompatActivity() {
     private fun applySystemBars(dark: Boolean, splashMode: Boolean) {
         isDarkTheme = dark
         val bgHex = when {
-            splashMode -> "#FAF7F2"
+            splashMode -> "#FAF5F0"
             dark -> "#141413"
             else -> "#FAF9F5"
         }

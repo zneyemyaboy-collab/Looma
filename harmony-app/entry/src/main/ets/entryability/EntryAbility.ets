@@ -281,9 +281,9 @@ export default class EntryAbility extends UIAbility {
       });
 
       const sysBarProps: window.SystemBarProperties = {
-        statusBarColor: '#FAF7F2',
+        statusBarColor: '#FAF5F0',
         statusBarContentColor: '#1F1E1C',
-        navigationBarColor: '#FAF7F2',
+        navigationBarColor: '#FAF5F0',
         navigationBarContentColor: '#1F1E1C'
       };
       mainWindow.setWindowSystemBarProperties(sysBarProps).catch((err: BusinessError) => {
