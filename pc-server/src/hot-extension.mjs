@@ -312,7 +312,8 @@ export async function createHotExtensionServer({
       if (pathname === "/api/models" && request.method === "GET") {
         const provider = url.searchParams.get("provider") || "";
         const profileId = url.searchParams.get("profileId") || "";
-        const models = await probeHub.listModels({ provider, profileId });
+        const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+        const models = await probeHub.listModels({ provider, profileId, refresh });
         sendJson(response, 200, models);
         return;
       }
