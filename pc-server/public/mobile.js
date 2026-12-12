@@ -3421,10 +3421,10 @@ function extractVisualMediaFromTraceItem(item, threadId, fallbackText = "") {
   const type = String(item.type || "");
   if (type === "imageGeneration" || type === "ImageGeneration") {
     const saved = item.savedPath || item.saved_path || "";
-    if (saved) pushTarget(saved, { label: "生成图片" });
+    if (saved) pushTarget(saved);
   } else if (type === "imageView" || type === "ImageView") {
     const viewPath = item.path || item.file_path || item.filePath || "";
-    if (viewPath) pushTarget(viewPath, { label: "画面预览" });
+    if (viewPath) pushTarget(viewPath);
   } else if (item.result && typeof item.result === "object" && Array.isArray(item.result.content)) {
     for (const part of item.result.content) {
       if (!part || typeof part !== "object") continue;
@@ -3487,31 +3487,22 @@ function renderClaudeTraceMediaBlockHtml(mediaItems, { variant = "surface" } = {
   const isGrid = allImages && visual.length >= 2;
   const isInline = variant === "inline";
   const cards = visual.map((item) => {
-    const title = item.caption || item.name || (item.kind === "video" ? "视频" : "图片");
-    const safeName = escapeHtml(item.name || "download");
-    const safeTitle = escapeHtml(title);
+    const safeName = escapeHtml(item.name || (item.kind === "video" ? "video" : "image"));
+    const safeAlt = escapeHtml(item.name || (item.kind === "video" ? "视频" : "图片"));
     const safePrev = escapeHtml(item.previewUrl || "");
     const safeDl = escapeHtml(item.downloadUrl || item.previewUrl || "");
     if (item.kind === "video") {
       return `
-        <div class="media-card is-trace-card">
+        <div class="media-card is-trace-card is-video">
           <video class="media-video" controls playsinline preload="metadata" src="${safePrev}"></video>
-          <div class="media-footer">
-            <span class="media-name">${safeTitle}</span>
-            <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载视频</button>
-          </div>
         </div>
       `;
     }
     return `
-      <div class="media-card is-trace-card ${isGrid ? "is-compact" : ""}">
-        <button type="button" class="media-img-btn" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}" title="${safeTitle}">
-          <img class="media-img" loading="lazy" src="${safePrev}" alt="${safeTitle}" />
+      <div class="media-card is-trace-card is-image ${isGrid ? "is-compact" : ""}">
+        <button type="button" class="media-img-btn" data-lightbox-src="${safePrev}" data-lightbox-dl="${safeDl}" data-lightbox-name="${safeName}">
+          <img class="media-img" loading="lazy" src="${safePrev}" alt="${safeAlt}" />
         </button>
-        <div class="media-footer">
-          <span class="media-name">${safeTitle}</span>
-          <button type="button" class="media-dl-btn" data-dl-url="${safeDl}" data-dl-name="${safeName}">下载</button>
-        </div>
       </div>
     `;
   }).join("");
@@ -3568,7 +3559,7 @@ function buildTraceItem(item, threadId = "") {
     return {
       kind: "image",
       verb: "Image",
-      target: shortFileTarget(saved) || "生成图片",
+      target: shortFileTarget(saved),
       meta: "",
       status,
       isFail,
@@ -3584,7 +3575,7 @@ function buildTraceItem(item, threadId = "") {
     return {
       kind: "image",
       verb: "View",
-      target: shortFileTarget(viewPath) || "画面预览",
+      target: shortFileTarget(viewPath),
       meta: "",
       status: "done",
       isFail: false,
