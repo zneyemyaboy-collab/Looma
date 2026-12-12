@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import zlib, { crc32, deflateSync } from "node:zlib";
 import { decodeZstTurnCursor, readCompressedThreadPreview, readLargeThreadPreview } from "../src/providers/codex-large-preview.mjs";
 import { buildCodexExecArgs } from "../src/providers/codex-exec-runner.mjs";
-import { CodexProvider } from "../src/providers/codex-provider.mjs";
+import { CodexProvider, mergeCodexRateLimitUpdate } from "../src/providers/codex-provider.mjs";
 import { CodexThreadWriterRegistry } from "../src/providers/codex-thread-writer.mjs";
 import { readRolloutActivitySnapshot } from "../src/providers/codex-thread-activity.mjs";
 import { loadCodexThreadHistory } from "../src/providers/codex-thread-history.mjs";
@@ -2273,4 +2273,144 @@ rl.on("line", (line) => {
   env.CODEX_BIN = binV2;
   const after = await provider.listModels("default", { refresh: true });
   assert.equal(after.some((m) => m.id === "gpt-6.3-astra"), true);
+});
+
+test("mergeCodexRateLimitUpdate preserves window buckets when receiving empty premium depleted push", () => {
+  const prev = {
+    rateLimits: {
+      limitId: "codex",
+      primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1797066063 },
+      secondary: { usedPercent: 16, windowDurationMins: 10080, resetsAt: 1797652863 },
+      planType: "team",
+    },
+    rateLimitsByLimitId: {
+      codex: {
+        limitId: "codex",
+        primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 1797066063 },
+        secondary: { usedPercent: 16, windowDurationMins: 10080, resetsAt: 1797652863 },
+      },
+    },
+    accountId: "ws-old-111",
+    ordinaryUsageAllowed: true,
+  };
+  const incoming = {
+    limit_id: "premium",
+    primary: null,
+    secondary: null,
+    credits: { has_credits: false, unlimited: false, balance: null },
+    plan_type: "team",
+    rate_limit_reached_type: "workspace_member_credits_depleted",
+  };
+
+  const merged = mergeCodexRateLimitUpdate(prev, incoming, null, 1797060000);
+  assert.equal(merged.rateLimits.primary.usedPercent, 100);
+  assert.equal(merged.rateLimits.secondary.usedPercent, 16);
+  assert.equal(merged.rateLimits.rateLimitReachedType, "workspace_member_credits_depleted");
+  assert.equal(merged.ordinaryUsageAllowed, false);
+  assert.equal(merged.accountId, "ws-old-111");
+  assert.ok(merged.rateLimitsByLimitId.codex);
+  assert.ok(merged.rateLimitsByLimitId.premium);
+});
+
+test("CodexProvider detects external auth.json workspace switch, recycles idle app-server, and reloads fresh quota", async (t) => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-codex-auth-switch-"));
+  const homeDir = resolve(root, "home");
+  const codexHome = resolve(homeDir, ".codex");
+  const mockBin = resolve(root, "codex-auth-mock.mjs");
+  await mkdir(codexHome, { recursive: true });
+
+  const makeJwt = (payload) => {
+    const h = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+    const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    return `${h}.${p}.sig`;
+  };
+  const writeAuth = async ({ accountId, email = "user@example.com", token = "tok-1" }) => {
+    const idToken = makeJwt({
+      email,
+      name: "Test User",
+      "https://api.openai.com/auth": {
+        chatgpt_account_id: accountId,
+        chatgpt_user_id: "user-123",
+        chatgpt_plan_type: "team",
+      },
+    });
+    await writeFile(resolve(codexHome, "auth.json"), JSON.stringify({
+      auth_mode: "chatgpt",
+      last_refresh: new Date().toISOString(),
+      tokens: {
+        id_token: idToken,
+        access_token: token,
+        account_id: accountId,
+      },
+    }), "utf8");
+  };
+
+  await writeAuth({ accountId: "ws-exhausted-001", token: "tok-old" });
+
+  // Mock app-server snapshots auth.json ONLY at process startup (just like real codex app-server).
+  await writeFile(mockBin, `#!/usr/bin/env node
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import readline from "node:readline";
+
+const bootAuth = JSON.parse(readFileSync(resolve(process.env.CODEX_HOME, "auth.json"), "utf8"));
+const bootAccountId = bootAuth?.tokens?.account_id || "";
+const bootPid = process.pid;
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { serverInfo: { name: "mock-auth", pid: bootPid } } }) + "\\n");
+  } else if (msg.method === "account/rateLimits/read") {
+    const isFresh = bootAccountId === "ws-fresh-002";
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: {
+        ordinaryUsageAllowed: isFresh,
+        accountId: bootAccountId,
+        rateLimits: {
+          limitId: "codex",
+          primary: { usedPercent: isFresh ? 0 : 100, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 7200 },
+          secondary: { usedPercent: isFresh ? 0 : 16, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + 86400 },
+          planType: "team",
+          rateLimitReachedType: isFresh ? null : "workspace_member_credits_depleted",
+        },
+      },
+    }) + "\\n");
+  }
+});
+`, "utf8");
+
+  const env = {
+    ...process.env,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    CODEX_HOME: codexHome,
+    CODEX_BIN: mockBin,
+  };
+  const provider = new CodexProvider({ env, dataDir: root });
+  t.after(async () => {
+    await provider.close().catch(() => {});
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const before = await provider.readRateLimits("default", { refresh: true });
+  assert.equal(before.accountId, "ws-exhausted-001");
+  assert.equal(before.ordinaryUsageAllowed, false);
+  assert.equal(before.rateLimits.primary.usedPercent, 100);
+
+  // Externally switch workspace in auth.json (simulating Codex Desktop switching workspace).
+  await writeAuth({ accountId: "ws-fresh-002", token: "tok-new" });
+
+  // Even without refresh=true, listProfiles + readRateLimits must detect auth change, recycle idle client, and read new workspace quota.
+  const profiles = await provider.listProfiles();
+  assert.equal(profiles[0].account.accountId, "ws-fresh-002");
+
+  const after = await provider.readRateLimits("default", { refresh: false });
+  assert.equal(after.accountId, "ws-fresh-002");
+  assert.equal(after.ordinaryUsageAllowed, true);
+  assert.equal(after.rateLimits.primary.usedPercent, 0);
+  assert.equal(after.rateLimits.secondary.usedPercent, 0);
 });

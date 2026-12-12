@@ -42,6 +42,78 @@ const CODEX_STEER_FALLBACK_RE = /thread not found|no active turn|turn.*not.*in p
 const CODEX_ARCHIVED_RE = /\bis archived\b|codex unarchive\b/i;
 const CODEX_ALREADY_UNARCHIVED_RE = /\bnot archived\b|already unarchived|already active/i;
 const CODEX_ALREADY_ARCHIVED_RE = /already archived/i;
+const CODEX_AUTH_RETRY_RE = /\b401\b|unauthorized|token_revoked|invalid_token|invalid_grant|token expired|authentication/i;
+const CODEX_DEPLETED_REACHED_RE = /depleted|limit_reached|usage_limit|exceeded|exhausted/i;
+
+function hasRateLimitWindowBuckets(rl) {
+  if (!rl || typeof rl !== "object") return false;
+  return Boolean(
+    (rl.primary && typeof rl.primary === "object")
+    || (rl.secondary && typeof rl.secondary === "object"),
+  );
+}
+
+export function mergeCodexRateLimitUpdate(prevEntry, incomingRl, incomingByLimit = null, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!incomingRl || typeof incomingRl !== "object") return prevEntry || null;
+  const prevRl = prevEntry?.rateLimits && typeof prevEntry.rateLimits === "object"
+    ? prevEntry.rateLimits
+    : null;
+  const mergedByLimit = {
+    ...(prevEntry?.rateLimitsByLimitId && typeof prevEntry.rateLimitsByLimitId === "object"
+      ? prevEntry.rateLimitsByLimitId
+      : {}),
+    ...(incomingByLimit && typeof incomingByLimit === "object" ? incomingByLimit : {}),
+  };
+  const incomingLimitId = String(incomingRl.limitId || incomingRl.limit_id || "").trim();
+  if (incomingLimitId) {
+    mergedByLimit[incomingLimitId] = incomingRl;
+  }
+
+  const incomingHasBuckets = hasRateLimitWindowBuckets(incomingRl);
+  const prevHasBuckets = hasRateLimitWindowBuckets(prevRl);
+  const reachedType = String(
+    incomingRl.rateLimitReachedType
+    || incomingRl.rate_limit_reached_type
+    || "",
+  ).trim();
+  const isDepleted = Boolean(
+    (reachedType && CODEX_DEPLETED_REACHED_RE.test(reachedType))
+    || incomingRl.spendControlReached
+    || incomingRl.spend_control_reached,
+  );
+
+  let nextRateLimits;
+  if (!incomingHasBuckets && prevHasBuckets) {
+    nextRateLimits = {
+      ...prevRl,
+      ...(incomingRl.credits && typeof incomingRl.credits === "object" ? { credits: incomingRl.credits } : {}),
+      ...(incomingRl.planType || incomingRl.plan_type
+        ? { planType: incomingRl.planType || incomingRl.plan_type, plan_type: incomingRl.plan_type || incomingRl.planType }
+        : {}),
+      ...(reachedType ? { rateLimitReachedType: reachedType, rate_limit_reached_type: reachedType } : {}),
+      ...(incomingRl.spendControlReached !== undefined || incomingRl.spend_control_reached !== undefined
+        ? {
+          spendControlReached: Boolean(incomingRl.spendControlReached ?? incomingRl.spend_control_reached),
+          spend_control_reached: Boolean(incomingRl.spend_control_reached ?? incomingRl.spendControlReached),
+        }
+        : {}),
+    };
+  } else {
+    nextRateLimits = { ...incomingRl };
+  }
+
+  return {
+    rateLimits: nextRateLimits,
+    rateLimitsByLimitId: Object.keys(mergedByLimit).length ? mergedByLimit : null,
+    ordinaryUsageAllowed: isDepleted
+      ? false
+      : (typeof prevEntry?.ordinaryUsageAllowed === "boolean" ? prevEntry.ordinaryUsageAllowed : null),
+    accountId: String(prevEntry?.accountId || "").trim(),
+    rateLimitUpsell: prevEntry?.rateLimitUpsell || null,
+    updatedAt: nowSec,
+    source: "rpc-push",
+  };
+}
 
 function normalizeCodexTurnError(error, { steer = false, idleLock = false } = {}) {
   const msg = String(error?.message || error || "").trim();
@@ -155,10 +227,12 @@ export class CodexProvider {
   #dataDir;
   #profiles = [];
   #clients = new Map();
+  #clientAuthFingerprint = new Map();
   #writers = new CodexThreadWriterRegistry();
   #modelsCache = new Map();
   #modelsRefreshInFlight = new Map();
   #rateLimitsByProfile = new Map();
+  #lastDepletedRefreshAt = new Map();
   #resumedThreads = new Set();
   #dismissedRolloutCursor = new Map();
   #resolvedAskKeys = new Set();
@@ -222,8 +296,34 @@ export class CodexProvider {
     return this.#profiles;
   }
 
+  async #syncProfileAccount(profile) {
+    if (!profile?.home) return { account: profile?.account || null, authChanged: false };
+    const latestAccount = await readCodexAccount(profile.home);
+    const prevFp = String(profile.account?.authFingerprint || "");
+    const nextFp = String(latestAccount?.authFingerprint || "");
+    const prevAccountId = String(profile.account?.accountId || "");
+    const nextAccountId = String(latestAccount?.accountId || "");
+    const authChanged = prevFp !== nextFp || prevAccountId !== nextAccountId;
+    if (authChanged) {
+      const hasEnvApiKey = Boolean(String(this.#env?.OPENAI_API_KEY || "").trim());
+      profile.account = latestAccount;
+      profile.installed = Boolean(profile.exists || latestAccount.signedIn);
+      profile.needsLogin = Boolean(
+        !latestAccount.signedIn
+        && !profile.endpointHost
+        && !hasEnvApiKey
+        && (profile.managed || (profile.exists && profile.id !== "default")),
+      );
+      this.#modelsCache.delete(profile.id);
+      this.#modelsRefreshInFlight.delete(profile.id);
+      this.#rateLimitsByProfile.delete(profile.id);
+    }
+    return { account: latestAccount, authChanged };
+  }
+
   async listProfiles() {
     if (!this.#profiles.length) await this.refreshProfiles();
+    await Promise.all(this.#profiles.map((profile) => this.#syncProfileAccount(profile).catch(() => null)));
     return this.#profiles.map((profile) => ({
       ...profile,
       online: Boolean(this.#clients.get(profile.id)?.isConnected),
@@ -243,6 +343,7 @@ export class CodexProvider {
     const existing = this.#clients.get(profileId);
     if (existing) return existing;
     const profile = await this.#getProfile(profileId);
+    const authFp = String(profile.account?.authFingerprint || "");
     const client = new CodexAppServerClient({
       codexHome: profile.home,
       env: this.#env,
@@ -250,6 +351,10 @@ export class CodexProvider {
     client.on("notification", (msg) => this.#handleNotification(profileId, msg));
     client.on("serverRequest", (msg) => this.#handleServerRequest(profileId, msg));
     client.on("exit", (info) => {
+      if (this.#clients.get(profileId) === client) {
+        this.#clients.delete(profileId);
+        this.#clientAuthFingerprint.delete(profileId);
+      }
       this.#resumedThreads.forEach((key) => {
         if (key.startsWith(`${profileId}:`)) this.#resumedThreads.delete(key);
       });
@@ -261,6 +366,7 @@ export class CodexProvider {
       });
     });
     this.#clients.set(profileId, client);
+    this.#clientAuthFingerprint.set(profileId, authFp);
     return client;
   }
 
@@ -298,12 +404,20 @@ export class CodexProvider {
       const rl = params?.rateLimits || params?.rate_limits || params;
       const byLimit = params?.rateLimitsByLimitId || params?.rate_limits_by_limit_id || null;
       if (rl && typeof rl === "object") {
-        this.#rateLimitsByProfile.set(profileId, {
-          rateLimits: rl,
-          rateLimitsByLimitId: byLimit && typeof byLimit === "object" ? byLimit : null,
-          updatedAt: Math.floor(Date.now() / 1000),
-          source: "rpc-push",
-        });
+        const prev = this.#rateLimitsByProfile.get(profileId) || null;
+        const merged = mergeCodexRateLimitUpdate(prev, rl, byLimit, Math.floor(Date.now() / 1000));
+        if (merged) {
+          this.#rateLimitsByProfile.set(profileId, merged);
+        }
+        const reachedType = String(rl.rateLimitReachedType || rl.rate_limit_reached_type || "").trim();
+        if (reachedType && CODEX_DEPLETED_REACHED_RE.test(reachedType)) {
+          const nowMs = Date.now();
+          const lastAt = this.#lastDepletedRefreshAt.get(profileId) || 0;
+          if (nowMs - lastAt >= 5_000) {
+            this.#lastDepletedRefreshAt.set(profileId, nowMs);
+            void this.readRateLimits(profileId, { refresh: true, timeoutMs: 4_000 }).catch(() => null);
+          }
+        }
       }
     }
 
@@ -461,23 +575,49 @@ export class CodexProvider {
   }
 
   async #maybeRecycleStaleClient(profileId = "default") {
+    if (!this.#profiles.length) await this.refreshProfiles();
+    const rawProfile = this.#profiles.find((item) => item.id === profileId) || null;
+    const synced = rawProfile
+      ? await this.#syncProfileAccount(rawProfile).catch(() => ({ account: rawProfile.account, authChanged: false }))
+      : { account: null, authChanged: false };
+
     const existing = this.#clients.get(profileId);
-    if (!existing) return false;
+    if (!existing) {
+      return { recycled: false, authChanged: Boolean(synced.authChanged) };
+    }
+
     const latestExecutable = String(appServerExecutable(this.#env) || "").trim();
     const currentExecutable = String(existing.executable || "").trim();
-    if (!latestExecutable || !currentExecutable) return false;
-    const isSame = process.platform === "win32"
-      ? latestExecutable.toLowerCase() === currentExecutable.toLowerCase()
-      : latestExecutable === currentExecutable;
-    if (isSame) return false;
-    if (this.#writers.hasAnyActive()) return false;
+    const execChanged = Boolean(
+      latestExecutable
+      && currentExecutable
+      && (process.platform === "win32"
+        ? latestExecutable.toLowerCase() !== currentExecutable.toLowerCase()
+        : latestExecutable !== currentExecutable),
+    );
+    const recordedFp = this.#clientAuthFingerprint.get(profileId);
+    const currentFp = String(synced.account?.authFingerprint || "");
+    const clientAuthChanged = Boolean(
+      recordedFp !== undefined && recordedFp !== currentFp,
+    );
+    const authChanged = Boolean(synced.authChanged || clientAuthChanged);
+
+    if (!execChanged && !clientAuthChanged) {
+      return { recycled: false, authChanged };
+    }
+    if (this.#writers.hasAnyActive()) {
+      return { recycled: false, authChanged, busy: true };
+    }
     this.#clients.delete(profileId);
+    this.#clientAuthFingerprint.delete(profileId);
     this.#modelsCache.delete(profileId);
+    this.#modelsRefreshInFlight.delete(profileId);
+    this.#rateLimitsByProfile.delete(profileId);
     this.#resumedThreads.forEach((key) => {
       if (key.startsWith(`${profileId}:`)) this.#resumedThreads.delete(key);
     });
     await existing.close().catch(() => {});
-    return true;
+    return { recycled: true, authChanged, execChanged };
   }
 
   #refreshModelsForProfile(profileId = "default") {
@@ -549,48 +689,82 @@ export class CodexProvider {
   }
 
   async readRateLimits(profileId = "default", { refresh = false, timeoutMs = 3_000 } = {}) {
-    if (!refresh) {
+    const recycleState = await this.#maybeRecycleStaleClient(profileId).catch(() => ({ recycled: false, authChanged: false }));
+    const authInvalidated = Boolean(recycleState?.recycled || recycleState?.authChanged);
+    const effectiveRefresh = Boolean(refresh || authInvalidated);
+
+    if (!effectiveRefresh) {
       const cached = this.#rateLimitsByProfile.get(profileId);
       if (cached) return cached;
     }
 
     const existingClient = this.#clients.get(profileId);
-    const shouldQuery = Boolean(existingClient?.isConnected || refresh);
+    const shouldQuery = Boolean(existingClient?.isConnected || effectiveRefresh);
     if (!shouldQuery) return null;
 
     const profile = await this.#getProfile(profileId).catch(() => null);
     if (!profile?.installed) return null;
     if (profile.endpointHost && !profile.modelProvider?.includes("openai") && profile.modelProvider) {
       // Custom third-party endpoints usually do not expose ChatGPT rate limits.
-      if (!existingClient?.isConnected && !refresh) return null;
+      if (!existingClient?.isConnected && !effectiveRefresh) return null;
     }
 
-    let timer;
-    try {
-      const client = existingClient || await this.#getClient(profileId);
-      const res = await Promise.race([
-        client.request("account/rateLimits/read", {}),
-        new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error("Codex rateLimits read timeout")), timeoutMs);
-          timer.unref?.();
-        }),
-      ]);
-      const rateLimits = res?.rateLimits || res?.rate_limits || null;
-      const byLimit = res?.rateLimitsByLimitId || res?.rate_limits_by_limit_id || null;
-      if (!rateLimits || typeof rateLimits !== "object") return null;
-      const entry = {
-        rateLimits,
-        rateLimitsByLimitId: byLimit && typeof byLimit === "object" ? byLimit : null,
-        updatedAt: Math.floor(Date.now() / 1000),
-        source: "rpc",
-      };
-      this.#rateLimitsByProfile.set(profileId, entry);
-      return entry;
-    } catch {
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
+    const queryOnce = async (allowRetry) => {
+      let timer;
+      try {
+        const client = this.#clients.get(profileId) || await this.#getClient(profileId);
+        const res = await Promise.race([
+          client.request("account/rateLimits/read", {}),
+          new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error("Codex rateLimits read timeout")), timeoutMs);
+            timer.unref?.();
+          }),
+        ]);
+        const rateLimits = res?.rateLimits || res?.rate_limits || null;
+        const byLimit = res?.rateLimitsByLimitId || res?.rate_limits_by_limit_id || null;
+        const ordinaryUsageAllowed = typeof res?.ordinaryUsageAllowed === "boolean"
+          ? res.ordinaryUsageAllowed
+          : (typeof res?.ordinary_usage_allowed === "boolean" ? res.ordinary_usage_allowed : null);
+        const accountId = String(res?.accountId || res?.account_id || profile.account?.accountId || "").trim();
+        const rateLimitUpsell = res?.rateLimitUpsell || res?.rate_limit_upsell || null;
+        if (!rateLimits && (!byLimit || typeof byLimit !== "object") && ordinaryUsageAllowed !== false) {
+          return null;
+        }
+        // If this running app-server refreshed its own OAuth token during the request
+        // (same workspace accountId), sync our recorded fingerprint so we don't falsely recycle it.
+        if (profile.home && this.#clients.get(profileId) === client) {
+          const postAccount = await readCodexAccount(profile.home).catch(() => null);
+          const curAccountId = String(profile.account?.accountId || "");
+          if (postAccount?.authFingerprint && (!curAccountId || postAccount.accountId === curAccountId)) {
+            this.#clientAuthFingerprint.set(profileId, postAccount.authFingerprint);
+            profile.account = postAccount;
+          }
+        }
+        const entry = {
+          rateLimits: rateLimits && typeof rateLimits === "object" ? rateLimits : {},
+          rateLimitsByLimitId: byLimit && typeof byLimit === "object" ? byLimit : null,
+          ordinaryUsageAllowed,
+          accountId,
+          rateLimitUpsell,
+          updatedAt: Math.floor(Date.now() / 1000),
+          source: "rpc",
+        };
+        this.#rateLimitsByProfile.set(profileId, entry);
+        return entry;
+      } catch (error) {
+        const msg = String(error?.message || error || "");
+        if (allowRetry && CODEX_AUTH_RETRY_RE.test(msg) && !this.#writers.hasAnyActive()) {
+          await this.closeProfile(profileId).catch(() => {});
+          await this.refreshProfiles().catch(() => {});
+          return queryOnce(false);
+        }
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    return queryOnce(true);
   }
 
   async listModels(profileId = "default", { refresh = false } = {}) {
@@ -964,6 +1138,7 @@ export class CodexProvider {
       return { thread, turn };
     }
 
+    await this.#maybeRecycleStaleClient(profileId).catch(() => null);
     const client = await this.#getClient(profileId);
     const policy = codexExecutionPolicy(permissionMode);
     const created = await client.request("thread/start", {
@@ -1100,6 +1275,9 @@ export class CodexProvider {
       };
     }
 
+    if (!inMemoryActive) {
+      await this.#maybeRecycleStaleClient(profileId).catch(() => null);
+    }
     const client = await this.#getClient(profileId);
     const policy = codexExecutionPolicy(permissionMode);
     const input = buildCodexInputItems(text, images);
@@ -1411,6 +1589,10 @@ export class CodexProvider {
       this.#modelsCache.delete(profileId);
       this.#rateLimitsByProfile.delete(profileId);
       await this.refreshProfiles();
+      const updatedProfile = this.#profiles.find((item) => item.id === profileId);
+      if (updatedProfile?.account?.authFingerprint && this.#clients.has(profileId)) {
+        this.#clientAuthFingerprint.set(profileId, updatedProfile.account.authFingerprint);
+      }
       return { ok: true, provider: "codex", profileId, mode: "refresh" };
     }
 
@@ -1576,6 +1758,7 @@ export class CodexProvider {
     this.#modelsCache.delete(profileId);
     this.#modelsRefreshInFlight.delete(profileId);
     this.#rateLimitsByProfile.delete(profileId);
+    this.#clientAuthFingerprint.delete(profileId);
     const client = this.#clients.get(profileId);
     if (client) {
       this.#clients.delete(profileId);
@@ -1589,5 +1772,6 @@ export class CodexProvider {
       await client.close();
     }
     this.#clients.clear();
+    this.#clientAuthFingerprint.clear();
   }
 }

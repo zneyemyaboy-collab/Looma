@@ -1123,13 +1123,23 @@ async function refreshQuotas({ force = false } = {}) {
     const prevByKey = new Map(
       (state.quotas || []).map((q) => [`${q.provider}:${q.profileId || "default"}`, q]),
     );
-    const hasQuotaData = (q) => Boolean(q && ((Array.isArray(q.buckets) && q.buckets.length > 0) || q.credits));
+    const hasQuotaData = (q) => Boolean(
+      q && (
+        (Array.isArray(q.buckets) && q.buckets.length > 0)
+        || q.credits
+        || q.statusTone === "exhausted"
+        || Boolean(String(q.summaryText || "").trim())
+      ),
+    );
     state.quotas = list
       .filter((q) => ALLOWED_PROVIDERS.has(q.provider))
       .map((q) => {
         if (hasQuotaData(q)) return q;
         const prev = prevByKey.get(`${q.provider}:${q.profileId || "default"}`)
           || (state.quotas || []).find((item) => item.provider === q.provider && hasQuotaData(item));
+        if (prev && q?.workspaceId && prev.workspaceId && q.workspaceId !== prev.workspaceId) {
+          return q;
+        }
         return prev || q;
       });
     state.quotasUpdatedAt = Number(data?.updatedAt || Math.floor(Date.now() / 1000));
@@ -1149,6 +1159,7 @@ function renderQuotaTrigger() {
   for (const q of state.quotas) {
     const rem = q?.primary?.remainingPercent;
     if (typeof rem === "number" && Number.isFinite(rem)) percents.push(rem);
+    if (q?.statusTone === "exhausted") percents.push(0);
     if (q?.provider === "deepseek" && q?.statusTone === "low") hasLowBalance = true;
   }
   if (btn && dot) {
@@ -1176,8 +1187,14 @@ function renderQuotaTrigger() {
     let tone = "";
     if (curQ?.credits?.formatted) {
       labelText = String(curQ.credits.formatted).trim();
-      if (curQ.statusTone === "low") tone = "is-low";
+      if (curQ.statusTone === "low" || curQ.statusTone === "exhausted") tone = "is-low";
       else if (curQ.statusTone === "warn") tone = "is-warn";
+    } else if (curQ?.statusTone === "exhausted") {
+      const rem = typeof curQ?.primary?.remainingPercent === "number" && Number.isFinite(curQ.primary.remainingPercent)
+        ? Math.round(curQ.primary.remainingPercent)
+        : null;
+      labelText = rem === 0 ? "0%" : "耗尽";
+      tone = "is-low";
     } else if (typeof curQ?.primary?.remainingPercent === "number" && Number.isFinite(curQ.primary.remainingPercent)) {
       const rem = Math.round(curQ.primary.remainingPercent);
       labelText = `${rem}%`;
@@ -1217,7 +1234,10 @@ function renderQuotaSheet() {
   const orderedProviders = ["codex", "antigravity", "deepseek"];
   const cards = orderedProviders.map((prov) => {
     const q = state.quotas.find((item) => item.provider === prov);
-    if (!q || (!q.buckets?.length && !q.credits)) {
+    const hasCardData = Boolean(
+      q && (q.buckets?.length || q.credits || q.statusTone === "exhausted" || q.statusDetail),
+    );
+    if (!hasCardData) {
       const prof = state.profiles.find((p) => p.provider === prov);
       const statusText = prof?.online ? "本机 CLI 已接入（暂无余额快照）" : "未检测到额度信息";
       return `
@@ -1259,13 +1279,19 @@ function renderQuotaSheet() {
         </div>
       `;
     }).join("");
+    const wsShort = q.workspaceId ? String(q.workspaceId).trim().slice(0, 6) : "";
+    const planBadgeText = [q.planLabel, wsShort ? `WS ${wsShort}` : ""].filter(Boolean).join(" · ");
+    const depletedBannerHtml = q.statusTone === "exhausted" && (q.statusDetail || !buckets.length)
+      ? `<div class="quota-reset-line is-low">${escapeHtml(q.statusDetail || "当前工作空间额度已耗尽")}</div>`
+      : "";
     return `
       <div class="quota-card">
         <div class="quota-card-head">
           <span class="quota-provider"><span class="brand-badge">${brandIconHtml(prov, "is-lg")}</span><span>${escapeHtml(providerName(prov))}</span></span>
-          ${q.planLabel ? `<span class="quota-plan">${escapeHtml(q.planLabel)}</span>` : ""}
+          ${planBadgeText ? `<span class="quota-plan">${escapeHtml(planBadgeText)}</span>` : ""}
         </div>
-        ${bucketHtml || `<div class="quota-reset-line">${escapeHtml(q.summaryText || "状态正常")}</div>`}
+        ${bucketHtml || (!depletedBannerHtml ? `<div class="quota-reset-line">${escapeHtml(q.summaryText || "状态正常")}</div>` : "")}
+        ${depletedBannerHtml}
       </div>
     `;
   });

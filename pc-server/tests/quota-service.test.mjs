@@ -897,3 +897,162 @@ test("QuotaService keeps last-known-good Antigravity CLI quota on transient fail
   assert.equal(r3.byKey["antigravity:desktop"].source, "agy-cli");
   assert.equal(r3.byKey["antigravity:desktop"].windows.fiveHour.remainingPercent, 82);
 });
+
+test("QuotaService filters Codex rollout by workspace accountId, picks latest event timestamp over mtime, and marks workspace depletion as exhausted", async (t) => {
+  const root = await mkdtemp(join(os.tmpdir(), "ac-quota-codex-ws-"));
+  t.after(() => rm(root, { force: true, recursive: true }));
+
+  const codexHome = join(root, ".codex");
+  const sessionsDir = join(codexHome, "sessions", "2026", "12", "12");
+  await mkdir(sessionsDir, { recursive: true });
+
+  const nowSec = 1797059100; // 15:05 UTC+8
+  const staleSnapSec = nowSec - 5 * 3600; // 10:05 UTC+8 (older event, expired 5h reset)
+  const depletedSec = nowSec - 600; // 14:55 UTC+8 (newer event, exhausted)
+
+  // File A: older session touched later (newer mtime) with stale 09:42 snapshot
+  const fileStaleTouchedLate = join(sessionsDir, "rollout-stale-touched.jsonl");
+  await writeFile(fileStaleTouchedLate, [
+    JSON.stringify({ type: "session_meta", payload: { id: "s-stale", creator_account_id: "ws-old-746" } }),
+    JSON.stringify({
+      timestamp: new Date(staleSnapSec * 1000).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        rate_limits: {
+          limit_id: "codex",
+          plan_type: "team",
+          primary: { used_percent: 0, window_minutes: 300, resets_at: nowSec - 1200 },
+          secondary: { used_percent: 51, window_minutes: 10080, resets_at: nowSec + 86400 },
+        },
+      },
+    }),
+  ].join("\n") + "\n", "utf8");
+
+  // File B: truly newer depleted session with buckets followed by empty premium depleted event
+  const fileDepleted = join(sessionsDir, "rollout-depleted.jsonl");
+  await writeFile(fileDepleted, [
+    JSON.stringify({ type: "session_meta", payload: { id: "s-dep", creator_account_id: "ws-old-746" } }),
+    JSON.stringify({
+      timestamp: new Date((depletedSec - 1) * 1000).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        rate_limits: {
+          limit_id: "codex",
+          plan_type: "team",
+          primary: { used_percent: 100, window_minutes: 300, resets_at: nowSec + 7000 },
+          secondary: { used_percent: 16, window_minutes: 10080, resets_at: nowSec + 500000 },
+        },
+      },
+    }),
+    JSON.stringify({
+      timestamp: new Date(depletedSec * 1000).toISOString(),
+      type: "event_msg",
+      payload: {
+        type: "token_count",
+        rate_limits: {
+          limit_id: "premium",
+          primary: null,
+          secondary: null,
+          credits: { has_credits: false, unlimited: false, balance: null },
+          plan_type: "team",
+          rate_limit_reached_type: "workspace_member_credits_depleted",
+        },
+      },
+    }),
+  ].join("\n") + "\n", "utf8");
+
+  // Make the stale file have a newer mtime (reproducing Codex Desktop touching an old thread)
+  await utimes(fileDepleted, new Date((nowSec - 500) * 1000), new Date((nowSec - 500) * 1000));
+  await utimes(fileStaleTouchedLate, new Date((nowSec - 100) * 1000), new Date((nowSec - 100) * 1000));
+
+  let nowMs = nowSec * 1000;
+  let rpcMode = "none";
+  let rpcCalls = 0;
+  const svc = new QuotaService({
+    homeDir: root,
+    cockpitDir: join(root, "no-cockpit"),
+    ttlMs: 30_000,
+    nowFn: () => nowMs,
+    codexQuotaReader: async (_profile, { refresh }) => {
+      rpcCalls += 1;
+      if (rpcMode === "empty-depleted") {
+        return {
+          ordinaryUsageAllowed: false,
+          accountId: "ws-old-746",
+          rateLimits: {
+            limitId: "premium",
+            primary: null,
+            secondary: null,
+            planType: "team",
+            rateLimitReachedType: "workspace_member_credits_depleted",
+          },
+          updatedAt: nowSec,
+          source: "rpc",
+        };
+      }
+      if (rpcMode === "new-workspace" && refresh) {
+        return {
+          ordinaryUsageAllowed: true,
+          accountId: "ws-new-9a4",
+          rateLimits: {
+            limitId: "codex",
+            primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: nowSec + 18000 },
+            secondary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: nowSec + 604800 },
+            planType: "team",
+          },
+          updatedAt: nowSec,
+          source: "rpc",
+        };
+      }
+      return null;
+    },
+  });
+
+  // 1) Old workspace rollout fallback must pick newer event (fileDepleted) and merge buckets + depleted status
+  const oldProfile = {
+    id: "default",
+    provider: "codex",
+    installed: true,
+    home: codexHome,
+    account: { email: "user@example.com", accountId: "ws-old-746", authFingerprint: "fp-old" },
+  };
+  const rOld = await svc.collectAll([oldProfile], { refresh: true });
+  const qOld = rOld.byKey["codex:default"];
+  assert.equal(qOld.statusTone, "exhausted");
+  assert.equal(qOld.summaryText, "耗尽");
+  assert.match(qOld.statusDetail, /工作空间额度已耗尽/);
+  assert.equal(qOld.workspaceId, "ws-old-746");
+  assert.equal(qOld.windows.fiveHour.remainingPercent, 0);
+  assert.equal(qOld.windows.weekly.remainingPercent, 84);
+
+  // 2) Empty-bucket workspace depletion via RPC must still produce statusTone="exhausted" (never "unknown")
+  rpcMode = "empty-depleted";
+  const rDep = await svc.collectAll([oldProfile], { refresh: true });
+  assert.equal(rDep.byKey["codex:default"].statusTone, "exhausted");
+  assert.equal(rDep.byKey["codex:default"].summaryText, "耗尽");
+  assert.match(rDep.byKey["codex:default"].statusDetail, /工作空间额度已耗尽/);
+
+  // 3) Switching workspace changes authFingerprint/accountId -> bypasses 30s TTL immediately and passes refresh=true
+  rpcMode = "new-workspace";
+  nowMs += 2_000; // well within 30s TTL
+  const newProfile = {
+    ...oldProfile,
+    account: { email: "user@example.com", accountId: "ws-new-9a4", authFingerprint: "fp-new" },
+  };
+  const rNew = await svc.collectAll([newProfile], { refresh: false });
+  const qNew = rNew.byKey["codex:default"];
+  assert.equal(qNew.workspaceId, "ws-new-9a4");
+  assert.equal(qNew.statusTone, "ok");
+  assert.equal(qNew.summaryText, "余 100%");
+  assert.equal(qNew.windows.fiveHour.remainingPercent, 100);
+  assert.equal(qNew.windows.weekly.remainingPercent, 100);
+
+  // 4) Even if RPC fails on the new workspace, rollout fallback must ignore old workspace's rollouts
+  rpcMode = "none";
+  const rNewFallback = await svc.collectAll([newProfile], { refresh: true });
+  assert.equal(rNewFallback.byKey["codex:default"].buckets.length, 0);
+  assert.equal(rNewFallback.byKey["codex:default"].workspaceId, "ws-new-9a4");
+  assert.ok(rpcCalls >= 4);
+});

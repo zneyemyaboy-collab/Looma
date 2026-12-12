@@ -3047,6 +3047,11 @@ button, input, textarea, select {
   color: var(--text-muted);
 }
 
+.quota-reset-line.is-low {
+  color: var(--status-wait);
+  font-weight: 500;
+}
+
 .quota-amount-row {
   display: flex;
   align-items: baseline;
