@@ -158,6 +158,10 @@ async function pathExists(filePath) {
   }
 }
 
+function isVersionedWindowsStoreCodexPath(filePath) {
+  return /[\\/]WindowsApps[\\/]OpenAI\.Codex_[^\\/]+[\\/]/i.test(String(filePath || "").trim());
+}
+
 export function resolveExecutable({
   envVar = "",
   candidates = [],
@@ -175,7 +179,34 @@ export function resolveExecutable({
       platform,
       strictExplicit: true,
     });
-    return resolvedExplicit || explicit;
+    if (resolvedExplicit) {
+      if (
+        normalizePlatform(platform) === "win32"
+        && envVar === "CODEX_BIN"
+        && isVersionedWindowsStoreCodexPath(resolvedExplicit)
+      ) {
+        const storeCandidates = candidates.filter((candidate) => isVersionedWindowsStoreCodexPath(candidate));
+        if (storeCandidates.length) {
+          const latestStore = resolveExecutableCrossPlatform({
+            envVar: "",
+            candidates: storeCandidates,
+            binaryName: "",
+            env,
+            platform,
+          });
+          if (latestStore) return latestStore;
+        }
+      }
+      return resolvedExplicit;
+    }
+    const fallback = resolveExecutableCrossPlatform({
+      envVar: "",
+      candidates,
+      binaryName,
+      env,
+      platform,
+    });
+    return fallback || explicit;
   }
   return resolveExecutableCrossPlatform({
     envVar: "",

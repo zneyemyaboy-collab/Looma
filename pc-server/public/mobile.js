@@ -177,6 +177,7 @@ const state = {
   quotas: [],
   quotasUpdatedAt: 0,
   modelsByProvider: new Map(),
+  modelsFetchedAt: new Map(),
   workspacesInfo: null,
   selectedWsParent: "",
   pendingRequests: [],
@@ -1057,17 +1058,28 @@ async function apiPost(path, body = {}) {
 }
 
 /* 模型与额度加载 */
-async function ensureModelsLoaded(provider) {
+const MODELS_CACHE_TTL_MS = 60_000;
+
+async function ensureModelsLoaded(provider, { force = false } = {}) {
   const key = String(provider || "").trim();
   if (!key || !ALLOWED_PROVIDERS.has(key)) return [];
-  if (state.modelsByProvider.has(key)) return state.modelsByProvider.get(key);
+  const cached = state.modelsByProvider.get(key);
+  const fetchedAt = state.modelsFetchedAt.get(key) || 0;
+  if (!force && Array.isArray(cached) && cached.length && Date.now() - fetchedAt < MODELS_CACHE_TTL_MS) {
+    return cached;
+  }
   try {
-    const res = await apiGet(`/api/models?provider=${encodeURIComponent(key)}`);
+    const query = `/api/models?provider=${encodeURIComponent(key)}${force ? "&refresh=1" : ""}`;
+    const res = await apiGet(query);
     const list = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : []);
-    state.modelsByProvider.set(key, list);
-    return list;
+    if (list.length || !Array.isArray(cached) || !cached.length) {
+      state.modelsByProvider.set(key, list);
+      state.modelsFetchedAt.set(key, Date.now());
+      return list;
+    }
+    return cached;
   } catch {
-    return [];
+    return Array.isArray(cached) ? cached : [];
   }
 }
 
@@ -4832,7 +4844,7 @@ async function openPickerSheet(mode) {
     }
     listEl.innerHTML = `<div class="empty-state" style="padding:20px">加载模型列表…</div>`;
     $("pickerSheetBackdrop").hidden = false;
-    const models = await ensureModelsLoaded(provider);
+    const models = await ensureModelsLoaded(provider, { force: true });
     const currentId = isChat
       ? (state.activeThread?.model || findModelEntry(provider, "")?.id || "")
       : (state.newModel || findModelEntry(provider, "")?.id || "");

@@ -376,14 +376,24 @@ internal static class LoomaHiddenHost
             UseUserSetting(env, "CLOUDFLARED_BIN");
             UseInstalledExecutable(env, "AGY_BIN", Path.Combine(local, "agy", "bin", "agy.exe"));
             UseInstalledExecutable(env, "CLOUDFLARED_BIN", Path.Combine(tools, "cloudflared.exe"));
-            if (string.IsNullOrWhiteSpace(env["CODEX_BIN"]))
+            string currentCodexBin = env["CODEX_BIN"];
+            bool isStaleOrStoreCodex = string.IsNullOrWhiteSpace(currentCodexBin)
+                || !File.Exists(currentCodexBin)
+                || Regex.IsMatch(currentCodexBin, @"[\\/]WindowsApps[\\/]OpenAI\.Codex_[^\\/]+[\\/]", RegexOptions.IgnoreCase);
+            if (isStaleOrStoreCodex)
             {
+                if (!string.IsNullOrWhiteSpace(currentCodexBin) && !File.Exists(currentCodexBin))
+                {
+                    env.Remove("CODEX_BIN");
+                }
                 try
                 {
                     string apps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps");
-                    string codex = Directory.GetDirectories(apps, "OpenAI.Codex_*").OrderByDescending(path => path, StringComparer.OrdinalIgnoreCase)
-                        .Select(path => Path.Combine(path, "app", "resources", "codex.exe")).FirstOrDefault(File.Exists);
-                    UseInstalledExecutable(env, "CODEX_BIN", codex);
+                    string codex = Directory.GetDirectories(apps, "OpenAI.Codex_*")
+                        .OrderByDescending(path => Regex.Replace(Path.GetFileName(path), @"\d+", m => m.Value.PadLeft(10, '0')), StringComparer.OrdinalIgnoreCase)
+                        .Select(path => Path.Combine(path, "app", "resources", "codex.exe"))
+                        .FirstOrDefault(File.Exists);
+                    if (!string.IsNullOrWhiteSpace(codex)) env["CODEX_BIN"] = codex;
                 }
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }

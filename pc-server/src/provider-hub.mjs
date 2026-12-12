@@ -2731,14 +2731,14 @@ export class ProviderHub {
     return result;
   }
 
-  async listModels({ provider = "", profileId = "" } = {}) {
+  async listModels({ provider = "", profileId = "", refresh = false } = {}) {
     if (provider) {
       const p = this.getProvider(provider);
       const { profiles } = await this.listProvidersAndProfiles();
       const scoped = profiles.filter((item) => item.provider === provider);
       const targetProfile = profileId || scoped.find((item) => !item.health?.disabled)?.id || scoped[0]?.id || "default";
       try {
-        const models = await p.listModels(targetProfile);
+        const models = await p.listModels(targetProfile, { refresh });
         return { data: models, provider, profileId: targetProfile };
       } catch (error) {
         void this.#recordProfileFailure(provider, targetProfile, error);
@@ -2752,7 +2752,7 @@ export class ProviderHub {
         const firstProfile = profiles.find((item) => item.provider === p.id && !item.health?.disabled)
           || profiles.find((item) => item.provider === p.id);
         if (!firstProfile?.installed && !firstProfile) return [];
-        const items = await p.listModels(firstProfile?.id || "default");
+        const items = await p.listModels(firstProfile?.id || "default", { refresh });
         return items;
       }),
     );

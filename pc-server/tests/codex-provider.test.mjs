@@ -2187,3 +2187,90 @@ test("Codex normalizer and large rollout preview strip <oai-mem-citation> and de
     await rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("resolveExecutable falls back when CODEX_BIN is stale and prefers newer WindowsApps package", async () => {
+  const { resolveExecutable } = await import("../src/providers/profile-discovery.mjs");
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-codex-bin-resolve-"));
+  try {
+    const oldStoreBin = resolve(root, "WindowsApps", "OpenAI.Codex_26.1201.5006.0_x64__test", "app", "resources", "codex.exe");
+    const newStoreBin = resolve(root, "WindowsApps", "OpenAI.Codex_26.1209.2770.0_x64__test", "app", "resources", "codex.exe");
+    await mkdir(resolve(newStoreBin, ".."), { recursive: true });
+    await writeFile(newStoreBin, "new", "utf8");
+
+    // 1. Stale (deleted) CODEX_BIN falls back to live candidate.
+    const fromDeleted = resolveExecutable({
+      envVar: "CODEX_BIN",
+      candidates: [newStoreBin],
+      binaryName: "codex",
+      env: { CODEX_BIN: oldStoreBin },
+      platform: "win32",
+    });
+    assert.equal(fromDeleted, newStoreBin);
+
+    // 2. Existing older WindowsApps CODEX_BIN upgrades to newer WindowsApps candidate.
+    await mkdir(resolve(oldStoreBin, ".."), { recursive: true });
+    await writeFile(oldStoreBin, "old", "utf8");
+    const fromOlderStore = resolveExecutable({
+      envVar: "CODEX_BIN",
+      candidates: [newStoreBin, oldStoreBin],
+      binaryName: "codex",
+      env: { CODEX_BIN: oldStoreBin },
+      platform: "win32",
+    });
+    assert.equal(fromOlderStore, newStoreBin);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("CodexProvider recycles idle app-server client when CODEX_BIN upgrades and refreshes models", async (t) => {
+  const root = await mkdtemp(resolve(os.tmpdir(), "ac-codex-upgrade-"));
+  const homeDir = resolve(root, "home");
+  const codexHome = resolve(homeDir, ".codex");
+  const binV1 = resolve(root, "codex-v1.mjs");
+  const binV2 = resolve(root, "codex-v2.mjs");
+  await mkdir(codexHome, { recursive: true });
+
+  const makeMock = (modelId, displayName) => `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({ id: msg.id, result: { serverInfo: { name: "mock" } } }) + "\\n");
+  } else if (msg.method === "model/list") {
+    process.stdout.write(JSON.stringify({
+      id: msg.id,
+      result: {
+        data: [{ id: ${JSON.stringify(modelId)}, model: ${JSON.stringify(modelId)}, displayName: ${JSON.stringify(displayName)}, isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["medium", "high"] }],
+      },
+    }) + "\\n");
+  }
+});
+`;
+  await writeFile(binV1, makeMock("gpt-6.2-sol", "GPT-6.2-Sol"), "utf8");
+  await writeFile(binV2, makeMock("gpt-6.3-astra", "GPT-6.3-Astra"), "utf8");
+
+  const env = {
+    ...process.env,
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    CODEX_HOME: codexHome,
+    CODEX_BIN: binV1,
+  };
+  const provider = new CodexProvider({ env, dataDir: root });
+  t.after(async () => {
+    await provider.close().catch(() => {});
+    await rm(root, { recursive: true, force: true }).catch(() => {});
+  });
+
+  const before = await provider.listModels("default");
+  assert.equal(before.some((m) => m.id === "gpt-6.2-sol"), true);
+  assert.equal(before.some((m) => m.id === "gpt-6.3-astra"), false);
+
+  // Simulate Codex upgrading to a newer executable path.
+  env.CODEX_BIN = binV2;
+  const after = await provider.listModels("default", { refresh: true });
+  assert.equal(after.some((m) => m.id === "gpt-6.3-astra"), true);
+});

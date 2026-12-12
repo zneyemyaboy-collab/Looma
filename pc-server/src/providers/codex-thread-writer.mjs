@@ -42,6 +42,10 @@ export class CodexThreadWriterRegistry {
     return this.#activeTurns.get(rawId) || null;
   }
 
+  hasAnyActive() {
+    return this.#activeTurns.size > 0;
+  }
+
   async detectExternalWriter({ rolloutPath = "", thread = null, ignorePids = [] } = {}) {
     const activeTurn = Array.isArray(thread?.turns)
       && thread.turns.some((turn) => turn?.status === "inProgress");

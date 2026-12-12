@@ -141,6 +141,7 @@ export class CodexAppServerClient extends EventEmitter {
   #platform;
   #spawnImpl;
   #executable;
+  #explicitExecutable;
   #args;
   #process = null;
   #ready = null;
@@ -163,8 +164,13 @@ export class CodexAppServerClient extends EventEmitter {
     this.#env = env;
     this.#platform = platform;
     this.#spawnImpl = spawnImpl;
-    this.#executable = executable || appServerExecutable(env);
+    this.#explicitExecutable = String(executable || "").trim();
+    this.#executable = this.#explicitExecutable || appServerExecutable(env);
     this.#args = args;
+  }
+
+  get executable() {
+    return this.#executable;
   }
 
   get isConnected() {
@@ -186,6 +192,10 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   async #start() {
+    if (!this.#explicitExecutable) {
+      const latestExecutable = appServerExecutable(this.#env);
+      if (latestExecutable) this.#executable = latestExecutable;
+    }
     const prepared = prepareCrossPlatformSpawn(
       this.#executable,
       this.#args,

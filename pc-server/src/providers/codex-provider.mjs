@@ -425,10 +425,31 @@ export class CodexProvider {
     return { ok: true };
   }
 
+  async #maybeRecycleStaleClient(profileId = "default") {
+    const existing = this.#clients.get(profileId);
+    if (!existing) return false;
+    const latestExecutable = String(appServerExecutable(this.#env) || "").trim();
+    const currentExecutable = String(existing.executable || "").trim();
+    if (!latestExecutable || !currentExecutable) return false;
+    const isSame = process.platform === "win32"
+      ? latestExecutable.toLowerCase() === currentExecutable.toLowerCase()
+      : latestExecutable === currentExecutable;
+    if (isSame) return false;
+    if (this.#writers.hasAnyActive()) return false;
+    this.#clients.delete(profileId);
+    this.#modelsCache.delete(profileId);
+    this.#resumedThreads.forEach((key) => {
+      if (key.startsWith(`${profileId}:`)) this.#resumedThreads.delete(key);
+    });
+    await existing.close().catch(() => {});
+    return true;
+  }
+
   #refreshModelsForProfile(profileId = "default") {
     let pending = this.#modelsRefreshInFlight.get(profileId);
     if (!pending) {
       pending = (async () => {
+        await this.#maybeRecycleStaleClient(profileId);
         const client = await this.#getClient(profileId);
         const result = await client.request("model/list", { limit: 100 });
         const items = (result?.data || result?.models || []).map((model) => ({
@@ -537,7 +558,11 @@ export class CodexProvider {
     }
   }
 
-  async listModels(profileId = "default") {
+  async listModels(profileId = "default", { refresh = false } = {}) {
+    if (refresh) {
+      this.#modelsCache.delete(profileId);
+      return this.#refreshModelsForProfile(profileId);
+    }
     const cached = this.#modelsCache.get(profileId);
     if (cached) {
       if (Date.now() - cached.at >= 60_000) {

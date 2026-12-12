@@ -1388,7 +1388,8 @@ export async function createAgentControlServer({
       if (pathname === "/api/models" && request.method === "GET") {
         const provider = url.searchParams.get("provider") || "";
         const profileId = url.searchParams.get("profileId") || "";
-        const models = await hub.listModels({ provider, profileId });
+        const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+        const models = await hub.listModels({ provider, profileId, refresh });
         sendJson(response, 200, models, { requestId });
         return;
       }
