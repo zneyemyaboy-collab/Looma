@@ -114,6 +114,40 @@ function applescriptQuote(value) {
   return `"${String(value || "").replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
+function isPendingCodexStatus(status) {
+  const raw = String(status || "").toLowerCase();
+  return raw === "inprogress" || raw === "running";
+}
+
+export function settleStaleCodexTurns(turns, fallbackStatus = "interrupted") {
+  if (!Array.isArray(turns) || !turns.length) return turns;
+  const settledStatus = fallbackStatus === "completed" ? "completed" : "interrupted";
+  let changed = false;
+  const nextTurns = turns.map((turn) => {
+    if (!turn || typeof turn !== "object") return turn;
+    const turnStale = isPendingCodexStatus(turn.status);
+    const items = Array.isArray(turn.items) ? turn.items : null;
+    let itemsChanged = false;
+    const nextItems = items
+      ? items.map((item) => {
+        if (item && typeof item === "object" && isPendingCodexStatus(item.status)) {
+          itemsChanged = true;
+          return { ...item, status: settledStatus };
+        }
+        return item;
+      })
+      : turn.items;
+    if (!turnStale && !itemsChanged) return turn;
+    changed = true;
+    return {
+      ...turn,
+      ...(turnStale ? { status: settledStatus } : {}),
+      ...(itemsChanged ? { items: nextItems } : {}),
+    };
+  });
+  return changed ? nextTurns : turns;
+}
+
 export class CodexProvider {
   id = "codex";
   label = "Codex";
@@ -126,6 +160,7 @@ export class CodexProvider {
   #modelsRefreshInFlight = new Map();
   #rateLimitsByProfile = new Map();
   #resumedThreads = new Set();
+  #dismissedRolloutCursor = new Map();
   #resolvedAskKeys = new Set();
   #resolvedAskSignatures = new Map();
   #recentlyEmittedAsyncAsk = new Map();
@@ -665,6 +700,54 @@ export class CodexProvider {
     return thread;
   }
 
+  #resolveRolloutLiveSnapshot(rawId, snapshot) {
+    const activeWriter = this.#writers.getActive(rawId);
+    const cursor = String(snapshot?.cursor || "");
+    const dismissedCursor = this.#dismissedRolloutCursor.get(rawId);
+    if (activeWriter) {
+      if (dismissedCursor !== undefined) this.#dismissedRolloutCursor.delete(rawId);
+      return { isLive: true, activity: snapshot?.activity || null };
+    }
+    if (dismissedCursor !== undefined && cursor && cursor !== dismissedCursor) {
+      this.#dismissedRolloutCursor.delete(rawId);
+    }
+    const suppressed = Boolean(
+      dismissedCursor !== undefined
+      && cursor
+      && cursor === dismissedCursor
+      && snapshot?.activity?.status === "running",
+    );
+    if (suppressed) {
+      return {
+        isLive: false,
+        activity: {
+          ...snapshot.activity,
+          status: "interrupted",
+          phase: "已中断",
+          text: "",
+        },
+      };
+    }
+    return {
+      isLive: Boolean(snapshot?.activity?.status === "running"),
+      activity: snapshot?.activity || null,
+    };
+  }
+
+  async #markRolloutDismissed(profile, rawId, fallbackRolloutPath = "") {
+    if (!rawId) return;
+    let rolloutPath = fallbackRolloutPath;
+    if (!rolloutPath && profile?.home) {
+      rolloutPath = readIndexedThreadById(profile.home, rawId)?.rolloutPath || "";
+    }
+    if (!rolloutPath) return;
+    const snap = await readRolloutActivitySnapshot(rolloutPath).catch(() => null);
+    const cursor = String(snap?.cursor || "");
+    if (cursor && cursor !== "0") {
+      this.#dismissedRolloutCursor.set(rawId, cursor);
+    }
+  }
+
   async listThreads(profileId, { limit = 300, includeArchived = false } = {}) {
     const profile = await this.#getProfile(profileId);
     let rows = await readIndexedThreadsAsync(profile.home, { limit, includeArchived });
@@ -686,10 +769,11 @@ export class CodexProvider {
     if (recentCandidates.length) {
       await Promise.all(recentCandidates.map(async (row) => {
         const snap = await readRolloutActivitySnapshot(row.rolloutPath).catch(() => null);
-        if (snap?.activity?.status === "running") {
+        const resolved = this.#resolveRolloutLiveSnapshot(row.id, snap);
+        if (resolved.isLive) {
           row.live = true;
-          row.livePhase = snap.activity.phase || "Codex 执行中";
-          row.liveDetail = snap.activity.text || "";
+          row.livePhase = resolved.activity?.phase || "Codex 执行中";
+          row.liveDetail = resolved.activity?.text || "";
         }
       }));
     }
@@ -740,10 +824,20 @@ export class CodexProvider {
     const activitySnapshot = (preloadedActivitySnapshot && resolvedRolloutPath === indexedRolloutPath)
       ? preloadedActivitySnapshot
       : await readRolloutActivitySnapshot(resolvedRolloutPath);
-    const isLive = Boolean(this.#writers.getActive(rawId) || activitySnapshot?.activity?.status === "running");
+    const resolvedActivity = this.#resolveRolloutLiveSnapshot(rawId, activitySnapshot);
+    const isLive = resolvedActivity.isLive;
+    const effectiveActivity = resolvedActivity.activity;
+    const hasRolloutEvidence = Boolean(resolvedRolloutPath || activitySnapshot?.activity);
+    const settledTurns = (!isLive && hasRolloutEvidence && Array.isArray(thread.turns))
+      ? settleStaleCodexTurns(
+        thread.turns,
+        effectiveActivity?.status === "completed" ? "completed" : "interrupted",
+      )
+      : thread.turns;
     const normalized = this.#normalizeThread(profile, {
       ...indexed,
       ...thread,
+      turns: settledTurns,
       archived: Boolean(indexed?.archived ?? thread?.archived),
       cwd: indexed?.cwd || thread.cwd || "",
       firstUserText: thread.firstUserText || indexed?.firstUserText || "",
@@ -751,15 +845,15 @@ export class CodexProvider {
       hasFollowUpTurns: Boolean(thread.hasFollowUpTurns || indexed?.hasFollowUpTurns),
       nativeQueuedCount: nativeQueuedTurns.length,
       live: isLive,
-      ...(isLive && activitySnapshot?.activity?.phase ? { livePhase: activitySnapshot.activity.phase } : {}),
-      ...(isLive && activitySnapshot?.activity?.text ? { liveDetail: activitySnapshot.activity.text } : {}),
+      ...(isLive && effectiveActivity?.phase ? { livePhase: effectiveActivity.phase } : {}),
+      ...(isLive && effectiveActivity?.text ? { liveDetail: effectiveActivity.text } : {}),
     });
     const queueSig = nativeQueuedTurns.map((item) => item.id).join(",");
     const baseCursor = String(activitySnapshot.cursor || "");
     const combinedCursor = queueSig ? `${baseCursor}|q=${queueSig}` : baseCursor;
     if (!cursor && !passive) {
       const pendingAsyncAsk = isLive
-        ? extractPendingCodexAsyncQuestionsFromTurns(thread.turns)
+        ? extractPendingCodexAsyncQuestionsFromTurns(settledTurns)
         : null;
       if (pendingAsyncAsk) {
         this.#emitAsyncQuestionRequest(profileId, rawId, pendingAsyncAsk);
@@ -779,7 +873,7 @@ export class CodexProvider {
     return {
       thread: normalized,
       nextCursor,
-      activity: activitySnapshot.activity,
+      activity: effectiveActivity,
       activityCursor: combinedCursor,
       nativeQueuedTurns,
     };
@@ -800,10 +894,12 @@ export class CodexProvider {
     const queueSig = nativeQueuedTurns.map((item) => item.id).join(",");
     const baseCursor = String(snapshot.cursor || "");
     const combinedCursor = queueSig ? `${baseCursor}|q=${queueSig}` : baseCursor;
-    const live = Boolean(this.#writers.getActive(rawId) || snapshot.activity?.status === "running");
+    const resolvedActivity = this.#resolveRolloutLiveSnapshot(rawId, snapshot);
+    const live = resolvedActivity.isLive;
     const changed = Boolean(snapshot.changed || (cursor && cursor !== combinedCursor));
     return {
       ...snapshot,
+      activity: resolvedActivity.activity,
       cursor: combinedCursor,
       changed,
       live,
@@ -819,7 +915,7 @@ export class CodexProvider {
       ...(cwd ? { cwd } : {}),
       ...(policy?.approvalPolicy ? { approvalPolicy: policy.approvalPolicy } : {}),
       ...(policy?.sandbox ? { sandbox: policy.sandbox } : {}),
-    });
+    }, { discardResult: true });
     this.#resumedThreads.add(key);
   }
 
@@ -995,6 +1091,7 @@ export class CodexProvider {
       });
       const turn = started?.turn || { id: `exec-turn-${Date.now()}`, status: "inProgress" };
       if (this.#execRunner.isActive(rawId)) {
+        this.#dismissedRolloutCursor.delete(rawId);
         this.#writers.markActive(rawId, { turnId: turn.id || "" });
       }
       return {
@@ -1118,6 +1215,7 @@ export class CodexProvider {
       throw normalizeCodexTurnError(error, { steer: false, idleLock });
     }
     const turn = result?.turn || result || { id: `turn-${Date.now()}`, status: "inProgress" };
+    this.#dismissedRolloutCursor.delete(rawId);
     this.#writers.markActive(rawId, { turnId: turn.id || "" });
     return {
       turn,
@@ -1138,24 +1236,47 @@ export class CodexProvider {
   }
 
   async interrupt({ profileId = "default", rawId, turnId = "" } = {}) {
+    const profile = await this.#getProfile(profileId).catch(() => null);
     if (this.#execRunner.isActive(rawId)) {
       const res = await this.#execRunner.interrupt(rawId);
       const interruptedTurnId = res?.turnId || turnId || "";
       this.#writers.clearActive(rawId, interruptedTurnId);
+      await this.#markRolloutDismissed(profile, rawId);
       return { ok: true, turnId: interruptedTurnId };
     }
     const client = await this.#getClient(profileId);
-    const resolvedTurnId = turnId || this.#writers.getActive(rawId)?.turnId || "";
+    const activeWriter = this.#writers.getActive(rawId);
+    const resolvedTurnId = turnId || activeWriter?.turnId || "";
     if (!resolvedTurnId) {
       const read = await this.readThread(profileId, rawId, { detail: "auto" }).catch(() => null);
       const active = (read?.thread?.turns || []).find((item) => item.status === "inProgress");
-      if (!active?.id) return { ok: true, alreadyIdle: true };
-      await client.request("turn/interrupt", { threadId: rawId, turnId: active.id });
+      if (!active?.id) {
+        this.#writers.clearActive(rawId, "");
+        await this.#markRolloutDismissed(profile, rawId, read?.thread?.rolloutPath || "");
+        return { ok: true, alreadyIdle: true };
+      }
+      try {
+        await client.request("turn/interrupt", { threadId: rawId, turnId: active.id });
+      } catch (err) {
+        if (activeWriter) throw err;
+        this.#writers.clearActive(rawId, active.id);
+        await this.#markRolloutDismissed(profile, rawId, read?.thread?.rolloutPath || "");
+        return { ok: true, alreadyIdle: true };
+      }
       this.#writers.clearActive(rawId, active.id);
+      await this.#markRolloutDismissed(profile, rawId, read?.thread?.rolloutPath || "");
       return { ok: true, turnId: active.id };
     }
-    await client.request("turn/interrupt", { threadId: rawId, turnId: resolvedTurnId });
+    try {
+      await client.request("turn/interrupt", { threadId: rawId, turnId: resolvedTurnId });
+    } catch (err) {
+      if (activeWriter) throw err;
+      this.#writers.clearActive(rawId, resolvedTurnId);
+      await this.#markRolloutDismissed(profile, rawId);
+      return { ok: true, alreadyIdle: true };
+    }
     this.#writers.clearActive(rawId, resolvedTurnId);
+    await this.#markRolloutDismissed(profile, rawId);
     return { ok: true, turnId: resolvedTurnId };
   }
 

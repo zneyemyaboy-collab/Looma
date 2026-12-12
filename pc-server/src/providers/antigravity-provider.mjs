@@ -406,7 +406,7 @@ export class AntigravityProvider {
       const text = update.content?.text || "";
       if (text && active) {
         active.lastThought = `${active.lastThought || ""}${text}`.slice(-2400);
-        if (!active.lastText) active.phase = "正在思考分析…";
+        if (!active.lastText) active.phase = "Antigravity 思考中…";
         active.updatedAt = Math.floor(Date.now() / 1000);
         active.seq = (active.seq || 0) + 1;
       }

@@ -1388,11 +1388,11 @@ export async function readAntigravityLiveActivity(appDataDir, rawId, {
         phase = "正在执行工具…";
         detail = summary?.stepCount ? `已执行 ${summary.stepCount} 步` : "";
       } else if (lastEffective.thinking || lastEffective.status === "RUNNING" || !String(lastEffective.content || "").trim()) {
-        phase = "正在思考分析…";
+        phase = "Antigravity 思考中…";
         detail = summary?.stepCount ? `已执行 ${summary.stepCount} 步` : "";
       }
     } else if (lastEffective?.type === "GENERIC") {
-      phase = "正在思考下一步…";
+      phase = "Antigravity 思考中…";
       const stepPart = summary?.stepCount ? `第 ${summary.stepCount} 步` : "";
       if (lastToolDesc?.label) {
         detail = stepPart ? `已完成 ${lastToolDesc.label} · ${stepPart}` : `已完成 ${lastToolDesc.label}`;

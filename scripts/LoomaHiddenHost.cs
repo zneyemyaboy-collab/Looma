@@ -275,7 +275,7 @@ internal static class LoomaHiddenHost
                     everHealthy = true;
                     misses = 0;
                 }
-                else if (everHealthy ? ++misses >= 3 : uptime.ElapsedMilliseconds >= 40000)
+                else if (everHealthy ? ++misses >= 5 : uptime.ElapsedMilliseconds >= 45000)
                 {
                     StopChild(child, "local health check failed");
                     return;
@@ -290,7 +290,7 @@ internal static class LoomaHiddenHost
                 var request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:" + options.Port + "/health?lite=1");
                 request.Proxy = null;
                 request.AllowAutoRedirect = false;
-                request.Timeout = request.ReadWriteTimeout = 750;
+                request.Timeout = request.ReadWriteTimeout = 2000;
                 using (var response = (HttpWebResponse)request.GetResponse())
                 using (var reader = new StreamReader(response.GetResponseStream()))
                 {

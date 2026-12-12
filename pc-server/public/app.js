@@ -1400,7 +1400,7 @@ function isActiveThreadRunning() {
   const actStatus = state.liveActivity?.status;
   if (actStatus === "running" || actStatus === "inProgress") return true;
   if (actStatus && actStatus !== "running" && actStatus !== "inProgress") return false;
-  if (state.activeThread.live) return true;
+  if (typeof state.activeThread.live === "boolean") return state.activeThread.live;
   const turns = state.activeThread.turns || [];
   return turns[turns.length - 1]?.status === "inProgress";
 }

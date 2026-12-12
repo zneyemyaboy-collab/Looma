@@ -714,10 +714,19 @@ function formatElapsedCompact(ms) {
 function ensureLiveStartedAt(threadId, fallbackSec = 0) {
   if (!threadId) return Date.now();
   const existing = state.liveStartedAtByThread.get(threadId);
-  if (existing && existing > 0) return existing;
   const fromSec = Number(fallbackSec) > 0 ? Number(fallbackSec) * 1000 : 0;
   const now = Date.now();
-  const initial = (fromSec > 0 && fromSec <= now && (now - fromSec) < 6 * 3_600_000) ? fromSec : now;
+  const validFallback = (fromSec > 0 && fromSec <= now + 5_000 && (now - fromSec) < 6 * 3_600_000)
+    ? Math.min(fromSec, now)
+    : 0;
+  if (existing && existing > 0) {
+    if (validFallback && validFallback > existing + 10_000) {
+      state.liveStartedAtByThread.set(threadId, validFallback);
+      return validFallback;
+    }
+    return existing;
+  }
+  const initial = validFallback || now;
   state.liveStartedAtByThread.set(threadId, initial);
   return initial;
 }
@@ -3326,6 +3335,13 @@ function formatLivePhaseLabel(rawPhase, provider = "") {
   // 去掉前缀引擎名以便统一提取动作（如 "Antigravity · File /C:/.../mobile.js"）
   const stripped = text.replace(/^(?:Antigravity|Codex|DeepSeek)\s*[·:\-]\s*/i, "").trim();
 
+  // 0. 统一纯思考类阶段文案，避免 SSE（"Antigravity 思考中…"）与轮询（"正在思考分析…"）来回跳动
+  const thinkingMatch = stripped.match(/^(?:(Antigravity|Codex|DeepSeek)\s*)?(?:正在)?(?:思考中|思考分析|思考下一步|思考与规划|思考|thinking|reasoning)[….\s]*$/i);
+  if (thinkingMatch) {
+    const labelProvider = provider ? providerName(provider) : (thinkingMatch[1] || "");
+    return labelProvider ? `${labelProvider} 思考中…` : "思考中…";
+  }
+
   // 1. 识别 "File /C:/..." 或 "Read /C:/..." 等 ACP 文件事件
   const fileActMatch = stripped.match(/^(?:File|Read|View|Open|Inspect)\s*[·:\-]?\s*(.+)$/i);
   if (fileActMatch) {
@@ -3905,7 +3921,7 @@ function threadPendingCount(thread) {
 function isThreadRunning(thread) {
   if (!thread) return false;
   if (state.livePhaseByThread.has(thread.id)) return true;
-  if (thread.live) return true;
+  if (typeof thread.live === "boolean") return thread.live;
   const turns = Array.isArray(thread.turns) ? thread.turns : [];
   if (turns.length && turns[turns.length - 1]?.status === "inProgress") return true;
   return false;
@@ -5239,12 +5255,15 @@ function applyLoadedThreadData(threadId, data, { forceScroll = false } = {}) {
   const threadObj = data.thread || data;
   const turns = Array.isArray(threadObj?.turns) ? threadObj.turns : [];
   const lastTurn = turns.length ? turns[turns.length - 1] : null;
-  const rawServerRunning = Boolean(threadObj?.live) || lastTurn?.status === "inProgress";
-  const hasRealRunningEvidence = Boolean(
-    data.activity?.status === "running"
-    || lastTurn?.status === "inProgress"
-    || (data.streaming && (data.streaming.text || data.streaming.thought)),
-  );
+  const hasExplicitLiveFlag = typeof threadObj?.live === "boolean";
+  const activityStatus = String(data.activity?.status || "").trim();
+  const hasActiveActivity = activityStatus === "running" || activityStatus === "inProgress";
+  const hasExplicitNonRunningActivity = Boolean(activityStatus && !hasActiveActivity);
+  const hasStreamingEvidence = Boolean(data.streaming && (data.streaming.text || data.streaming.thought));
+  const hasRealRunningEvidence = Boolean(hasActiveActivity || hasStreamingEvidence);
+  const rawServerRunning = hasExplicitLiveFlag
+    ? Boolean(threadObj.live || hasRealRunningEvidence)
+    : Boolean(hasRealRunningEvidence || (!hasExplicitNonRunningActivity && lastTurn?.status === "inProgress"));
 
   // 先核对乐观消息是否已落盘，再决定是否需要保留“正在处理”保护
   reconcilePendingUserMessages({ ...threadObj, id: threadId }, turns);
@@ -5626,6 +5645,19 @@ async function handleSendPrompt() {
         scheduleActiveThreadReload(650, { force: true });
       } catch (steerErr) {
         if (pendingEntry) removePendingUserMessage(thread.id, pendingEntry.id);
+        const errStatus = Number(steerErr?.status || 0);
+        const errMsg = String(steerErr?.message || "");
+        const canFallbackToQueue = (
+          errStatus === 400 || errStatus === 409 || errStatus === 422 || errStatus === 501
+          || /steer|实时引导|暂不支持|不支持引导|thread_busy|active writer|正在运行|占用/i.test(errMsg)
+        );
+        if (!canFallbackToQueue) {
+          input.value = rawText;
+          resizeTextarea(input);
+          renderChatStream({ forceDom: true });
+          scheduleActiveThreadReload(300, { force: true });
+          throw steerErr;
+        }
         // 若不支持实时引导，自动降级加入队列，不丢消息
         try {
           const res = await apiPost("/api/thread/queue", {

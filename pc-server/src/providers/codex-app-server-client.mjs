@@ -16,6 +16,8 @@ const CLIENT_INFO = {
 };
 
 const REQUEST_TIMEOUT_MS = 30_000;
+const DISCARD_RESULT_FAST_PATH_BYTES = 128 * 1024;
+const FAST_SUCCESS_RESPONSE_RE = /^\{"(?:jsonrpc":"2\.0",)?id":(\d+),"result":/;
 
 export function appServerExecutable(env = process.env) {
   return resolveProviderExecutables(env).codex;
@@ -147,7 +149,7 @@ export class CodexAppServerClient extends EventEmitter {
   #ready = null;
   #nextId = 1;
   #pending = new Map();
-  #buffer = "";
+  #lineChunks = [];
   #stderrTail = [];
   #closed = false;
 
@@ -208,7 +210,7 @@ export class CodexAppServerClient extends EventEmitter {
     );
     const proc = this.#spawnImpl(prepared.command, prepared.args, prepared.options);
     this.#process = proc;
-    this.#buffer = "";
+    this.#lineChunks = [];
     this.#stderrTail = [];
 
     proc.stdout.setEncoding("utf8");
@@ -238,13 +240,27 @@ export class CodexAppServerClient extends EventEmitter {
   }
 
   #onStdout(chunk) {
-    this.#buffer += chunk;
-    while (true) {
-      const idx = this.#buffer.indexOf("\n");
-      if (idx < 0) break;
-      const line = this.#buffer.slice(0, idx).trim();
-      this.#buffer = this.#buffer.slice(idx + 1);
+    let start = 0;
+    while (start < chunk.length) {
+      const nl = chunk.indexOf("\n", start);
+      if (nl < 0) {
+        this.#lineChunks.push(start === 0 ? chunk : chunk.slice(start));
+        break;
+      }
+      const piece = chunk.slice(start, nl);
+      start = nl + 1;
+      let line;
+      if (this.#lineChunks.length) {
+        this.#lineChunks.push(piece);
+        line = this.#lineChunks.join("").trim();
+        this.#lineChunks = [];
+      } else {
+        line = piece.trim();
+      }
       if (!line) continue;
+      if (line.length >= DISCARD_RESULT_FAST_PATH_BYTES && this.#tryResolveDiscardedResult(line)) {
+        continue;
+      }
       let msg;
       try {
         msg = JSON.parse(line);
@@ -253,6 +269,19 @@ export class CodexAppServerClient extends EventEmitter {
       }
       this.#dispatch(msg);
     }
+  }
+
+  #tryResolveDiscardedResult(line) {
+    if (!line.endsWith("}")) return false;
+    const match = FAST_SUCCESS_RESPONSE_RE.exec(line.slice(0, 96));
+    if (!match) return false;
+    const idKey = match[1];
+    const entry = this.#pending.get(idKey);
+    if (!entry?.discardResult) return false;
+    this.#pending.delete(idKey);
+    clearTimeout(entry.timer);
+    entry.resolve(null);
+    return true;
   }
 
   #dispatch(msg) {
@@ -289,7 +318,7 @@ export class CodexAppServerClient extends EventEmitter {
     this.#process.stdin.write(`${JSON.stringify(payload)}\n`);
   }
 
-  #sendRequest(method, params, timeoutMs = REQUEST_TIMEOUT_MS) {
+  #sendRequest(method, params, timeoutMs = REQUEST_TIMEOUT_MS, { discardResult = false } = {}) {
     const id = this.#nextId++;
     return new Promise((resolveReq, rejectReq) => {
       const timer = setTimeout(() => {
@@ -297,7 +326,12 @@ export class CodexAppServerClient extends EventEmitter {
         rejectReq(new Error(`Codex 请求超时 (${method})`));
       }, timeoutMs);
       timer.unref?.();
-      this.#pending.set(String(id), { resolve: resolveReq, reject: rejectReq, timer });
+      this.#pending.set(String(id), {
+        resolve: resolveReq,
+        reject: rejectReq,
+        timer,
+        discardResult: Boolean(discardResult),
+      });
       try {
         this.#writeLine({ id, method, params });
       } catch (error) {
@@ -316,9 +350,13 @@ export class CodexAppServerClient extends EventEmitter {
     }
   }
 
-  async request(method, params = {}, timeoutMs = REQUEST_TIMEOUT_MS) {
+  async request(method, params = {}, timeoutOrOptions = REQUEST_TIMEOUT_MS) {
     await this.ensureReady();
-    return this.#sendRequest(method, params, timeoutMs);
+    const timeoutMs = typeof timeoutOrOptions === "number"
+      ? timeoutOrOptions
+      : (Number(timeoutOrOptions?.timeoutMs) || REQUEST_TIMEOUT_MS);
+    const discardResult = Boolean(typeof timeoutOrOptions === "object" && timeoutOrOptions?.discardResult);
+    return this.#sendRequest(method, params, timeoutMs, { discardResult });
   }
 
   respond(rawId, result) {
