@@ -17,6 +17,8 @@ const CURSOR_PREFIX = "tail:";
 const ZST_CURSOR_PREFIX = "zst-turn:";
 const ZST_LINE_PREFIX_BYTES = 1024;
 const MAX_ZST_RECORD_LINE_BYTES = 24 * 1024 * 1024;
+const MAX_OVERSIZED_PREVIEW_LINE_BYTES = MAX_ZST_RECORD_LINE_BYTES;
+const OVERSIZED_LINE_PROBE_CHUNK_BYTES = 256 * 1024;
 const DUPLICATE_MESSAGE_WINDOW_MS = 2_000;
 // Leave space for the omission marker so the API limit does not truncate it again.
 const MAX_PREVIEW_TOOL_TEXT_CHARS = DEFAULT_THREAD_TOOL_TEXT_CHARS - 64;
@@ -645,6 +647,29 @@ function matchesPreviewLinePrefix(prefixBuf) {
   );
 }
 
+function matchesOversizedPreviewLinePrefix(prefixBuf, lineLength) {
+  if (lineLength <= 0 || lineLength > MAX_OVERSIZED_PREVIEW_LINE_BYTES) {
+    return false;
+  }
+  if (prefixBuf.includes(BUF_TYPE_EVENT_MSG) || prefixBuf.includes(BUF_TYPE_TURN_CONTEXT)) {
+    return true;
+  }
+  if (!prefixBuf.includes(BUF_TYPE_RESPONSE_ITEM)) {
+    return false;
+  }
+  if (prefixBuf.includes(BUF_PAYLOAD_MESSAGE)) {
+    return true;
+  }
+  if (
+    prefixBuf.includes(BUF_PAYLOAD_FUNCTION_CALL)
+    && (prefixBuf.includes(BUF_CLOCK_SLEEP_NAME) || prefixBuf.includes(BUF_CLOCK_SLEEP_FULL_NAME))
+  ) {
+    return true;
+  }
+  return lineLength <= MAX_FUNCTION_CALL_OUTPUT_LINE_BYTES
+    && prefixBuf.includes(BUF_PAYLOAD_FUNCTION_CALL_OUTPUT);
+}
+
 function matchesPreviewLineBuffer(lineBuf) {
   const mayBeEvent = lineBuf.includes(BUF_TYPE_EVENT_MSG);
   const mayBeResponseItem = lineBuf.includes(BUF_TYPE_RESPONSE_ITEM);
@@ -746,8 +771,74 @@ export async function readLargeThreadPreview(path, {
       scanned += buffer.length;
 
       const firstNewline = start > 0 ? buffer.indexOf(0x0a) : -1;
-      if (start > 0 && firstNewline < 0) {
-        // Chunk sits entirely inside a single oversized line; step back without UTF-8 allocation.
+      if (start > 0 && (firstNewline < 0 || firstNewline === buffer.length - 1)) {
+        if (firstNewline === buffer.length - 1) {
+          // Chunk ends on the trailing '\n' of a single line longer than chunkBytes.
+          // Probe backward without UTF-8 decoding to locate its start, then check the prefix
+          // so oversized user/agent messages (e.g. inline base64 images) are preserved while
+          // giant tool outputs / compaction records are skipped cheaply.
+          let probeEnd = start;
+          let lineStart = 0;
+          let foundBoundary = false;
+          while (probeEnd > 0 && scanned < activeLimit) {
+            const probeSize = Math.min(OVERSIZED_LINE_PROBE_CHUNK_BYTES, probeEnd, activeLimit - scanned);
+            if (probeSize <= 0) break;
+            const probeStart = probeEnd - probeSize;
+            const probeBuf = Buffer.allocUnsafe(probeSize);
+            await file.read(probeBuf, 0, probeSize, probeStart);
+            scanned += probeSize;
+            const prevNl = probeBuf.lastIndexOf(0x0a);
+            if (prevNl >= 0) {
+              lineStart = probeStart + prevNl + 1;
+              foundBoundary = true;
+              break;
+            }
+            probeEnd = probeStart;
+          }
+          if (!foundBoundary && probeEnd === 0) {
+            lineStart = 0;
+            foundBoundary = true;
+          }
+          if (!foundBoundary) {
+            scanEnd = probeEnd;
+            break;
+          }
+          const lineEnd = scanEnd - 1;
+          const lineLength = lineEnd - lineStart;
+          if (lineLength > 0 && lineLength <= MAX_OVERSIZED_PREVIEW_LINE_BYTES) {
+            const prefixLen = Math.min(ZST_LINE_PREFIX_BYTES, lineLength);
+            const prefixBuf = Buffer.allocUnsafe(prefixLen);
+            await file.read(prefixBuf, 0, prefixLen, lineStart);
+            if (matchesOversizedPreviewLinePrefix(prefixBuf, lineLength)) {
+              const fullLineBuf = Buffer.allocUnsafe(lineLength);
+              await file.read(fullLineBuf, 0, lineLength, lineStart);
+              if (matchesPreviewLineBuffer(fullLineBuf)) {
+                let record = null;
+                try { record = JSON.parse(fullLineBuf.toString("utf8")); } catch {}
+                const recType = record ? previewRecordType(record) : "";
+                if (recType) {
+                  chunks.push([{ record, offset: lineStart }]);
+                  totalMatchedRecords += 1;
+                  if (recType === "task_started") {
+                    taskStartedCount += 1;
+                  }
+                }
+              }
+            }
+          }
+          scanEnd = lineStart;
+          if (scanEnd === 0) break;
+          if (taskStartedCount >= limit) {
+            const ordered = [];
+            for (let i = chunks.length - 1; i >= 0; i -= 1) {
+              ordered.push(...chunks[i]);
+            }
+            const collapsedCount = previewTurns(ordered, limit * 8, { automationNames }).length;
+            if (collapsedCount >= limit) break;
+          }
+          continue;
+        }
+        // Chunk sits entirely inside an unterminated trailing line; step back without UTF-8 allocation.
         scanEnd = start;
         continue;
       }

@@ -2973,6 +2973,9 @@ function extractUserMessageParts(item, threadId) {
         const ref = part.path || part.url || part.image_url?.url || part.image_url || "";
         const built = buildMediaUrls(ref, threadId);
         if (built) media.push(built);
+      } else if (part?.type === "localFile" && part.path) {
+        const built = buildMediaUrls(part.path, threadId, { name: part.name || "" });
+        if (built) media.push(built);
       }
     }
   }
@@ -4125,6 +4128,7 @@ function addPendingUserMessage(threadId, text, currentTurns = [], extra = {}) {
     displayText,
     media,
     normText: norm,
+    isSteer: Boolean(extra?.isSteer),
     sentAt: Date.now(),
     baseTurnCount: turns.length,
     baseMatchCount: norm ? (countMatchingUserMessages(turns, norm, threadId) + samePending) : 0,
@@ -4142,6 +4146,32 @@ function removePendingUserMessage(threadId, entryId) {
   else state.pendingUserMessages.delete(threadId);
 }
 
+function matchesPendingUserItem(entry, item, threadId) {
+  if (item?.type !== "userMessage") return false;
+  const { text, media } = extractUserMessageParts(item, threadId);
+  const nt = normalizeMsgText(text);
+  if (entry.normText && nt) {
+    if (
+      nt === entry.normText
+      || nt.startsWith(`${entry.normText} `)
+      || nt.startsWith(`${entry.normText}---`)
+      || (entry.normText.length >= 6 && (nt.includes(entry.normText) || entry.normText.includes(nt)))
+    ) {
+      return true;
+    }
+  }
+  if (Array.isArray(entry.media) && entry.media.length > 0 && media.length > 0) {
+    const isEntryAttachmentOnly = !String(entry.displayText || "").trim()
+      || /^(?:请查看我上传的图片。|请查看我上传的附件。)$/.test(entry.normText);
+    const isItemAttachmentOnly = !nt
+      || /^(?:请查看我上传的图片。|请查看我上传的附件。)(?:\s|$)/.test(nt);
+    if (isEntryAttachmentOnly && isItemAttachmentOnly) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function reconcilePendingUserMessages(thread, turns) {
   const tid = typeof thread === "string" ? thread : thread?.id;
   if (!tid) return [];
@@ -4157,18 +4187,22 @@ function reconcilePendingUserMessages(thread, turns) {
   for (const entry of list) {
     if ((now - entry.sentAt) >= maxAge) continue;
     // 1. 总匹配次数严格大于发送前基线（完美兼容连续发送相同短句如“继续”）
-    const curCount = countMatchingUserMessages(turns, entry.normText, tid);
-    if (curCount > entry.baseMatchCount) continue;
-    // 2. 仅在发送后新增的 turn 中做宽松包含匹配（兼容引擎附带前缀/换行改写）
+    if (entry.normText) {
+      const curCount = countMatchingUserMessages(turns, entry.normText, tid);
+      if (curCount > entry.baseMatchCount) continue;
+    }
+    // 2. 在发送后新增的 turn（或 steer 所在 turn 的后续 userMessage）中做前缀/包含/附件匹配
     let foundInNewTurn = false;
-    if (turns.length > entry.baseTurnCount && entry.normText.length >= 6) {
-      for (let ti = entry.baseTurnCount; ti < turns.length; ti += 1) {
+    const startTurnIdx = entry.isSteer ? Math.max(0, entry.baseTurnCount - 1) : entry.baseTurnCount;
+    if (turns.length > startTurnIdx) {
+      for (let ti = startTurnIdx; ti < turns.length; ti += 1) {
         const items = Array.isArray(turns[ti]?.items) ? turns[ti].items : [];
+        let seenUserInTurn = 0;
         for (const item of items) {
           if (item?.type !== "userMessage") continue;
-          const { text } = extractUserMessageParts(item, tid);
-          const nt = normalizeMsgText(text);
-          if (nt && (nt === entry.normText || nt.includes(entry.normText) || entry.normText.includes(nt))) {
+          seenUserInTurn += 1;
+          if (entry.isSteer && ti === entry.baseTurnCount - 1 && seenUserInTurn === 1) continue;
+          if (matchesPendingUserItem(entry, item, tid)) {
             foundInNewTurn = true;
             break;
           }
@@ -4451,8 +4485,40 @@ function renderChatStream({ forceDom = false } = {}) {
     return;
   }
 
+  const beforeTurnPending = new Map();
+  const afterTurnPending = new Map();
+  const trailingPending = [];
+  for (const entry of pendingList) {
+    if (entry.isSteer) {
+      const steerIdx = Math.max(0, Number(entry.baseTurnCount || 0) - 1);
+      if (steerIdx < turns.length) {
+        const bucket = afterTurnPending.get(steerIdx) || [];
+        bucket.push(entry);
+        afterTurnPending.set(steerIdx, bucket);
+      } else {
+        trailingPending.push(entry);
+      }
+    } else {
+      const targetIdx = Math.max(0, Number(entry.baseTurnCount || 0));
+      if (targetIdx < turns.length) {
+        const bucket = beforeTurnPending.get(targetIdx) || [];
+        bucket.push(entry);
+        beforeTurnPending.set(targetIdx, bucket);
+      } else {
+        trailingPending.push(entry);
+      }
+    }
+  }
+
   const parts = [];
-  for (const turn of turns) {
+  for (let turnIdx = 0; turnIdx < turns.length; turnIdx += 1) {
+    const preEntries = beforeTurnPending.get(turnIdx);
+    if (preEntries) {
+      for (const entry of preEntries) {
+        parts.push(renderOptimisticBubbleHtml(entry));
+      }
+    }
+    const turn = turns[turnIdx];
     const items = Array.isArray(turn.items) ? turn.items : [];
     const turnAgentVisualKeys = collectTurnAgentVisualKeys(items, t.id);
     const surfacedTraceVisualKeys = new Set();
@@ -4527,9 +4593,15 @@ function renderChatStream({ forceDom = false } = {}) {
       const errMsg = typeof turn.error === "string" ? turn.error : (turn.error.shortError || turn.error.message || "执行失败");
       parts.push(`<div class="turn-error-note">${escapeHtml(errMsg)}</div>`);
     }
+    const postEntries = afterTurnPending.get(turnIdx);
+    if (postEntries) {
+      for (const entry of postEntries) {
+        parts.push(renderOptimisticBubbleHtml(entry));
+      }
+    }
   }
 
-  for (const entry of pendingList) {
+  for (const entry of trailingPending) {
     parts.push(renderOptimisticBubbleHtml(entry));
   }
 
@@ -5622,10 +5694,11 @@ async function handleSendPrompt() {
       const pendingEntry = addPendingUserMessage(thread.id, baseText, thread.turns, {
         displayText: displayText || (optimisticMedia.length ? "" : baseText),
         media: optimisticMedia,
+        isSteer: true,
       });
       const stream = $("chatStream");
       if (stream && pendingEntry && state.loadingThreadId !== thread.id) {
-        stream.insertAdjacentHTML("beforeend", renderOptimisticBubbleHtml(pendingEntry));
+        stream.appendChild(parseStreamBlockElement(renderOptimisticBubbleHtml(pendingEntry)));
         state.lastRenderedStreamKey = "";
         renderLiveTurn();
       }

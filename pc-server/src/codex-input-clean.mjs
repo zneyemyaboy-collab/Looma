@@ -371,7 +371,7 @@ export function isCodexQuestionReplyText(rawText = "") {
   return /^\s*<send_user_message_question_rep/i.test(String(rawText || ""));
 }
 
-const MAX_FALLBACK_INLINE_IMAGE_CHARS = 512 * 1024;
+const MAX_FALLBACK_INLINE_IMAGE_CHARS = 2_200_000;
 
 function dedupeUserContentImages(images = []) {
   const out = [];
